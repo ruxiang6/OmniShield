@@ -211,7 +211,38 @@
       },
       "screenCapture": {
         "action": "ignore",
-        "protectWindows": false
+        "protectWindows": true
+      },
+      "_screenShare": "录屏 / 投屏 / 会议共享软件（BK-087）：进程名精确匹配，命中上报 D13；forceProtect = 命中时对全部窗口开启内容保护（screenCapture.protectWindows 默认已开启：录屏 / 截屏 / 共享画面为黑）",
+      "screenShare": {
+        "action": "report",
+        "forceProtect": true,
+        "names": [
+          "obs",
+          "obs64",
+          "obs32",
+          "bdcam",
+          "bandicam",
+          "camtasia",
+          "camrec",
+          "sharex",
+          "screenrec",
+          "flashback",
+          "apowerrec",
+          "ev录屏",
+          "evcapture",
+          "cpthost",
+          "zoomsharer",
+          "wemeetapp",
+          "wemeet",
+          "tencentmeeting",
+          "dingtalkscreenshare",
+          "screenflow",
+          "kap",
+          "loom",
+          "quicktime player",
+          "screencapture"
+        ]
       }
     },
     "messages": {

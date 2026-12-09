@@ -414,6 +414,18 @@ async function processScan() {
   if (ana) hit('D02', 'analysisTools', ana)
   const rc = has(CFG.detections.remoteControl.names)
   if (rc) hit('D10', 'remoteControl', rc)
+  // 录屏 / 投屏 / 会议共享软件（BK-087）：命中即上报，并对全部窗口强制开启内容保护（录屏、截屏、共享画面里是黑的）
+  const sc = CFG.detections.screenShare && has(CFG.detections.screenShare.names)
+  if (sc) {
+    hit('D13', 'screenShare', sc)
+    if (CFG.detections.screenShare.forceProtect !== false) protectAllWindows()
+  }
+}
+
+function protectAllWindows() {
+  try {
+    for (const w of electron().BrowserWindow.getAllWindows()) w.setContentProtection(true)
+  } catch {}
 }
 
 function fridaPortCheck() {

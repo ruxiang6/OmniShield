@@ -153,7 +153,7 @@ for (const [apk, pkg, act, okFn] of cases) {
   }
   if (pkg === 'com.example.shielddemo') {
     // 虚拟定位：默认策略只上报（界面照常），策略改为 exit 后读到模拟位置即退出
-    check(`${pkg}：读取经纬度正常（默认上报不打断业务）`, r.ui.includes('loc=39.9042,116.4074'), (r.ui.match(/loc=[^ "]*/) || [''])[0])
+    check(`${pkg}：读取经纬度正常（默认上报不打断业务；含高德 / 百度定位对象）`, r.ui.includes('loc=39.9042,116.4074') && r.ui.includes('bd=31.2304,121.4737'), (r.ui.match(/loc=[^ "]*|bd=[^ "]*/g) || []).join(' '))
     const pol = join(tmpdir(), 'shield-e2e-mock.json')
     writeFileSync(pol, JSON.stringify({ android: { detections: { mockLocation: { action: 'exit' } } } }))
     const mo = out.replace(/\.apk$/, '-mock.apk')
@@ -161,7 +161,7 @@ for (const [apk, pkg, act, okFn] of cases) {
     adb('uninstall', pkg)
     install(mo, pkg)
     const rr = launch(pkg, act)
-    if (+adb('shell', 'getprop', 'ro.build.version.sdk').trim() >= 31) check(`${pkg}：虚拟定位策略设为退出时，读到模拟位置即退出（Android 12+）`, rm.status === 0 && !rr.alive && !rr.ui.includes('loc='), `进程${rr.alive ? '存活' : '已退出'}`)
+    if (+adb('shell', 'getprop', 'ro.build.version.sdk').trim() >= 31) check(`${pkg}：虚拟定位策略设为退出时，经高德定位对象读到模拟位置即退出（Android 12+）`, rm.status === 0 && !rr.alive && !rr.ui.includes('loc='), `进程${rr.alive ? '存活' : '已退出'}`)
     else console.log('  （Android 12 以下无法构造模拟位置，跳过虚拟定位退出检查）')
     rmSync(mo, { force: true })
     adb('uninstall', pkg)

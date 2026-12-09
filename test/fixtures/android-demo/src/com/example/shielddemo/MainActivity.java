@@ -40,7 +40,11 @@ public class MainActivity extends Activity {
         loc.setLatitude(39.9042);
         loc.setLongitude(116.4074);
         if (android.os.Build.VERSION.SDK_INT >= 31) loc.setMock(true);
-        msg += " loc=" + loc.getLatitude() + "," + loc.getLongitude();
+        // 经地图 SDK 的定位对象读取（高德 AMapLocation 是 Location 子类，模拟标记随复制保留；百度 BDLocation 不是）
+        com.amap.api.location.AMapLocation amap = new com.amap.api.location.AMapLocation(loc);
+        msg += " loc=" + amap.getLatitude() + "," + amap.getLongitude();
+        com.baidu.location.BDLocation bd = new com.baidu.location.BDLocation(31.2304, 121.4737);
+        msg += " bd=" + bd.getLatitude() + "," + bd.getLongitude();
         // 本地数据库：每次启动插入一条敏感记录，读回条数与最后一条
         android.database.sqlite.SQLiteDatabase db = new android.database.sqlite.SQLiteOpenHelper(this, "bank.db", null, 1) {
             public void onCreate(android.database.sqlite.SQLiteDatabase d) { d.execSQL("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"); }

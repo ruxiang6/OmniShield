@@ -150,6 +150,17 @@ export function encryptDexStrings(t, input, work, opts = {}) {
           n += 0.5
           return `${ind}invoke-static${range} {${regs}}, ${locCls}->${which === 'Latitude' ? 'la' : 'lo'}(Landroid/location/Location;)D`
         })
+        // 地图 SDK（F6）：高德 AMapLocation 是 Location 子类，直接按 Location 检查；百度 / 腾讯的定位对象不是，改走系统定位来源检查
+        src = src.replace(/^([ \t]*)invoke-virtual(\/range)? \{([^}\n]*)\}, Lcom\/amap\/api\/location\/AMapLocation;->get(Latitude|Longitude)\(\)D$/gm, (m, ind, range = '', regs, which) => {
+          stats.loc++
+          n += 0.5
+          return `${ind}invoke-static${range} {${regs}}, ${locCls}->${which === 'Latitude' ? 'la' : 'lo'}(Landroid/location/Location;)D`
+        })
+        src = src.replace(/^([ \t]*)invoke-(virtual|interface)(\/range)? \{([^}\n]*)\}, L(com\/baidu\/location\/BDLocation|com\/tencent\/map\/geolocation\/TencentLocation|com\/tencent\/tencentmap\/lbssdk\/[\w$\/]+);->get(Latitude|Longitude)\(\)D$/gm, (m, ind, kind, range = '', regs, cls, which) => {
+          stats.loc++
+          n += 0.5
+          return `${ind}invoke-static${range} {${regs}}, ${locCls}->${which === 'Latitude' ? 'ola' : 'olo'}(Ljava/lang/Object;)D`
+        })
       }
       if (!doStrings) {
         if (cff) {
