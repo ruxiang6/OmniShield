@@ -435,6 +435,11 @@ export async function hardenApk(input, policy, opts = {}) {
     tag = setAttr(tag, 'android:testOnly', null)
     if (P.disableBackup) tag = setAttr(tag, 'android:allowBackup', 'false')
     mf = mf.replace(appTag, tag)
+    // 配了风控服务端：风险上报 / 策略与特征库下发需要网络权限（普通权限、安装时自动授予）；应用自己没声明时补上
+    if (policy.server?.url && !mf.includes('android.permission.INTERNET')) {
+      mf = mf.replace(/(<manifest\b[^>]*>)/, '$1\n    <uses-permission android:name="android.permission.INTERNET"/>')
+      F.add('warn', 'internet', '应用清单没有网络权限：已补充 INTERNET（风险上报、策略与特征库下发需要）')
+    }
     // 防悬浮窗劫持（Android 12+ setHideOverlayWindows 需要的普通权限，安装时自动授予）
     if (P.hijack?.overlay !== false && !mf.includes('android.permission.HIDE_OVERLAY_WINDOWS')) mf = mf.replace(/(<manifest\b[^>]*>)/, '$1\n    <uses-permission android:name="android.permission.HIDE_OVERLAY_WINDOWS"/>')
     // 远控软件检测（Android 11+ 包可见性）：按包名声明 queries，只能看到这些包是否安装

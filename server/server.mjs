@@ -6,7 +6,8 @@
 //      GET  /api/admin/jobs[/:id[/log|/result]]
 //  二、客户端运行时后端（D-06 环境上报、D-15 策略下发、D-19 重打包识别、E-08 防中间人）
 //      POST /api/v1/risk     风险事件上报
-//      POST /api/v1/policy   拉取下发策略（处置动作覆盖、设备吊销）
+//      POST /api/v1/policy   拉取下发策略（处置动作覆盖、设备吊销、外挂特征库、熔断降级）
+//      GET  /api/intel/device/<id>   风险情报（业务系统，x-api-key）：设备指纹 × 行为交叉分析的风险分与原因
 //      POST /api/v1/attest   在线证明：度量值（加载器哈希 / 清单摘要 / Fuse）+ 授权码 → 下发托管密钥
 //      所有响应都带服务端 Ed25519 签名并回显客户端随机数，客户端验签通过才采信
 //  三、控制台：GET /  （统计报表 H-04、风险事件、设备、构建、策略编辑、加固任务）
@@ -22,6 +23,7 @@ import { canonical, edSign, PROJECT_ROOT } from '../core/util.mjs'
 import { listBuilds, loadBuild, saveBuild, BUILDS_DIR } from '../core/build-record.mjs'
 import { stats as hardenStats, history } from '../core/report.mjs'
 
+import { createRiskCtl } from './riskctl.mjs'
 const HERE = dirname(fileURLToPath(import.meta.url))
 // 「金融严格」预设：银行招标通常要求 Root / 越狱 / 模拟器 / 虚拟机 / 多开 / 代理一律阻断
 const STRICT = {
@@ -92,6 +94,19 @@ export async function start({ port = 8790, data, local = false, token } = {}) {
   }
   const revoked = () => readJson('revoked.json', { devices: [], licenses: [] })
   const overrides = () => readJson('policy-overrides.json', { global: {}, builds: {} })
+  // 风控引擎（BK-079 / 080）：特征库下发、熔断、交叉分析评分、风险情报、预警推送
+  const rc = createRiskCtl({
+    readJson,
+    writeJson,
+    event,
+    devices,
+    isRevoked: (id) => revoked().devices.includes(id),
+    revokeDevice: (id) => {
+      const r = revoked()
+      if (!r.devices.includes(id)) r.devices.push(id)
+      writeJson('revoked.json', r)
+    }
+  })
 
   // ── 工具 ────────────────────────────────────
   const send = (res, code, body, type = 'application/json') => {
@@ -259,6 +274,15 @@ export async function start({ port = 8790, data, local = false, token } = {}) {
     const u = new URL(req.url, 'http://x')
     const path = u.pathname
     try {
+      // 风险情报（BK-080，给业务系统 / 业务风控系统）：GET /api/intel/device/<设备号>，请求头 x-api-key = riskctl.json 的 intelKey
+      if (path.startsWith('/api/intel/')) {
+        const key = rc.config().intelKey
+        if (!key || req.headers['x-api-key'] !== key) return send(res, 401, { error: 'unauthorized' })
+        const seg = path.split('/').slice(3)
+        if (seg[0] === 'device' && seg[1]) return send(res, 200, rc.score(decodeURIComponent(seg[1])))
+        if (seg[0] === 'top') return send(res, 200, rc.topRisk(+(u.searchParams.get('limit') || 50)))
+        return send(res, 404, { error: 'not found' })
+      }
       // 客户端接口
       if (path.startsWith('/api/v1/')) {
         if (req.method !== 'POST') return send(res, 405, { error: 'method' })
@@ -273,16 +297,20 @@ export async function start({ port = 8790, data, local = false, token } = {}) {
           const evs = Array.isArray(body.events) ? body.events.slice(0, 100) : []
           for (const e of evs) event({ type: 'risk', device: body.device, buildId: body.buildId, platform: body.platform, appVersion: body.appVersion, channel: body.channel || "", code: e.code, name: e.name, detail: e.detail, action: e.action })
           touchDevice(body, req, { risks: (devices[body.device]?.risks || 0) + evs.length, tampered: !mc.ok ? mc.problems : undefined })
+          rc.onRisk(body, evs, req.socket.remoteAddress, { tampered: !mc.ok && mc.reason !== 'unknown-build' })
           if (!mc.ok && mc.reason !== 'unknown-build') event({ type: 'tampered', device: body.device, buildId: body.buildId, problems: mc.problems })
           return signed(res, req, { ok: true })
         }
         if (path === '/api/v1/policy') {
           touchDevice(body, req)
+          rc.onSeen(body, req.socket.remoteAddress, 'policy')
           const o = overrides()
-          const detections = { ...(o.global?.detections || {}), ...(o.builds?.[body.buildId]?.detections || {}) }
-          return signed(res, req, { policy: { detections, revoked: devRevoked } })
+          // 熔断降级优先于人工配置（到期自动恢复）
+          const detections = { ...(o.global?.detections || {}), ...(o.builds?.[body.buildId]?.detections || {}), ...rc.fuseOverrides(body.buildId) }
+          return signed(res, req, { policy: { detections, revoked: revoked().devices.includes(body.device), sigs: rc.sigsFor(body.platform) } })
         }
         if (path === '/api/v1/attest') {
+          rc.onSeen(body, req.socket.remoteAddress, 'attest')
           const deny = (reason) => {
             event({ type: 'attest-deny', device: body.device, buildId: body.buildId, reason, problems: mc.problems })
             return signed(res, req, { ok: false, reason })
@@ -385,6 +413,22 @@ export async function start({ port = 8790, data, local = false, token } = {}) {
           return send(res, 200, r)
         }
         if (seg[0] === 'revoked') return send(res, 200, revoked())
+        if (seg[0] === 'signatures') {
+          if (req.method === 'PUT') return send(res, 200, rc.setSignatures(JSON.parse((await readBody(req)).toString('utf8'))))
+          return send(res, 200, rc.signatures())
+        }
+        if (seg[0] === 'riskctl') {
+          if (req.method === 'PUT') {
+            rc.setConfig(JSON.parse((await readBody(req)).toString('utf8')))
+            event({ type: 'admin', action: 'riskctl-update' })
+          }
+          return send(res, 200, { config: rc.config(), fuses: rc.state.fuses })
+        }
+        if (seg[0] === 'fuse' && req.method === 'DELETE') {
+          rc.resetFuse(u.searchParams.get('build') || '', u.searchParams.get('name') || '')
+          return send(res, 200, { ok: true })
+        }
+        if (seg[0] === 'intel') return send(res, 200, seg[1] ? rc.score(decodeURIComponent(seg[1])) : rc.topRisk(+(u.searchParams.get('limit') || 50)))
         if (seg[0] === 'uploads' && req.method === 'POST') {
           // 先上传签名证书等附件，返回引用号；加固任务里用 ks=<引用号>
           mkdirSync(F('uploads'), { recursive: true })

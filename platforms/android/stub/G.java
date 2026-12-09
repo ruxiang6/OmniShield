@@ -54,6 +54,25 @@ public final class G {
     static final List<Activity> live = new ArrayList<Activity>();
     static volatile String pendingBlock;
     static JSONObject overrides = new JSONObject();
+    /** 云端下发的外挂特征库（BK-079 / 080）：与内置特征合并；本地缓存，下次启动不联网也生效 */
+    static JSONObject sigs = new JSONObject();
+
+    static String[] plus(String[] base, String kind) {
+        JSONArray a = sigs.optJSONArray(kind);
+        if (a == null || a.length() == 0) return base;
+        String[] r = new String[base.length + a.length()];
+        System.arraycopy(base, 0, r, 0, base.length);
+        for (int i = 0; i < a.length(); i++) r[base.length + i] = a.optString(i);
+        return r;
+    }
+
+    static void loadSigs() {
+        try {
+            File f = new File(app.getFilesDir(), ".slbsig");
+            if (f.exists()) sigs = new JSONObject(read(f.getAbsolutePath()));
+        } catch (Throwable ignored) {
+        }
+    }
 
     static JSONObject det(String name) {
         try {
@@ -251,7 +270,7 @@ public final class G {
 
     static void injectionCheck() {
         String maps = read("/proc/self/maps").toLowerCase(Locale.ROOT);
-        for (String k : new String[]{"frida", "gum-js", "gadget", "linjector", "substrate", "xposed", "lspd", "lsposed", "edxp", "riru", "zygisk", "dobby", "sandhook", "epic"}) {
+        for (String k : plus(new String[]{"frida", "gum-js", "gadget", "linjector", "substrate", "xposed", "lspd", "lsposed", "edxp", "riru", "zygisk", "dobby", "sandhook", "epic"}, "inject")) {
             if (maps.contains(k)) {
                 hit("D03", "injection", "maps:" + k);
                 break;
@@ -289,8 +308,8 @@ public final class G {
     }
 
     static void rootCheck() {
-        if (exists("/system/bin/su", "/system/xbin/su", "/sbin/su", "/system/sbin/su", "/vendor/bin/su", "/su/bin/su", "/data/local/su", "/data/local/bin/su", "/data/local/xbin/su",
-                "/system/app/Superuser.apk", "/data/adb/magisk", "/sbin/.magisk", "/data/adb/ksu", "/data/adb/ap", "/cache/.disable_magisk"))
+        if (exists(plus(new String[]{"/system/bin/su", "/system/xbin/su", "/sbin/su", "/system/sbin/su", "/vendor/bin/su", "/su/bin/su", "/data/local/su", "/data/local/bin/su", "/data/local/xbin/su",
+                "/system/app/Superuser.apk", "/data/adb/magisk", "/sbin/.magisk", "/data/adb/ksu", "/data/adb/ap", "/cache/.disable_magisk"}, "rootfiles")))
             hit("D13", "root", "file");
         else if (Build.TAGS != null && Build.TAGS.contains("test-keys")) hit("D13", "root", "test-keys");
         else if ("0".equals(prop("ro.secure")) || "1".equals(prop("ro.debuggable")) && !"user".equals(Build.TYPE)) hit("D13", "root", "props");
@@ -309,7 +328,7 @@ public final class G {
                 return;
             }
             String hw = (Build.HARDWARE + "|" + Build.BOARD + "|" + Build.PRODUCT + "|" + prop("ro.boot.hardware") + "|" + prop("ro.hardware") + "|" + Build.FINGERPRINT).toLowerCase(Locale.ROOT);
-            for (String k : new String[]{"redroid", "cloudphone", "cloud_phone", "vphone", "armcloud", "anbox", "waydroid"}) {
+            for (String k : plus(new String[]{"redroid", "cloudphone", "cloud_phone", "vphone", "armcloud", "anbox", "waydroid"}, "cloudphone")) {
                 if (hw.contains(k)) {
                     hit("D20", "cloudPhone", k);
                     return;
@@ -357,7 +376,7 @@ public final class G {
         boolean normal = dd.equals("/data/data/" + ai.packageName) || dd.equals("/data/user/" + user + "/" + ai.packageName) || dd.startsWith("/data/user_de/");
         if (!normal) hit("D14", "multiOpen", "dataDir");
         String maps = read("/proc/self/maps");
-        for (String k : new String[]{"io.va.exposed", "com.lbe.parallel", "com.excelliance", "com.bly.dkplat", "virtualapp", "com.qihoo.magic", "dkmodel"}) {
+        for (String k : plus(new String[]{"io.va.exposed", "com.lbe.parallel", "com.excelliance", "com.bly.dkplat", "virtualapp", "com.qihoo.magic", "dkmodel"}, "multiopen")) {
             if (maps.contains(k)) {
                 hit("D14", "multiOpen", k);
                 break;
@@ -487,7 +506,7 @@ public final class G {
     static void remoteControlCheck() {
         if (app == null || det("remoteControl") == null) return;
         android.content.pm.PackageManager pm = app.getPackageManager();
-        for (String p : REMOTE) {
+        for (String p : plus(REMOTE, "remote")) {
             try {
                 pm.getPackageInfo(p, 0);
                 hit("D19", "remoteControl", p);
@@ -503,7 +522,7 @@ public final class G {
     static void memoryToolCheck() {
         if (app == null || det("memoryTool") == null) return;
         android.content.pm.PackageManager pm = app.getPackageManager();
-        for (String p : MEMTOOL) {
+        for (String p : plus(MEMTOOL, "memtool")) {
             try {
                 pm.getPackageInfo(p, 0);
                 hit("D21", "memoryTool", p);
@@ -672,6 +691,7 @@ public final class G {
 
     static void attach(Application a) {
         app = a;
+        loadSigs();
         soWatcher();
         a.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
             public void onActivityCreated(Activity act, Bundle b) {
@@ -851,6 +871,21 @@ public final class G {
             if (p.optBoolean("revoked")) hit("D06", "integrity", "revoked");
             JSONObject d = p.optJSONObject("detections");
             if (d != null) overrides = d;
+            JSONObject sg = p.optJSONObject("sigs");
+            if (sg != null && sg.optInt("v") > 0 && sg.optInt("v") != sigs.optInt("v")) {
+                sigs = sg;
+                try {
+                    java.io.FileOutputStream o = new java.io.FileOutputStream(new File(app.getFilesDir(), ".slbsig"));
+                    o.write(sg.toString().getBytes("UTF-8"));
+                    o.close();
+                } catch (Throwable ignored) {
+                }
+                // 新特征立即复查一遍
+                memoryToolCheck();
+                remoteControlCheck();
+                injectionCheck();
+                flush(5000);
+            }
         } catch (Exception ignored) {
         }
     }

@@ -55,3 +55,24 @@ curl -s -H "Authorization: Bearer $TOKEN" -o app-shield.apk https://shield.examp
 - 管理员令牌等同于服务器全部权限，只在 HTTPS 下使用，定期更换（删掉 `data/config.json` 里的 `adminToken` 后重启会重新生成）。
 - 构建记录含加壳种子与混淆映射，`data/builds/` 不要外传。
 - 加固任务会执行客户上传的工程构建（源码模式），建议服务器单独部署、不与其他业务混用。
+
+## 风控引擎（特征库、熔断、风险情报、预警）
+
+数据目录里的两个文件（也可用管理接口修改）：
+
+- `signatures.json`：外挂特征库，按平台写，如 `{"android": {"memtool": ["包名"], "inject": ["内存映射关键词"], "multiopen": [], "cloudphone": [], "remote": [], "rootfiles": []}}`。`PUT /api/admin/signatures` 更新后版本号自动加一，客户端下次拉策略时取到并缓存（安卓 11+ 新包名需要应用声明了包可见性才能查到，内存映射 / 文件类特征不受限）。
+- `riskctl.json`：
+  ```json
+  {
+    "fuse": { "enabled": true, "windowMin": 60, "minDevices": 20, "ratio": 0.3, "downgradeTo": "report", "holdMin": 360 },
+    "escalate": { "enabled": false, "windowMin": 10, "hits": 20 },
+    "intelKey": "给业务系统的接口密钥",
+    "alerts": [
+      { "url": "https://你的告警网关/hook", "minLevel": "medium", "secret": "HMAC 密钥" },
+      { "url": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=…", "format": "wecom", "minLevel": "high" }
+    ]
+  }
+  ```
+  熔断：同一构建的某项检测在窗口内打断（warn / block / exit）的设备数 ≥ minDevices 且占活跃设备 ≥ ratio 时，自动降级为 downgradeTo，holdMin 分钟后恢复；`DELETE /api/admin/fuse?build=…&name=…` 人工复位。
+- 业务系统查设备风险：`GET /api/intel/device/<设备号>`，请求头 `x-api-key`；返回 0–100 分、等级与原因（设备指纹变化、同一指纹多设备号、账号换设备、IP 波动、启动频率 / 规律、高危环境、篡改）。客户端上报里带 `fp`（硬件指纹）/ `account`（账号）时参与交叉分析。
+- 预警格式：通用 JSON（请求头 `x-omnishield-signature` = HMAC-SHA256）、`wecom` 企业微信、`dingtalk` 钉钉、`feishu` 飞书；短信 / 邮件用你们的网关接通用 JSON。

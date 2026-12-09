@@ -9,12 +9,15 @@ V=${1:+-app}
 W=build/w$V
 rm -rf $W && mkdir -p $W/classes $W/dex $W/gen
 APPATTR=""
+# CLEARTEXT=1：允许明文 HTTP（只用于连本机测试服务端）
+CLEAR=""
+[ -n "$CLEARTEXT" ] && CLEAR='android:usesCleartextTraffic="true"' && V="$V-http"
 [ -n "$1" ] && APPATTR='android:name=".PrefApp"'
 cat > $W/AndroidManifest.xml <<M
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.prefsdemo" android:versionCode="1" android:versionName="1.0">
     <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="29" />
-    <application android:label="@string/app_name" android:allowBackup="false" $APPATTR>
+    <application android:label="@string/app_name" android:allowBackup="false" $APPATTR $CLEAR>
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /></intent-filter>
         </activity>
