@@ -558,6 +558,10 @@
       },
       "speed": {
         "action": "report"
+      },
+      "_cloudPhone": "云手机识别（D-19）：进程 cgroup 带容器特征（docker / lxc / kubepods）、设备型号带云手机关键词，或同时满足传感器少于 3 个 + 无摄像头 + 电量 100% 且一直充电",
+      "cloudPhone": {
+        "action": "report"
       }
     },
     "_clipboard": "防泄露：clipboardClear = 应用转后台时清空剪贴板（会影响用户到其他应用粘贴，默认关）。后台任务预览保护用 detections.screenCapture.protectWindows（隐私模式：任务列表预览为黑、任务本身不隐藏）",

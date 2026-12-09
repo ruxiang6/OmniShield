@@ -2,7 +2,7 @@
 // 只用 API 10 起就有的 @ohos.* 接口，兼容 compatibleSdkVersion 4.0.0(10) 的工程。
 // 遵守华为 K 类规则：只检测、不 hook 系统库、不动态加载代码。
 const ACTIONS = { ignore: 0, log: 1, report: 2, warn: 3, block: 4, exit: 5 }
-export const DETS = ['debugger', 'injection', 'root', 'emulator', 'resign', 'usbDebug', 'screenCapture', 'proxy', 'vpn', 'screenShare', 'accessibility', 'multiOpen', 'integrity', 'speed']
+export const DETS = ['debugger', 'injection', 'root', 'emulator', 'resign', 'usbDebug', 'screenCapture', 'proxy', 'vpn', 'screenShare', 'accessibility', 'multiOpen', 'integrity', 'speed', 'cloudPhone']
 
 export function harmonyGuard(policy, buildId) {
   const H = policy.harmony || {}
@@ -37,6 +37,9 @@ import util from '@ohos.util';
 import notificationManager from '@ohos.notificationManager';
 import systemDateTime from '@ohos.systemDateTime';
 import pasteboard from '@ohos.pasteboard';
+import sensor from '@ohos.sensor';
+import camera from '@ohos.multimedia.camera';
+import batteryInfo from '@ohos.batteryInfo';
 
 class SlbEvent {
   code: string = '';
@@ -126,6 +129,7 @@ export class SlbGuard {
       SlbGuard.env();
       SlbGuard.clone();
       SlbGuard.speed();
+      SlbGuard.cloud();
     }, 0);
     // 运行期完整性（D-17）：启动后与之后每隔一段时间复检签名指纹与安装包文件
     setTimeout((): void => {
@@ -149,6 +153,7 @@ export class SlbGuard {
       if (SlbGuard.ticks % ${Math.max(1, Math.round(600 / interval))} === 0) {
         SlbGuard.resign();
         SlbGuard.integrity();
+        SlbGuard.cloud();
       }
       if (SlbGuard.server.length > 0) {
         SlbGuard.flush();
@@ -161,6 +166,56 @@ export class SlbGuard {
 
   private static lastTick: number = 0;
   private static hashing: boolean = false;
+
+  /**
+   * 云手机识别（D-19）：服务器上容器化运行的系统（云手机、群控）。只读接口、不需要权限：
+   *   强特征：进程 cgroup 里有 docker / lxc / kubepods / containerd；设备型号 / 硬件 / 品牌等字段带云手机关键词
+   *   弱特征（同时满足才判定）：传感器少于 3 个、没有摄像头、电量 100% 且一直在充电
+   */
+  static cloud(): void {
+    if (SlbGuard.act(14) === 0) {
+      return;
+    }
+    const tc: string = '${H.debug && H.testCloud ? String(H.testCloud).replace(/[^a-z]/g, '') : ''}'; // 只用于测试构建：用云手机特征替换输入，验证各判断分支
+    const cg: string = tc === 'cgroup' ? '0::/kubepods/besteffort/pod1' : (SlbGuard.read('/proc/self/cgroup') + SlbGuard.read('/proc/1/cgroup')).toLowerCase();
+    const ck: string[] = ['docker', 'lxc', 'kubepods', 'containerd'];
+    for (let i: number = 0; i < ck.length; i++) {
+      if (cg.indexOf(ck[i]) >= 0) {
+        SlbGuard.hit(14, 'cgroup:' + ck[i]);
+        return;
+      }
+    }
+    const hw: string = (deviceInfo.productModel + '|' + deviceInfo.hardwareModel + '|' + deviceInfo.brand + '|' + deviceInfo.manufacture + '|' + deviceInfo.marketName + '|' + deviceInfo.productSeries + '|' + deviceInfo.hardwareProfile + (tc === 'model' ? '|redroid_arm64' : '')).toLowerCase();
+    const hk: string[] = ['redroid', 'cloudphone', 'cloud_phone', 'cloud phone', 'vphone', 'armcloud', 'anbox', 'waydroid', 'cloudmobile'];
+    for (let i: number = 0; i < hk.length; i++) {
+      if (hw.indexOf(hk[i]) >= 0) {
+        SlbGuard.hit(14, 'model:' + hk[i]);
+        return;
+      }
+    }
+    let cams: number = -1;
+    try {
+      if (SlbGuard.ctx !== undefined) {
+        cams = camera.getCameraManager(SlbGuard.ctx).getSupportedCameras().length;
+      }
+    } catch (e) {
+      SlbGuard.log('cloud camera error ' + JSON.stringify(e));
+    }
+    if (tc === 'weak') {
+      cams = 0;
+    }
+    const soc: number = tc === 'weak' ? 100 : batteryInfo.batterySOC;
+    const plugged: boolean = tc === 'weak' ? true : batteryInfo.pluggedType !== batteryInfo.BatteryPluggedType.NONE;
+    sensor.getSensorList().then((list: Array<sensor.Sensor>): void => {
+      const n: number = tc === 'weak' ? 0 : list.length;
+      SlbGuard.log('cloud sensors=' + n.toString() + ' cams=' + cams.toString() + ' soc=' + soc.toString() + ' plugged=' + plugged.toString() + ' hw=' + hw);
+      if (n < 3 && cams === 0 && soc === 100 && plugged) {
+        SlbGuard.hit(14, 's' + n.toString() + 'c0b100');
+      }
+    }).catch((e: Error): void => {
+      SlbGuard.log('cloud sensor error ' + JSON.stringify(e));
+    });
+  }
 
   /** 防应用分身 / 多开（D-08）：系统「应用分身」的分身实例 appIndex 不为 0 */
   static clone(): void {
