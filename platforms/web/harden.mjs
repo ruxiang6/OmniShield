@@ -9,6 +9,7 @@ import { randomBytes } from 'crypto'
 import { PROJECT_ROOT, log, posix } from '../../core/util.mjs'
 import { writeReport } from '../../core/report.mjs'
 import { virtualizeJs } from './jsvmp.mjs'
+import { equivalentTransform, shellScript } from './equiv.mjs'
 
 const req = createRequire(join(PROJECT_ROOT, 'package.json'))
 const THIRD = /(^|\/)(node_modules|miniprogram_npm|vendor|vendors|lib|libs|third[-_]?party)(\/|$)|\.min\.js$|(^|\/)(chunk-vendors|jquery|vue(\.runtime)?|react(-dom)?|lodash|echarts|axios|moment)[.\-]/i
@@ -95,6 +96,29 @@ export async function hardenWeb(input, policy, opts = {}) {
     stats.vmpSkip.push(...r.skipped)
     return r.code
   }
+  // 指令等效转换（默认开启）与加壳（H5 经典脚本，web.shell = true；需要页面 CSP 允许 unsafe-eval）
+  stats.equiv = 0
+  stats.shell = 0
+  stats.shellSkip = 0
+  const pre = (code, module) => {
+    let c = vmp(code, module)
+    if (P.equivalent !== false) {
+      const r = equivalentTransform(c, { module, ratio: P.equivalentRatio ?? 0.5 })
+      stats.equiv += r.n
+      c = r.code
+    }
+    return c
+  }
+  const post = (code, module) => {
+    if (kind !== 'h5' || !P.shell || module) return code
+    const r = shellScript(code)
+    if (!r) {
+      stats.shellSkip++
+      return code
+    }
+    stats.shell++
+    return r
+  }
   const skip = [THIRD, ...(P.exclude || []).map((x) => new RegExp(x))]
   for (const f of walk(out)) {
     const rel = posix(relative(out, f))
@@ -104,7 +128,7 @@ export async function hardenWeb(input, policy, opts = {}) {
         continue
       }
       const src = readFileSync(f, 'utf8')
-      const code = O.obfuscate(vmp(src, isModule(src)), { ...opt, ...(isModule(src) ? { sourceType: 'module' } : {}) }).getObfuscatedCode()
+      const code = post(O.obfuscate(pre(src, isModule(src)), { ...opt, ...(isModule(src) ? { sourceType: 'module' } : {}) }).getObfuscatedCode(), isModule(src))
       writeFileSync(f, code)
       stats.files++
       stats.before += Buffer.byteLength(src)
@@ -117,7 +141,7 @@ export async function hardenWeb(input, policy, opts = {}) {
         const type = (/\btype\s*=\s*["']?([^"'\s>]+)/i.exec(attrs) || [])[1]
         if (type && !/^(text\/javascript|application\/javascript|module)$/i.test(type)) return m
         stats.inline++
-        const code = O.obfuscate(vmp(body, type === 'module'), { ...opt, ...(type === 'module' ? { sourceType: 'module' } : {}) }).getObfuscatedCode()
+        const code = post(O.obfuscate(pre(body, type === 'module'), { ...opt, ...(type === 'module' ? { sourceType: 'module' } : {}) }).getObfuscatedCode(), type === 'module')
         return `<script${attrs}>${code.replace(/<\/script/gi, '<\\/script')}</script>`
       })
       if (next !== html) writeFileSync(f, next)
@@ -136,6 +160,8 @@ export async function hardenWeb(input, policy, opts = {}) {
       findings.push({ level: 'error', id: 'syntax', msg: `${posix(relative(out, f))}：语法错误 ${e.message}` })
     }
   }
+  if (stats.equiv) findings.unshift({ level: 'ok', id: 'equiv', msg: `指令等效转换：${stats.equiv} 处运算 / 分支改写成语义相同的形式（位运算恒等式、比较换向与取反、逻辑非、if 分支翻转，每次随机）` })
+  if (P.shell && kind === 'h5') findings.unshift({ level: stats.shell ? 'ok' : 'warn', id: 'shell', msg: `加壳保护：${stats.shell} 段脚本整体加密，运行时解密后在全局作用域执行${stats.shellSkip ? `；${stats.shellSkip} 段（严格模式 / 顶层 let、const、class / 模块）不适用` : ''}；页面 CSP 需允许 unsafe-eval` })
   if (stats.vmpProtos) findings.unshift({ level: 'ok', id: 'vmp', msg: `JS 代码虚拟化（JSVMP）：${stats.vmpProtos} 个函数（含嵌套）编译成本次加固随机编码的字节码，由文件内的解释器执行${stats.vmpSkip.length ? `；${stats.vmpSkip.length} 个函数含不支持的结构保持原样（${[...new Set(stats.vmpSkip.map((x) => x.reason))].slice(0, 4).join('、')}）` : ''}` })
   else if (vmpOn) findings.unshift({ level: 'warn', id: 'vmp', msg: 'JS 代码虚拟化：没有匹配或可虚拟化的函数' })
   findings.unshift({ level: 'ok', id: 'js', msg: `混淆 ${stats.files} 个 JS 文件${stats.inline ? `、${stats.inline} 段页面内联脚本` : ''}（第三方库 ${stats.skipped} 个未处理）：控制流平坦化 + 字符串 RC4 加密 + 伪代码 + 表达式改写 + 禁止控制台输出 + 防调试${kind === 'h5' ? ' + 防格式化' : ''}${opt.domainLock ? ` + 域名绑定（${opt.domainLock.join('、')}）` : ''}` })

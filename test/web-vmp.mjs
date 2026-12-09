@@ -10,6 +10,7 @@ import { createRequire } from 'module'
 import { dirname, join } from 'path'
 import { fileURLToPath } from 'url'
 import { virtualizeJs } from '../platforms/web/jsvmp.mjs'
+import { equivalentTransform } from '../platforms/web/equiv.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(HERE, '..', '..', '..')
@@ -103,6 +104,26 @@ const runIn = (code, after) => {
   check('解释器不用 eval / new Function（微信小程序可用），不含 ES2015+ 语法', !/\beval\s*\(|new Function|Function\s*\(/.test(rt.replace(/Function\.prototype/g, '')) && !/=>|`|\*\*|\.\.\./.test(rt), '')
   // 原版函数体不再出现在产物里
   check('被虚拟化函数的源码不再以明文出现', !x.includes('fib(n - 1) + fib(n - 2)') && !x.includes("r += 'two'"))
+}
+
+// 5. 指令等效转换（全部可改写处都改写）：特性集与 lodash 结果一致；与虚拟化叠加
+{
+  const src = readFileSync(join(HERE, 'fixtures', 'web-vmp', 'features.js'), 'utf8')
+  const call = (code) => runIn(code, `(function(){ var o = {}; Object.keys(T).forEach(function (k) { try { o[k] = T[k](); } catch (e) { o[k] = 'THROW:' + e.name; } }); return o; })()`)
+  const r = equivalentTransform(src, { ratio: 1 })
+  const both = equivalentTransform(virtualizeJs(src, { all: true }).code, { ratio: 1 })
+  const a = call(src)
+  const b = call(r.code)
+  const c = call(both.code)
+  const bad = Object.keys(a).filter((k) => ser(a[k]) !== ser(b[k]) || ser(a[k]) !== ser(c[k]))
+  check(`指令等效转换：特性集 ${r.n} 处改写（叠加虚拟化后再改写 ${both.n} 处），结果逐项一致`, !bad.length && r.n > 10, bad.map((k) => `${k}: ${ser(a[k])} ≠ ${ser(b[k])} / ${ser(c[k])}`).join(' | ').slice(0, 400))
+  const lsrc = readFileSync(req.resolve('lodash/lodash.js'), 'utf8')
+  const lr = equivalentTransform(lsrc, { ratio: 1 })
+  const calls = `[_.chunk([1,2,3,4,5],2), _.sortBy([3,1,2]), _.isEqual({a:[1,{b:2}]},{a:[1,{b:2}]}), _.camelCase('Foo Bar'), _.template('<%= a %>!')({a:1}), _.cloneDeep({x:[1,2]}), _.uniq([1,1,2]), _.get({a:{b:[5]}},'a.b[0]'), _.range(10).filter(function(n){return n % 3;}), _.merge({a:{b:1}},{a:{c:2}}), _.debounce !== undefined, _.toNumber('0x1f'), _.clamp(-3, 0, 5), _.padEnd('x', 4, '-')]`
+  const x = runIn(lsrc, calls)
+  const y = runIn(lr.code, calls)
+  check(`指令等效转换：lodash 全库 ${lr.n} 处改写，API 结果一致`, ser(x) === ser(y) && lr.n > 500, ser(y).slice(0, 200))
+  check('指令等效转换：多态（两次改写结果不同）', equivalentTransform(src).code !== equivalentTransform(src).code)
 }
 
 console.log(`\n${fail ? '✖' : '✔'} ${pass} 项通过，${fail} 项失败`)

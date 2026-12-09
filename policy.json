@@ -601,7 +601,12 @@
     "vmp": {
       "include": [],
       "all": false
-    }
+    },
+    "_equivalent": "指令等效转换（BK-070）：位运算恒等式、比较换向 / 取反、逻辑非、if 分支翻转，按 equivalentRatio 概率随机改写；只改操作数是变量 / 常量的位置",
+    "equivalent": true,
+    "equivalentRatio": 0.5,
+    "_shell": "加壳保护（BK-070，只用于 H5 经典脚本）：整段脚本加密，运行时解密执行；严格模式 / 顶层 let、const、class / 模块脚本不加壳；页面 CSP 必须允许 unsafe-eval，所以默认关闭",
+    "shell": false
   },
   "desktop": {
     "_native": "桌面原生程序：antiDebug 启动反调试、integrity 解密后代码哈希校验；vmp.include = 要虚拟化的函数名通配（arm64：Linux ELF 与 macOS Mach-O，需要符号表）",
