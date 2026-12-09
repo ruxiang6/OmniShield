@@ -596,7 +596,12 @@
     "cffThreshold": 0.75,
     "deadCodeThreshold": 0.3,
     "exclude": [],
-    "reservedStrings": []
+    "reservedStrings": [],
+    "_vmp": "JS 代码虚拟化（BK-070 JSVMP）：include 填函数名通配（如 [\"sign*\", \"encrypt\"]），或在函数体第一句写 'use vmp'；all = true 虚拟化全部可虚拟化的函数（会明显变慢，只建议用于小文件）。async / 生成器 / class / 解构等结构的函数保持原样",
+    "vmp": {
+      "include": [],
+      "all": false
+    }
   },
   "desktop": {
     "_native": "桌面原生程序：antiDebug 启动反调试、integrity 解密后代码哈希校验；vmp.include = 要虚拟化的函数名通配（arm64：Linux ELF 与 macOS Mach-O，需要符号表）",

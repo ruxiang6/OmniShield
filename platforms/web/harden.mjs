@@ -8,6 +8,7 @@ import { basename, join, relative, resolve } from 'path'
 import { randomBytes } from 'crypto'
 import { PROJECT_ROOT, log, posix } from '../../core/util.mjs'
 import { writeReport } from '../../core/report.mjs'
+import { virtualizeJs } from './jsvmp.mjs'
 
 const req = createRequire(join(PROJECT_ROOT, 'package.json'))
 const THIRD = /(^|\/)(node_modules|miniprogram_npm|vendor|vendors|lib|libs|third[-_]?party)(\/|$)|\.min\.js$|(^|\/)(chunk-vendors|jquery|vue(\.runtime)?|react(-dom)?|lodash|echarts|axios|moment)[.\-]/i
@@ -82,7 +83,18 @@ export async function hardenWeb(input, policy, opts = {}) {
   rmSync(out, { recursive: true, force: true })
   cpSync(input, out, { recursive: true })
   const opt = options(kind, P, seed)
-  const stats = { files: 0, inline: 0, skipped: 0, before: 0, after: 0 }
+  const stats = { files: 0, inline: 0, skipped: 0, before: 0, after: 0, vmp: 0, vmpProtos: 0, vmpSkip: [] }
+  // JS 代码虚拟化（BK-070）：web.vmp.include（函数名通配）/ web.vmp.all，或函数体首句 'use vmp'；先虚拟化再混淆（解释器一起混淆）
+  const VP = P.vmp || {}
+  const vmpOn = VP.enabled !== false && (VP.all || (VP.include || []).length > 0)
+  const vmp = (code, module) => {
+    if (!vmpOn && !code.includes('use vmp')) return code
+    const r = virtualizeJs(code, { include: VP.include || [], all: !!VP.all, module })
+    stats.vmp += r.funcs.length
+    stats.vmpProtos += r.protos || 0
+    stats.vmpSkip.push(...r.skipped)
+    return r.code
+  }
   const skip = [THIRD, ...(P.exclude || []).map((x) => new RegExp(x))]
   for (const f of walk(out)) {
     const rel = posix(relative(out, f))
@@ -92,7 +104,7 @@ export async function hardenWeb(input, policy, opts = {}) {
         continue
       }
       const src = readFileSync(f, 'utf8')
-      const code = O.obfuscate(src, { ...opt, ...(isModule(src) ? { sourceType: 'module' } : {}) }).getObfuscatedCode()
+      const code = O.obfuscate(vmp(src, isModule(src)), { ...opt, ...(isModule(src) ? { sourceType: 'module' } : {}) }).getObfuscatedCode()
       writeFileSync(f, code)
       stats.files++
       stats.before += Buffer.byteLength(src)
@@ -105,7 +117,7 @@ export async function hardenWeb(input, policy, opts = {}) {
         const type = (/\btype\s*=\s*["']?([^"'\s>]+)/i.exec(attrs) || [])[1]
         if (type && !/^(text\/javascript|application\/javascript|module)$/i.test(type)) return m
         stats.inline++
-        const code = O.obfuscate(body, { ...opt, ...(type === 'module' ? { sourceType: 'module' } : {}) }).getObfuscatedCode()
+        const code = O.obfuscate(vmp(body, type === 'module'), { ...opt, ...(type === 'module' ? { sourceType: 'module' } : {}) }).getObfuscatedCode()
         return `<script${attrs}>${code.replace(/<\/script/gi, '<\\/script')}</script>`
       })
       if (next !== html) writeFileSync(f, next)
@@ -124,6 +136,8 @@ export async function hardenWeb(input, policy, opts = {}) {
       findings.push({ level: 'error', id: 'syntax', msg: `${posix(relative(out, f))}：语法错误 ${e.message}` })
     }
   }
+  if (stats.vmpProtos) findings.unshift({ level: 'ok', id: 'vmp', msg: `JS 代码虚拟化（JSVMP）：${stats.vmpProtos} 个函数（含嵌套）编译成本次加固随机编码的字节码，由文件内的解释器执行${stats.vmpSkip.length ? `；${stats.vmpSkip.length} 个函数含不支持的结构保持原样（${[...new Set(stats.vmpSkip.map((x) => x.reason))].slice(0, 4).join('、')}）` : ''}` })
+  else if (vmpOn) findings.unshift({ level: 'warn', id: 'vmp', msg: 'JS 代码虚拟化：没有匹配或可虚拟化的函数' })
   findings.unshift({ level: 'ok', id: 'js', msg: `混淆 ${stats.files} 个 JS 文件${stats.inline ? `、${stats.inline} 段页面内联脚本` : ''}（第三方库 ${stats.skipped} 个未处理）：控制流平坦化 + 字符串 RC4 加密 + 伪代码 + 表达式改写 + 禁止控制台输出 + 防调试${kind === 'h5' ? ' + 防格式化' : ''}${opt.domainLock ? ` + 域名绑定（${opt.domainLock.join('、')}）` : ''}` })
   findings.push({ level: 'ok', id: 'poly', msg: `多态：本次随机种子 ${seed}，每次加固产物都不同` })
   if (kind === 'miniprogram') {

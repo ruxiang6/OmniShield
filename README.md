@@ -30,7 +30,7 @@
 | **安卓** APK / AAB / SDK | DEX 整体加密加壳（密钥绑定签名证书）、字符串加密、函数抽取、**DEX 虚拟化（VMP）**、**Java2C**、控制流平坦化、SO 加壳 / 防盗用 / 防 Hook、**SO 虚拟化（arm64，含 NEON 向量指令）**、全文件完整性、数据库与配置透明加密、多渠道 | NDK C/C++ 混淆 | 调试 / 注入 / Frida / Root / 模拟器 / 云手机 / 多开 / 代理 / 投屏 / 无障碍滥用 / 远控 / 修改器 / 虚拟定位 / 界面劫持 |
 | **iOS** IPA / 源码 | 注入防护动态库 + 重签名 | OC / Swift / C 字符串加密、平坦化、虚假控制流、符号混淆 | 越狱 / 调试 / 注入 / Hook / 方法交换 / 代理 / 截屏录屏 / 重签名 / 完整性 |
 | **鸿蒙 NEXT** | HAP 安全检测与重签名（遵守华为规则：不加壳、不改 .abc） | ArkTS 源到源混淆、C/C++ 混淆、首选项 / 数据库 / rawfile 加密、证书固定、崩溃堆栈还原 | 调试 / 注入 / Root / 模拟器 / 代理 / VPN / 投屏 / 无障碍 / 分身 / 完整性 / 变速 |
-| **H5 / 小程序** | — | JS 平坦化、字符串加密、伪代码、防调试、域名绑定、多态 | 禁止控制台、反调试 |
+| **H5 / 小程序** | — | **JS 虚拟化（JSVMP）**、JS 平坦化、字符串加密、伪代码、防调试、域名绑定、多态 | 禁止控制台、反调试 |
 | **桌面** | Electron 安装包；**Linux ELF / Windows PE（x64 / x86）加壳**（代码段加密 + 加载桩 + 反调试 + 完整性）；**macOS Mach-O** 注入防护；**函数虚拟化**（arm64 / x86_64，Linux / Windows / macOS） | Electron JS 深度混淆 + 主进程加壳 | 反调试、反注入、代码与资源完整性 |
 
 另有**安全组件包**（`shield kit`）：AES / SM4 密钥白盒、交易签名（白盒 CMAC）、四端安全键盘、鸿蒙国密 SDK、[动态模块（热更新）签名校验](docs/动态模块签名.md)（iOS / 安卓，防篡改 + 防回滚）；以及**风控后端**：风险上报（ECDSA 签名响应）、策略实时下发、设备吊销、控制台。
@@ -112,6 +112,7 @@ node shield.mjs harden ./server-bin --target desktop     # Linux ELF / Windows P
 - **Android**: DEX encryption & packing bound to the signing certificate, string encryption, method extraction, **DEX virtualization (VMP)**, **Java2C**, control-flow flattening, SO packing / anti-theft / anti-hook, **arm64 SO virtualization (incl. NEON SIMD)**, full-file integrity, transparent SQLite & SharedPreferences encryption, multi-channel builds.
 - **iOS / macOS**: guard dylib injection + re-signing; ObjC / Swift / C source obfuscation; jailbreak, debugger, injection, hook, swizzle, re-sign and integrity checks.
 - **HarmonyOS NEXT**: ArkTS source-to-source obfuscation, C/C++ obfuscation, data encryption, certificate pinning, crash-stack restoration — fully compliant with Huawei's rules (no packing, no .abc rewriting).
+- **H5 / mini-programs**: JS virtualization (JSVMP, no eval), control-flow flattening, string encryption, anti-debug, domain lock.
 - **Desktop**: Electron hardening; Linux ELF and Windows PE (x64 / x86) packing with anti-debug and integrity; macOS Mach-O guard injection; arm64 / x86_64 function virtualization.
 - **Hot-update module signing**: ECDSA-signed manifests verified by the iOS / Android SDK (tamper, bundle binding, expiry and anti-rollback checks).
 - **Verifiable**: every build is self-checked (round-trip decryption, verifier passes, plaintext gone) and produces an HTML report.

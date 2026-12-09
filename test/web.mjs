@@ -94,6 +94,11 @@ check('小程序：第三方库（miniprogram_npm）未改动', readFileSync(joi
 const mp2 = join(T, 'mp2')
 await quiet(() => hardenWeb(mpSrc, loadPolicy(), { out: mp2 }))
 check('小程序：多态（两次加固产物不同）', readFileSync(join(mp2, 'utils/util.js'), 'utf8') !== mpUtil)
+// 小程序 + JS 代码虚拟化（全部函数）：仍然没有动态执行代码，结果一致
+const mpV = join(T, 'mp-vmp')
+await quiet(() => hardenWeb(mpSrc, deepMerge(loadPolicy(), { web: { vmp: { all: true } } }), { out: mpV }))
+const mpC = runMiniProgram(mpV)
+check('小程序 + JS 虚拟化：没有动态执行代码、页面方法结果与原版一致', mpC.forbidden.length === 0 && mpA.result === mpC.result && /SLB|__v[0-9a-f]{8}|function/.test(readFileSync(join(mpV, 'utils/util.js'), 'utf8')), `${mpC.forbidden.join(' | ')} ${mpC.result.slice(0, 120)}`)
 
 // ── H5 ────────────────────────────────────────
 const h5Src = join(HERE, 'fixtures', 'h5')
@@ -138,6 +143,10 @@ const runH5 = (url) =>
   })
 const a = await runH5(`file://${join(h5Src, 'index.html')}`)
 const b = await runH5(`file://${join(h5Out, 'index.html')}`)
+const h5V = join(T, 'h5-vmp')
+await quiet(() => hardenWeb(h5Src, deepMerge(loadPolicy(), { web: { vmp: { all: true } } }), { out: h5V }))
+const cV = await runH5(`file://${join(h5V, 'index.html')}`)
+check('H5 + JS 虚拟化（全部函数，外部脚本 + 内联脚本）：渲染结果与原版一致', a.out.startsWith('H5_OK') && cV.out === a.out, `虚拟化版「${cV.out}」`)
 check('H5：加固版渲染结果与原版一致（外部脚本 + 内联脚本）', a.out.startsWith('H5_OK') && a.out === b.out, `原版「${a.out}」 加固版「${b.out}」`)
 check('H5：控制台输出被屏蔽', a.logs.some((l) => /SHOULD_BE_SILENCED/.test(l)) && !b.logs.some((l) => /SHOULD_BE_SILENCED/.test(l)), `原版 ${a.logs.length} 条 / 加固版 ${b.logs.filter((l) => /SILENCED/.test(l)).length} 条`)
 const appJs = readFileSync(join(h5Out, 'js/app.js'), 'utf8')
