@@ -105,27 +105,25 @@ export async function hardenMacho(input, policy, opts = {}) {
     const hardened = /flags=0x[0-9a-f]*\(.*runtime/.test(orig)
     log.ok(`${name}  ${isApp ? '.app' : isDylib ? '动态库' : '可执行程序'}  切片：${sls.map((s) => s.arch).join('、')}${hardened ? '  hardened runtime' : ''}`)
 
-    // 1.5 arm64 函数虚拟化（desktop.native.vmp.include）：改写主程序文件与 bin（完整性清单按改写后的代码算）
-    let vmC = null
+    // 1.5 函数虚拟化（desktop.native.vmp.include，arm64 与 x86_64 切片各自翻译）：改写主程序文件与 bin（完整性清单按改写后的代码算）
+    const vmC = {}
     const vpats = (policy.desktop?.native?.vmp?.include || []).map(glob)
     if (vpats.length && !isDylib) {
-      const arm = sls.find((x) => x.arch === 'arm64')
-      if (!arm) add('warn', 'vmp', '函数虚拟化只支持 arm64 切片，本程序没有 arm64')
-      else {
+      for (const sl of sls.filter((x) => x.arch === 'arm64' || x.arch === 'x86_64')) {
         const cur = readFileSync(exe)
-        const armCur = slices(cur).find((x) => x.arch === 'arm64')
-        const r = virtualizeMacho(cur, armCur, vpats, policy.desktop?.native?.vmp?.maxFunctions)
-        if (r.skip) add('warn', 'vmp', `函数虚拟化未执行：${r.skip}`)
+        const slCur = slices(cur).find((x) => x.arch === sl.arch)
+        const r = virtualizeMacho(cur, slCur, vpats, policy.desktop?.native?.vmp?.maxFunctions)
+        if (r.skip) add('warn', 'vmp', `函数虚拟化（${sl.arch}）未执行：${r.skip}`)
         else {
           writeFileSync(exe, cur)
           // bin 用同样的改写（偏移相同：去签名 / 删加载命令只改头部）
-          const armBin = arm
-          for (const [name, f] of machoFunctions(bin, armBin)) if (r.funcs.includes(name)) cur.copy(bin, f.off, f.off - armBin.off + armCur.off, f.off - armBin.off + armCur.off + f.size)
-          vmC = r.c
-          add('ok', 'vmp', `函数虚拟化：${r.funcs.length} 个函数（${r.insns} 条 arm64 指令）转成随机编码的虚拟指令，原机器码抹掉，解释器编进防护库`)
+          for (const [name, f] of machoFunctions(bin, sl)) if (r.funcs.includes(name)) cur.copy(bin, f.off, f.off - sl.off + slCur.off, f.off - sl.off + slCur.off + f.size)
+          vmC[sl.arch] = r.c
+          add('ok', 'vmp', `函数虚拟化（${sl.arch}）：${r.funcs.length} 个函数（${r.insns} 条指令）转成随机编码的虚拟指令，原机器码抹掉，解释器编进防护库`)
         }
-        for (const x of (r.skipped || []).slice(0, 8)) add('warn', 'vmp', `未虚拟化 ${x}`)
+        for (const x of (r.skipped || []).slice(0, 8)) add('warn', 'vmp', `未虚拟化（${sl.arch}）${x}`)
       }
+      if (!sls.some((x) => x.arch === 'arm64' || x.arch === 'x86_64')) add('warn', 'vmp', '函数虚拟化只支持 arm64 / x86_64 切片')
     }
 
     // 2. 防护库：完整性清单 → 生成防护代码 → 字符串加密 + 平坦化 → 按切片编译
@@ -138,9 +136,10 @@ export async function hardenMacho(input, policy, opts = {}) {
     for (const s of sls) {
       const o = join(work, `${libName}.${s.arch}`)
       const extra = []
-      if (vmC && s.arch === 'arm64') {
-        writeFileSync(join(work, 'vm.c'), vmC)
-        extra.push(join(work, 'vm.c'))
+      if (vmC[s.arch]) {
+        writeFileSync(join(work, `vm_${s.arch}.c`), vmC[s.arch])
+        extra.push(join(work, `vm_${s.arch}.c`))
+        if (s.arch === 'x86_64') extra.push('-mno-red-zone')
       }
       try {
         execFileSync('xcrun', ['--sdk', 'macosx', 'clang', '-target', `${s.arch}-apple-macos${s.minos || '11.0'}`, '-fobjc-arc', '-O2', '-w', '-dynamiclib', '-fvisibility=hidden', '-framework', 'Foundation', '-framework', 'AppKit', '-install_name', loadPath, srcFile, ...extra, '-o', o], { stdio: ['ignore', 'pipe', 'pipe'] })

@@ -230,3 +230,18 @@ export function dataSlot(buf, sl) {
   const slot = Math.ceil(end / 8) * 8
   return slot + 8 <= d.vmaddr + d.vmsize ? slot : 0
 }
+
+/** LC_DATA_IN_CODE：代码段里的数据区（x86_64 跳转表等），返回 [{ off: 文件绝对偏移, len }] */
+export function dataInCode(buf, sl) {
+  let c = sl.off + (sl.is64 === false ? 28 : 32)
+  const res = []
+  for (let i = 0; i < sl.ncmds; i++) {
+    if (buf.readUInt32LE(c) === 0x29) {
+      const off = buf.readUInt32LE(c + 8)
+      const size = buf.readUInt32LE(c + 12)
+      for (let o = 0; o + 8 <= size; o += 8) res.push({ off: sl.off + buf.readUInt32LE(sl.off + off + o), len: buf.readUInt16LE(sl.off + off + o + 4) })
+    }
+    c += buf.readUInt32LE(c + 4)
+  }
+  return res
+}

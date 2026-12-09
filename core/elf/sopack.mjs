@@ -13,6 +13,7 @@ import { fileURLToPath } from 'url'
 import { SHIELD_DIR, CACHE_DIR } from '../util.mjs'
 import { ABIS, sdk } from '../toolchain.mjs'
 import { encodeIns, funcSymbols, makeVmPerm, redirect, translateA64 } from './sovmp.mjs'
+import { translateX64, makeX64Perm, encodeX64, redirectX64 } from '../x64vm.mjs'
 import { elfSymbols } from '../cli.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -21,7 +22,7 @@ const MACHINE = { 183: 'arm64-v8a', 40: 'armeabi-v7a', 62: 'x86_64', 3: 'x86' }
 /** 编译加载桩为平坦二进制（按源码哈希缓存）：返回 { bin, entry, params } */
 export function buildStub(abi, withVm = false) {
   const src = join(HERE, 'stub', 'sostub.c')
-  const vsrc = join(HERE, 'stub', 'sovm.c')
+  const vsrc = join(HERE, 'stub', abi === 'x86_64' ? 'sovm_x64.c' : 'sovm.c')
   const h = createHash('sha256').update(readFileSync(src)).update(readFileSync(join(HERE, '..', 'native', 'crypto.h'))).update(abi).update(withVm ? readFileSync(vsrc) : '').digest('hex').slice(0, 12) + (withVm ? '-vm' : '')
   const dir = join(CACHE_DIR, `sostub-${h}`)
   const bin = join(dir, 'stub.bin')
@@ -37,7 +38,7 @@ export function buildStub(abi, withVm = false) {
     if (withVm) {
       // SO 虚拟化解释器（只有 arm64）：同一个平坦映像
       const vobj = join(dir, 'sovm.o')
-      execFileSync('clang', ['-target', A.triple, ...A.flags, '-std=c11', '-O2', '-fPIC', '-ffreestanding', '-fno-stack-protector', '-fvisibility=hidden', '-fno-jump-tables', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '-fno-math-errno', '-w', '-nostdinc', '-isystem', `${res}/include`, '-c', vsrc, '-o', vobj], { stdio: 'pipe' })
+      execFileSync('clang', ['-target', A.triple, ...A.flags, ...(abi === 'x86_64' ? ['-mno-red-zone'] : []), '-std=c11', '-O2', '-fPIC', '-ffreestanding', '-fno-stack-protector', '-fvisibility=hidden', '-fno-jump-tables', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '-fno-math-errno', '-w', '-nostdinc', '-isystem', `${res}/include`, '-c', vsrc, '-o', vobj], { stdio: 'pipe' })
       objs.push(vobj)
     }
     // 链接脚本：入口函数放最前，所有内容合成一个从 0 开始的平坦映像（只有 PC 相对引用，没有需要动态重定位的地址）
@@ -119,31 +120,34 @@ export function packSo(buf, pkg, opts = {}) {
   const segOff = Math.ceil(buf.length / align) * align
   // SO 虚拟化（BK-012，arm64）：选中函数翻译成虚拟指令，入口改成跳解释器
   let vm = null
-  if (opts.vmp && abi === 'arm64-v8a') {
+  // x86_64：桌面 Linux（opts.desktop）启用；安卓 x86_64 暂不启用（未在 x86_64 设备实测）
+  const x64 = abi === 'x86_64'
+  if (opts.vmp && (abi === 'arm64-v8a' || (x64 && opts.desktop))) {
     const text = e.sh.find((s) => s.n === '.text')
     const seen = new Set()
     const picked = []
     const skipped = []
     for (const [name, f] of funcSymbols(buf, e)) {
       if (!opts.vmp(name) || seen.has(f.vaddr)) continue
-      if (f.vaddr < text.addr || f.vaddr + f.size > text.addr + text.size || f.vaddr % 4 || f.size < 20) {
+      if (f.vaddr < text.addr || f.vaddr + f.size > text.addr + text.size || (!x64 && f.vaddr % 4) || f.size < (x64 ? 16 : 20)) {
         skipped.push(`${name}：不在 .text 或太短`)
         continue
       }
       seen.add(f.vaddr)
       const off = f.vaddr - text.addr + text.offset
-      const t = translateA64(buf.subarray(off, off + f.size), f.vaddr)
+      const t = x64 ? translateX64(buf.subarray(off, off + f.size), f.vaddr) : translateA64(buf.subarray(off, off + f.size), f.vaddr)
       if (t.reason) skipped.push(`${name}：${t.reason}`)
-      else picked.push({ name, ...f, off, ins: t.ins })
+      else if (x64 && !redirectX64(buf.subarray(off, off + f.size), f.vaddr, 0, { entry: 0 }, t.keep)) skipped.push(`${name}：太短`)
+      else picked.push({ name, ...f, off, ins: t.ins, keep: t.keep })
       if (picked.length >= (opts.vmpMax || 500)) break
     }
-    if (picked.length) vm = { picked, skipped, perm: makeVmPerm(), key: randomBytes(32) }
+    if (picked.length) vm = { picked, skipped, perm: x64 ? makeX64Perm() : makeVmPerm(), key: randomBytes(32) }
     else if (skipped.length) vm = { picked, skipped }
   }
   const stub = buildStub(abi, !!vm?.picked.length)
   if (vm?.picked.length) {
     buf = Buffer.from(buf)
-    vm.picked.forEach((f, id) => redirect(f.vaddr, f.size, id, segVaddr + stub.vmEntry).copy(buf, f.off))
+    vm.picked.forEach((f, id) => (x64 ? redirectX64(buf.subarray(f.off, f.off + f.size), f.vaddr, id, { entry: segVaddr + stub.vmEntry }, f.keep) : redirect(f.vaddr, f.size, id, segVaddr + stub.vmEntry)).copy(buf, f.off))
   }
   const hash = createHash('sha256')
   for (const r of enc.filter((x) => x.n === '.text')) hash.update(buf.subarray(r.offset, r.offset + r.size))
@@ -162,7 +166,7 @@ export function packSo(buf, pkg, opts = {}) {
     const tab = Buffer.alloc(vm.picked.length * 24)
     const blobs = []
     vm.picked.forEach((f, id) => {
-      const code = encodeIns(f.ins, vm.perm)
+      const code = x64 ? encodeX64(f.ins, vm.perm) : encodeIns(f.ins, vm.perm)
       for (let off = 0; off < code.length; off += 64) {
         const ks = chachaBlock(vm.key, ((off >>> 6) + id * 0x01000000) >>> 0)
         for (let k = 0; k < 64 && off + k < code.length; k++) code[off + k] ^= ks[k]

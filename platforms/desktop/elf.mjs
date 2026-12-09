@@ -1,7 +1,7 @@
 // 桌面端原生程序加固：Linux ELF（可执行程序 / 共享库，x86_64 / arm64），复用 core/elf 的加壳与虚拟化
 //   · 代码段 .text 与常量段 .rodata 加密，注入加载桩：可执行程序改入口点（跳板保留启动寄存器），共享库加 DT_INIT
 //   · 加载桩：反调试（TracerPid）、解密、代码完整性（解密后哈希与加固时一致，文件被改即终止）
-//   · arm64：可选函数虚拟化（desktop.native.vmp.include = 函数名通配）
+//   · arm64 / x86_64：可选函数虚拟化（desktop.native.vmp.include = 函数名通配）
 //   · 产物落盘前做静态复检：按产物自带参数还原，必须与原文件逐字节一致
 import { readFileSync, writeFileSync, statSync, chmodSync } from 'fs'
 import { basename, resolve } from 'path'
@@ -47,9 +47,9 @@ export async function hardenElf(input, policy, opts = {}) {
   add('ok', 'pack', `代码加壳：${r.ranges.map((x) => `${x.n}（${(x.size / 1024).toFixed(1)} KB）`).join('、')} 已加密；${r.exec ? '入口点改到加载桩（保留启动寄存器后跳回原入口）' : '共享库以 DT_INIT 最先解密'}`)
   if (P.antiDebug !== false) add('ok', 'antidebug', '反调试：启动时检查 TracerPid，被 gdb / strace 等附加即终止')
   if (P.integrity !== false) add('ok', 'integrity', '完整性：解密后代码哈希与加固时比对，文件被改 / 打补丁即终止')
-  if (vmPatched) add('ok', 'vmp', `函数虚拟化：${r.vm.funcs.length} 个函数（${r.vm.insns} 条 arm64 指令）转成随机编码的虚拟指令`)
+  if (vmPatched) add('ok', 'vmp', `函数虚拟化（${r.abi === 'x86_64' ? 'x86_64' : 'arm64'}）：${r.vm.funcs.length} 个函数（${r.vm.insns} 条指令）转成随机编码的虚拟指令`)
   for (const x of (r.vm?.skipped || []).slice(0, 8)) add('warn', 'vmp', `未虚拟化 ${x}`)
-  if (pats.length && r.abi !== 'arm64-v8a') add('warn', 'vmp', '函数虚拟化只支持 arm64，本文件未虚拟化')
+  if (pats.length && !['arm64-v8a', 'x86_64'].includes(r.abi)) add('warn', 'vmp', '函数虚拟化只支持 arm64 / x86_64，本文件未虚拟化')
   const errors = findings.filter((x) => x.level === 'error').length
   if (!errors) {
     writeFileSync(out, r.buf)

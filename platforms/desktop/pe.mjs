@@ -11,15 +11,18 @@ import { fileURLToPath } from 'url'
 import { SHIELD_DIR, CACHE_DIR } from '../../core/util.mjs'
 import { sdk } from '../../core/toolchain.mjs'
 import { elfSymbols } from '../../core/cli.mjs'
+import { translateX64, makeX64Perm, encodeX64, redirectX64 } from '../../core/x64vm.mjs'
+import { chachaBlock as vmChacha } from '../../core/elf/sopack.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const align = (v, a) => Math.ceil(v / a) * a
 
 /** 编译加载桩为平坦映像（ELF 目标、位置无关、Windows API 按 ms_abi 调用），按源码哈希缓存 */
-export function buildPeStub(arch = 'x64') {
+export function buildPeStub(arch = 'x64', withVm = false) {
   const src = join(HERE, 'pe', 'pestub.c')
   const hdr = join(SHIELD_DIR, 'core', 'native', 'crypto.h')
-  const h = createHash('sha256').update(readFileSync(src)).update(readFileSync(hdr)).update(arch).digest('hex').slice(0, 12)
+  const vsrc = join(SHIELD_DIR, 'core', 'elf', 'stub', 'sovm_x64.c')
+  const h = createHash('sha256').update(readFileSync(src)).update(readFileSync(hdr)).update(arch).update(withVm ? readFileSync(vsrc) : '').digest('hex').slice(0, 12) + (withVm ? '-vm' : '')
   const dir = join(CACHE_DIR, `pestub-${arch}-${h}`)
   const bin = join(dir, 'stub.bin')
   const meta = join(dir, 'stub.json')
@@ -29,14 +32,21 @@ export function buildPeStub(arch = 'x64') {
     const res = execFileSync('clang', ['-print-resource-dir'], { encoding: 'utf8' }).trim()
     const obj = join(dir, 'stub.o')
     execFileSync('clang', ['-target', arch === 'x86' ? 'i386-linux-gnu' : 'x86_64-linux-gnu', '-std=c11', '-O2', '-fPIC', '-ffreestanding', '-fno-stack-protector', '-mno-red-zone', '-fno-jump-tables', '-fno-builtin', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '-fvisibility=hidden', '-w', '-nostdinc', '-isystem', `${res}/include`, '-c', src, '-o', obj], { stdio: 'pipe' })
+    const objs = [obj]
+    if (withVm) {
+      // x64 函数虚拟化解释器（与 Linux / macOS 同一份源码；VirtualAlloc 经 slb_pe_api）
+      const vobj = join(dir, 'sovm.o')
+      execFileSync('clang', ['-target', 'x86_64-linux-gnu', '-DSLB_PE', '-std=c11', '-O2', '-fPIC', '-ffreestanding', '-fno-stack-protector', '-mno-red-zone', '-fno-jump-tables', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '-fno-math-errno', '-fvisibility=hidden', '-w', '-nostdinc', '-isystem', `${res}/include`, '-c', vsrc, '-o', vobj], { stdio: 'pipe' })
+      objs.push(vobj)
+    }
     const ld = join(dir, 'stub.ld')
-    writeFileSync(ld, 'SECTIONS { . = 0; .all : { *(.text.entry) *(.text*) *(.rodata*) *(.got*) *(.data.params) *(.data*) *(.bss*) *(COMMON) } /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) } }\n')
+    writeFileSync(ld, 'SECTIONS { . = 0; .all : { *(.text.entry) *(.text*) *(.rodata*) *(.got*) *(.data.params) *(.data.vmp) *(.data*) *(.bss*) *(COMMON) } /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) } }\n')
     const elf = join(dir, 'stub.elf')
-    execFileSync(lld, ['-flavor', 'gnu', '-static', '--no-dynamic-linker', '-T', ld, '-e', 'slb_pe_entry', '-o', elf, obj], { stdio: 'pipe' })
-    execFileSync(lld, ['-flavor', 'gnu', '-static', '--no-dynamic-linker', '-T', ld, '-e', 'slb_pe_entry', '--oformat', 'binary', '-o', bin, obj], { stdio: 'pipe' })
+    execFileSync(lld, ['-flavor', 'gnu', '-static', '--no-dynamic-linker', '-T', ld, '-e', 'slb_pe_entry', '-o', elf, ...objs], { stdio: 'pipe' })
+    execFileSync(lld, ['-flavor', 'gnu', '-static', '--no-dynamic-linker', '-T', ld, '-e', 'slb_pe_entry', '--oformat', 'binary', '-o', bin, ...objs], { stdio: 'pipe' })
     const syms = elfSymbols(elf)
     const sym = (n) => syms[n]
-    writeFileSync(meta, JSON.stringify({ entry: sym('slb_pe_entry'), tls: sym('slb_pe_tls'), params: sym('slb_pe_params') }))
+    writeFileSync(meta, JSON.stringify({ entry: sym('slb_pe_entry'), tls: sym('slb_pe_tls'), params: sym('slb_pe_params'), ...(withVm ? { vmEntry: sym('slb_vm_entry'), vmp: sym('slb_vmp') } : {}) }))
   }
   return { bin: readFileSync(bin), ...JSON.parse(readFileSync(meta, 'utf8')) }
 }
@@ -268,6 +278,69 @@ function peChecksum(b, ckOff) {
 /**
  * 加壳。opts：{ antiDebug, integrity, rdata（默认 true）}。返回 { buf, isDll, ranges, skips, warn[] } 或 { skip: 原因 }
  */
+/**
+ * PE 函数表：COFF 符号表（MinGW / clang 未去符号）+ 导出表 → 名字与 RVA；其余 .pdata 函数命名 sub_<虚拟地址>（IDA 习惯）；大小 = 到下一个已知函数起点
+ * （已知起点还包括 .pdata 里非链式的 RUNTIME_FUNCTION），翻译时再按可达范围裁剪
+ */
+export function peFunctions(b, p) {
+  const text = p.secs.find((s) => p.entry >= s.rva && p.entry < s.rva + s.vsize && s.chars & 0x20) || p.secs.find((s) => s.name === '.text')
+  const res = new Map()
+  if (!text) return res
+  const tEnd = text.rva + Math.min(text.vsize || text.rawSize, text.rawSize)
+  const named = []
+  const symOff = b.readUInt32LE(p.fh + 8)
+  const nsym = b.readUInt32LE(p.fh + 12)
+  if (symOff && nsym && symOff + nsym * 18 <= b.length) {
+    const strTab = symOff + nsym * 18
+    const tIdx = p.secs.indexOf(text) + 1
+    for (let i = 0; i < nsym; i++) {
+      const o = symOff + i * 18
+      const sec = b.readInt16LE(o + 12)
+      const cls = b[o + 16]
+      const aux = b[o + 17]
+      if (sec === tIdx && (cls === 2 || cls === 3) && (b.readUInt16LE(o + 14) & 0x30) === 0x20) {
+        const name = b.readUInt32LE(o) === 0 ? b.toString('latin1', strTab + b.readUInt32LE(o + 4), b.indexOf(0, strTab + b.readUInt32LE(o + 4))) : b.toString('latin1', o, o + 8).replace(/\0.*$/, '')
+        named.push({ name, rva: text.rva + b.readUInt32LE(o + 8) })
+      }
+      i += aux
+    }
+  }
+  const ed = p.dirs[0]
+  if (ed && ed.rva && p.off(ed.rva) >= 0) {
+    const e = p.off(ed.rva)
+    const nNames = b.readUInt32LE(e + 24)
+    const fTab = p.off(b.readUInt32LE(e + 28))
+    const nTab = p.off(b.readUInt32LE(e + 32))
+    const oTab = p.off(b.readUInt32LE(e + 36))
+    for (let i = 0; i < nNames && nTab >= 0; i++) {
+      const no = p.off(b.readUInt32LE(nTab + i * 4))
+      const rva = b.readUInt32LE(fTab + b.readUInt16LE(oTab + i * 2) * 4)
+      if (no >= 0 && rva >= text.rva && rva < tEnd) named.push({ name: b.toString('latin1', no, b.indexOf(0, no)), rva })
+    }
+  }
+  const starts = new Set(named.map((x) => x.rva))
+  const pd = p.dirs[3]
+  if (pd && pd.rva && p.off(pd.rva) >= 0) {
+    const o = p.off(pd.rva)
+    for (let i = 0; i + 12 <= pd.size; i += 12) {
+      const begin = b.readUInt32LE(o + i)
+      const ui = p.off(b.readUInt32LE(o + i + 8) & ~1)
+      const chained = ui >= 0 && (b[ui] >> 3) & 4
+      if (!chained && begin >= text.rva && begin < tEnd) starts.add(begin)
+    }
+  }
+  const sorted = [...starts, tEnd].sort((a, c) => a - c)
+  // 没有名字的函数（.pdata 里的起点）按 IDA 习惯命名 sub_<虚拟地址>，便于按反编译工具里的地址选择
+  const hasName = new Set(named.map((x) => x.rva))
+  for (const rva of starts) if (!hasName.has(rva)) named.push({ name: 'sub_' + (p.imageBase + BigInt(rva)).toString(16).toUpperCase(), rva })
+  for (const { name, rva } of named) {
+    if (res.has(name)) continue
+    const next = sorted.find((x) => x > rva) || tEnd
+    res.set(name, { rva, size: next - rva, off: p.off(rva) })
+  }
+  return res
+}
+
 export function packPe(input, opts = {}) {
   const p = parsePe(input)
   const x64 = p.machine === 0x8664 && p.magic === 0x20b
@@ -298,8 +371,50 @@ export function packPe(input, opts = {}) {
     else encSecs.push(rdata)
   }
   const ranges = encSecs.map((s) => ({ name: s.name, rva: s.rva, size: Math.min(s.vsize || s.rawSize, s.rawSize), raw: s.raw }))
-  // 新节布局：[加载桩][跳过表][新 TLS 回调表][新重定位]
-  const stub = buildPeStub(x64 ? 'x64' : 'x86')
+  // x64 函数虚拟化（opts.vmp = 函数名 → 是否虚拟化）：函数内有基址重定位的跳过（64 位绝对地址立即数，ASLR 下会变）
+  let vm = null
+  if (opts.vmp && x64) {
+    const relocSites = []
+    if (p.dirs[5] && p.dirs[5].rva) {
+      const ro = p.off(p.dirs[5].rva)
+      for (let o = 0; o + 8 <= p.dirs[5].size;) {
+        const page = buf.readUInt32LE(ro + o)
+        const bs = buf.readUInt32LE(ro + o + 4)
+        if (bs < 8) break
+        for (let k = 8; k + 2 <= bs; k += 2) {
+          const e = buf.readUInt16LE(ro + o + k)
+          if (e >> 12) relocSites.push(page + (e & 0xfff))
+        }
+        o += bs
+      }
+    }
+    const picked = []
+    const skipped = []
+    for (const [name, f] of peFunctions(buf, p)) {
+      if (!opts.vmp(name)) continue
+      if (f.size < 16 || f.off < 0) {
+        skipped.push(`${name}：太短`)
+        continue
+      }
+      const code = buf.subarray(f.off, f.off + f.size)
+      const t = translateX64(code, f.rva, { trim: true })
+      if (t.reason) skipped.push(`${name}：${t.reason}`)
+      else if (relocSites.some((r) => r >= f.rva - 7 && r < f.rva + t.size)) skipped.push(`${name}：函数内有基址重定位`)
+      else if (!redirectX64(code.subarray(0, t.size), f.rva, 0, { entry: 0 }, t.keep)) skipped.push(`${name}：太短`)
+      else if (picked.some((x) => x.rva < f.rva + t.size && f.rva < x.rva + x.size)) skipped.push(`${name}：与已选函数重叠`)
+      else picked.push({ name, rva: f.rva, off: f.off, size: t.size, ins: t.ins, keep: t.keep })
+      if (picked.length >= (opts.vmpMax || 500)) break
+    }
+    vm = { picked, skipped }
+  }
+  // 新节布局：[加载桩][跳过表][新 TLS 回调表][新重定位][虚拟化函数表 + 指令]
+  const stub = buildPeStub(x64 ? 'x64' : 'x86', !!vm?.picked.length)
+  const newRvaPre = align(p.secs[p.secs.length - 1].rva + Math.max(p.secs[p.secs.length - 1].vsize, p.secs[p.secs.length - 1].rawSize), p.secAlign)
+  if (vm?.picked.length) {
+    vm.perm = makeX64Perm()
+    vm.key = randomBytes(32)
+    vm.picked.forEach((f, id) => redirectX64(buf.subarray(f.off, f.off + f.size), f.rva, id, { entry: newRvaPre + stub.vmEntry }, f.keep).copy(buf, f.off))
+  }
   const last = p.secs[p.secs.length - 1]
   const newRva = align(last.rva + Math.max(last.vsize, last.rawSize), p.secAlign)
   const newRaw = align(buf.length, p.fileAlign)
@@ -346,9 +461,43 @@ export function packPe(input, opts = {}) {
     relocData = { rva: newRva + cur, data: Buffer.concat([old, ...blocks]) }
     cur += relocData.data.length
   }
+  let vmTab = 0
+  const vmBlobs = []
+  if (vm?.picked.length) {
+    cur = align(cur, 16)
+    vmTab = cur
+    cur += vm.picked.length * 24
+    vm.picked.forEach((f, id) => {
+      const code = encodeX64(f.ins, vm.perm)
+      for (let o = 0; o < code.length; o += 64) {
+        const ks = vmChacha(vm.key, ((o >>> 6) + id * 0x01000000) >>> 0)
+        for (let k = 0; k < 64 && o + k < code.length; k++) code[o + k] ^= ks[k]
+      }
+      cur = align(cur, 16)
+      vmBlobs.push([cur, code, f])
+      cur += code.length
+    })
+  }
   const secSize = cur
   const seg = Buffer.alloc(align(secSize, p.fileAlign))
   stub.bin.copy(seg, 0)
+  if (vm?.picked.length) {
+    if (newRva !== newRvaPre) throw new Error('新节地址计算不一致')
+    vmBlobs.forEach(([o, code, f], id) => {
+      seg.writeBigUInt64LE(BigInt(f.rva), vmTab + id * 24)
+      seg.writeBigUInt64LE(BigInt(newRva + o), vmTab + id * 24 + 8)
+      seg.writeUInt32LE(f.ins.length, vmTab + id * 24 + 16)
+      seg.writeUInt32LE(f.size, vmTab + id * 24 + 20)
+      code.copy(seg, o)
+    })
+    const V = stub.vmp
+    seg.writeUInt32LE(0x564d5053, V)
+    seg.writeUInt32LE(vm.picked.length, V + 4)
+    seg.writeBigUInt64LE(BigInt(newRva + V), V + 8)
+    seg.writeBigUInt64LE(BigInt(newRva + vmTab), V + 16)
+    vm.key.copy(seg, V + 24)
+    vm.perm.dec.copy(seg, V + 56)
+  }
   skips.forEach(([a, l], i) => {
     seg.writeUInt32LE(a, skipRva - newRva + i * 8)
     seg.writeUInt32LE(l, skipRva - newRva + i * 8 + 4)
@@ -414,7 +563,7 @@ export function packPe(input, opts = {}) {
   }
   if (tlsArr && !relocsPresent && p.dllChars & 0x40) warn.push('没有重定位表却声明了 ASLR，新 TLS 回调表按固定基址写入')
   out.writeUInt32LE(peChecksum(out, p.opt + 64), p.opt + 64)
-  return { buf: out, isDll, arch: x64 ? 'x64' : 'x86', tlsField: touched.tls?.field ?? -1, ranges: ranges.map(({ name, rva, size }) => ({ name, rva, size })), skips: skips.length, tlsHooked: !!tlsArr, warn }
+  return { buf: out, isDll, arch: x64 ? 'x64' : 'x86', tlsField: touched.tls?.field ?? -1, ranges: ranges.map(({ name, rva, size }) => ({ name, rva, size })), skips: skips.length, tlsHooked: !!tlsArr, warn, vm: vm ? { funcs: vm.picked.map((f) => f.name), patched: vm.picked.map((f) => ({ rva: f.rva, size: f.size })), insns: vm.picked.reduce((a, f) => a + f.ins.length, 0), skipped: vm.skipped } : null }
 }
 
 /** 静态复检：按产物自带参数还原加密区段（跳过表处原样），返回各区段明文与参数 */
@@ -455,7 +604,8 @@ export async function hardenPe(input, policy, opts = {}) {
   const buildId = `${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${randomBytes(4).toString('hex')}`
   log.step(`Windows PE 加固 ${basename(input)}  build=${buildId}`)
   const src = readFileSync(input)
-  const r = packPe(src, { antiDebug: P.antiDebug !== false, integrity: P.integrity !== false, rdata: P.encryptRdata !== false })
+  const vpats = (P.vmp?.include || []).map((x) => new RegExp('^' + String(x).replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$'))
+  const r = packPe(src, { antiDebug: P.antiDebug !== false, integrity: P.integrity !== false, rdata: P.encryptRdata !== false, vmp: vpats.length ? (fn) => vpats.some((g) => g.test(fn)) : null, vmpMax: P.vmp?.maxFunctions })
   if (r.skip) throw new Error(`无法加固：${r.skip}`)
   const findings = []
   const add = (level, id, msg) => findings.push({ level, id, msg })
@@ -471,6 +621,13 @@ export async function hardenPe(input, policy, opts = {}) {
       a.fill(0, tlsField - x.rva, tlsField - x.rva + PSZ)
       b.fill(0, tlsField - x.rva, tlsField - x.rva + PSZ)
     }
+    // 虚拟化函数的入口区是有意改写的（入口跳板 + 随机字节），除外
+    for (const v of r.vm?.patched || []) {
+      if (v.rva >= x.rva && v.rva < x.rva + x.size) {
+        a.fill(0, v.rva - x.rva, v.rva - x.rva + v.size)
+        b.fill(0, v.rva - x.rva, v.rva - x.rva + v.size)
+      }
+    }
     return a.equals(b)
   })
   const ok = same && u.hashOf() === u.textHash && u.oep === p0.entry && u.canaryOk
@@ -478,6 +635,10 @@ export async function hardenPe(input, policy, opts = {}) {
   add('ok', 'pack', `代码加壳：${r.ranges.map((x) => `${x.name}（${(x.size / 1024).toFixed(1)} KB）`).join('、')} 已加密；加载阶段要读的 ${r.skips} 段结构（重定位、导入、加载配置 / CFG、TLS）保持明文；入口${r.tlsHooked ? '与 TLS 回调' : ''}接管到新节 .slb`)
   if (P.antiDebug !== false) add('ok', 'antidebug', '反调试：PEB BeingDebugged、堆调试标志，命中即终止')
   if (P.integrity !== false) add('ok', 'integrity', '完整性：解密后代码哈希与加固时比对，文件被改 / 打补丁即终止')
+  if (r.vm?.funcs.length) add('ok', 'vmp', `函数虚拟化（x64）：${r.vm.funcs.length} 个函数（${r.vm.insns} 条指令）转成随机编码的虚拟指令，解释器编进 .slb`)
+  for (const x of (r.vm?.skipped || []).slice(0, 8)) add('warn', 'vmp', `未虚拟化 ${x}`)
+  if (vpats.length && r.arch !== 'x64') add('warn', 'vmp', '函数虚拟化只支持 x64 PE，本文件未虚拟化')
+  if (vpats.length && r.arch === 'x64' && !r.vm?.funcs.length && !r.vm?.skipped.length) add('warn', 'vmp', '没有找到匹配的函数名（PE 只有导出表 / 未去除的 COFF 符号表里的函数可按名字选择）')
   for (const w of r.warn) add('warn', 'pe', w)
   const errors = findings.filter((x) => x.level === 'error').length
   if (!errors) writeFileSync(out, r.buf)

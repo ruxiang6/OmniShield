@@ -110,6 +110,9 @@ static void *api(const char *fn) {
   return p ? p : export_of(module("kernelbase.dll"), fn);
 }
 
+/* 给函数虚拟化解释器用（VirtualAlloc / VirtualFree） */
+__attribute__((visibility("hidden"), used)) void *slb_pe_api(const char *fn) { return api(fn); }
+
 static void die(void) {
   ep_fn ex = (ep_fn)api("ExitProcess");
   if (ex) ex(0xC0000409u);
