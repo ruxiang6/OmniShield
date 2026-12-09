@@ -176,7 +176,7 @@ export async function hardenIosSource(input, policy, opts = {}) {
   rmSync(join(outDir, '.shield-build'), { recursive: true, force: true })
   const excluded = files.reduce((a, f) => a + f.ex.strings.size + f.ex.noCff.size + f.ex.noAll.size + (f.skip ? 1 : 0), 0)
   log.ok(`加固完成：字符串加密 ${totals.strings} 处，控制流平坦化 ${totals.cff} 段（${totals.cffStmts} 条语句），虚假控制流 ${totals.op} 处，自动回滚 ${excluded} 处` + (guardHost && P.guard !== false ? `；运行时防护注入 ${guardHost.rel}` : ''))
-  const rec = { buildId, platform: 'ios-source', createdAt: new Date().toISOString(), app: { name: basename(input) }, output: outDir, totals, langs: [...langs], expect: {}, secrets: {}, platforms: {} }
+  const rec = { buildId, platform: 'ios-source', createdAt: new Date().toISOString(), app: { name: basename(input) }, output: outDir, totals, langs: [...langs], expect: {}, secrets: {}, platforms: {}, detections: Object.fromEntries(Object.entries(policy.ios?.detections || {}).filter(([k, v]) => !k.startsWith('_') && v && v.action).map(([k, v]) => [k, v.action])) }
   saveBuild(rec)
   const rep = {
     kind: 'ios-source',

@@ -223,3 +223,56 @@ export function createRiskCtl({ readJson, writeJson, event, revokeDevice, isRevo
 
   return { sigsFor, signatures, setSignatures, onSeen, onRisk, fuseOverrides, resetFuse, score, topRisk, alert, config: cfg, setConfig: (v) => writeJson('riskctl.json', v), state }
 }
+
+// ── 三端策略一致（BK-081）：统一检测项名称；同一策略下发到各端时换成各端的名字 ──
+//   规范名 → 各端名（未列出的同名）
+export const CANON = {
+  root: { android: 'root', harmony: 'root', ios: 'jailbreak', macos: 'jailbreak' },
+  screenShare: { android: 'screenShare', harmony: 'screenShare', ios: 'mirror', macos: 'mirror' }
+}
+const plat = (p) => (p === 'android' || p === 'harmony' || p === 'ios' || p === 'macos' ? p : p === 'android-sdk' ? 'android' : /^ios/.test(p || '') ? 'ios' : /^harmony/.test(p || '') ? 'harmony' : 'desktop')
+/** 各端名 → 规范名 */
+export function canonName(name) {
+  for (const [c, m] of Object.entries(CANON)) if (Object.values(m).includes(name)) return c
+  return name
+}
+/** 策略里的检测项（规范名或任一端的名字）换成目标端的名字；同一项既有规范名又有该端原名时，该端原名优先 */
+export function translateDetections(dets, platform) {
+  const p = plat(platform)
+  const out = {}
+  for (const [k, v] of Object.entries(dets || {})) {
+    const c = canonName(k)
+    const name = (CANON[c] && CANON[c][p]) || k
+    if (out[name] && k !== name) continue
+    out[name] = v
+  }
+  return out
+}
+/**
+ * 一致性报告：按应用（同名构建）汇总各端加固时的处置 + 服务端当前覆盖，按规范名对齐，标出同一检测项各端处置不一致的行
+ */
+export function consistency(builds, overrides) {
+  const apps = {}
+  for (const b of builds) {
+    if (!b.detections) continue
+    const p = plat(b.platform)
+    const app = (b.app && b.app.name) || '(未命名)'
+    const a = (apps[app] ||= {})
+    // 每个平台取最新的构建
+    if (a[p] && a[p].createdAt > b.createdAt) continue
+    const o = overrides(b.buildId)
+    const eff = {}
+    for (const [k, v] of Object.entries(b.detections)) eff[canonName(k)] = v
+    for (const [k, v] of Object.entries(o || {})) if (v && v.action) eff[canonName(k)] = v.action
+    a[p] = { buildId: b.buildId, createdAt: b.createdAt, actions: eff }
+  }
+  return Object.entries(apps).map(([app, ps]) => {
+    const names = [...new Set(Object.values(ps).flatMap((x) => Object.keys(x.actions)))].sort()
+    const rows = names.map((n) => {
+      const per = Object.fromEntries(Object.entries(ps).map(([p, x]) => [p, x.actions[n] ?? null]))
+      const vals = Object.values(per).filter((x) => x !== null)
+      return { name: n, per, consistent: new Set(vals).size <= 1 }
+    })
+    return { app, platforms: Object.fromEntries(Object.entries(ps).map(([p, x]) => [p, x.buildId])), rows, inconsistent: rows.filter((r) => !r.consistent).map((r) => r.name) }
+  })
+}

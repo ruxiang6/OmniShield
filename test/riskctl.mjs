@@ -11,7 +11,6 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'fs
 import { tmpdir } from 'os'
 import { dirname, join } from 'path'
 import { fileURLToPath } from 'url'
-import { start } from '../server/server.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const SHIELD = join(HERE, '..')
@@ -28,6 +27,8 @@ const run = (cmd, args, opts = {}) => new Promise((resolve) => {
   p.on('exit', (status) => resolve({ status, stdout: out }))
 })
 const DATA = mkdtempSync(join(tmpdir(), 'shield-riskctl-'))
+process.env.SHIELD_BUILDS_DIR = join(DATA, 'builds')
+const { start } = await import('../server/server.mjs')
 const TOKEN = 'test-admin-token'
 
 // 预警接收端
@@ -113,6 +114,23 @@ const before = hooks.length
 for (let i = 0; i < 6; i++) await client('/api/v1/risk', { device: `d${i}`, buildId: 'B2', platform: 'android', events: [{ code: 'D13', name: 'root', detail: 'file', action: 'block' }] })
 await sleep(500)
 check('预警：同一事项 10 分钟内不重复推送', hooks.filter((h, i) => i >= before && /熔断/.test(h.body)).length === 0)
+
+// 6. 三端策略一致（BK-081）：统一名称换成各端名字；一致性报告
+await admin('/api/admin/policy', 'PUT', { global: { detections: { root: { action: 'warn' }, mirror: { action: 'block' } } }, builds: {} })
+const pAnd = await client('/api/v1/policy', { device: 'u1', buildId: 'U1', platform: 'android' })
+const pIos = await client('/api/v1/policy', { device: 'u2', buildId: 'U1', platform: 'ios' })
+const pHm = await client('/api/v1/policy', { device: 'u3', buildId: 'U1', platform: 'harmony' })
+const dA = pAnd.data.policy.detections
+const dI = pIos.data.policy.detections
+const dH = pHm.data.policy.detections
+check('三端一致：同一条策略按各端名字下发（root ↔ jailbreak、screenShare ↔ mirror）', dA.root?.action === 'warn' && dA.screenShare?.action === 'block' && dI.jailbreak?.action === 'warn' && dI.mirror?.action === 'block' && dH.root?.action === 'warn' && dH.screenShare?.action === 'block' && !dI.root && !dA.mirror, JSON.stringify({ android: dA, ios: dI }))
+await admin('/api/admin/policy', 'PUT', { global: {}, builds: {} })
+const mk = (id, platform, det) => admin('/api/admin/builds', 'POST', { buildId: id, platform, createdAt: new Date().toISOString(), app: { name: 'com.bank.demo' }, detections: det, expect: {}, secrets: {}, platforms: {} })
+await mk('CA1', 'android', { root: 'block', emulator: 'block', proxy: 'report' })
+await mk('CI1', 'ios-package', { jailbreak: 'block', proxy: 'warn' })
+await mk('CH1', 'harmony-source', { root: 'block', emulator: 'report', proxy: 'report' })
+const cons = (await admin('/api/admin/consistency')).find((x) => x.app === 'com.bank.demo')
+check('一致性报告：按规范名对齐三端处置，标出不一致项（emulator、proxy）', cons && Object.keys(cons.platforms).length === 3 && cons.rows.find((r) => r.name === 'root')?.consistent && cons.inconsistent.includes('proxy') && cons.inconsistent.includes('emulator') && !cons.inconsistent.includes('root'), JSON.stringify(cons?.inconsistent))
 
 // 二、安卓端到端
 const serial = process.env.ANDROID_SERIAL

@@ -142,7 +142,7 @@ export async function hardenMacho(input, policy, opts = {}) {
         if (s.arch === 'x86_64') extra.push('-mno-red-zone')
       }
       try {
-        execFileSync('xcrun', ['--sdk', 'macosx', 'clang', '-target', `${s.arch}-apple-macos${s.minos || '11.0'}`, '-fobjc-arc', '-O2', '-w', '-dynamiclib', '-fvisibility=hidden', '-framework', 'Foundation', '-framework', 'AppKit', '-install_name', loadPath, srcFile, ...extra, '-o', o], { stdio: ['ignore', 'pipe', 'pipe'] })
+        execFileSync('xcrun', ['--sdk', 'macosx', 'clang', '-target', `${s.arch}-apple-macos${s.minos || '11.0'}`, '-fobjc-arc', '-O2', '-w', '-dynamiclib', '-fvisibility=hidden', '-framework', 'Foundation', '-framework', 'Security', '-framework', 'AppKit', '-install_name', loadPath, srcFile, ...extra, '-o', o], { stdio: ['ignore', 'pipe', 'pipe'] })
       } catch (e) {
         throw new Error(`防护库编译失败（${s.arch}）：${String(e.stderr || e.message).split('\n').filter((l) => /error/.test(l)).slice(0, 4).join(' | ')}`)
       }

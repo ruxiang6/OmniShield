@@ -74,9 +74,17 @@ interface SlbDet {
   action?: string;
 }
 
+interface SlbSigs {
+  v?: number;
+  inject?: string[];
+  rootfiles?: string[];
+  cloudphone?: string[];
+}
+
 interface SlbPolicy {
   detections?: Record<string, SlbDet>;
   revoked?: boolean;
+  sigs?: SlbSigs;
 }
 
 interface SlbData {
@@ -85,6 +93,8 @@ interface SlbData {
 }
 
 export class SlbGuard {
+  /** 云端下发的外挂特征库（BK-079 / 081）：与内置特征合并，本地缓存 */
+  private static sigs: SlbSigs = {};
   private static acts: number[] = [${acts.join(', ')}];
   private static fired: Set<string> = new Set<string>();
   private static ctx: common.UIAbilityContext | undefined = undefined;
@@ -116,6 +126,10 @@ export class SlbGuard {
       const cached: string = SlbGuard.read(ctx.filesDir + '/.slbpol');
       if (cached.length > 0) {
         SlbGuard.overrides = JSON.parse(cached) as Record<string, SlbDet>;
+      }
+      const sg: string = SlbGuard.read(ctx.filesDir + '/.slbsig');
+      if (sg.length > 0) {
+        SlbGuard.sigs = JSON.parse(sg) as SlbSigs;
       }
     } catch (e) {
     }
@@ -186,7 +200,7 @@ export class SlbGuard {
       }
     }
     const hw: string = (deviceInfo.productModel + '|' + deviceInfo.hardwareModel + '|' + deviceInfo.brand + '|' + deviceInfo.manufacture + '|' + deviceInfo.marketName + '|' + deviceInfo.productSeries + '|' + deviceInfo.hardwareProfile + (tc === 'model' ? '|redroid_arm64' : '')).toLowerCase();
-    const hk: string[] = ['redroid', 'cloudphone', 'cloud_phone', 'cloud phone', 'vphone', 'armcloud', 'anbox', 'waydroid', 'cloudmobile'];
+    const hk: string[] = ['redroid', 'cloudphone', 'cloud_phone', 'cloud phone', 'vphone', 'armcloud', 'anbox', 'waydroid', 'cloudmobile'].concat(SlbGuard.sigs.cloudphone !== undefined ? SlbGuard.sigs.cloudphone : []);
     for (let i: number = 0; i < hk.length; i++) {
       if (hw.indexOf(hk[i]) >= 0) {
         SlbGuard.hit(14, 'model:' + hk[i]);
@@ -509,6 +523,19 @@ export class SlbGuard {
           SlbGuard.env();
         }
       }
+      if (d.policy.sigs !== undefined && d.policy.sigs.v !== SlbGuard.sigs.v) {
+        SlbGuard.sigs = d.policy.sigs;
+        if (SlbGuard.ctx !== undefined) {
+          try {
+            const h2: fs.File = fs.openSync(SlbGuard.ctx.filesDir + '/.slbsig', fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+            fs.writeSync(h2.fd, JSON.stringify(d.policy.sigs));
+            fs.closeSync(h2);
+          } catch (e) {
+          }
+        }
+        SlbGuard.check();
+        SlbGuard.cloud();
+      }
       SlbGuard.log('policy ' + JSON.stringify(d.policy));
       if (d.policy.revoked === true) {
         SlbGuard.overrides['resign'] = { action: 'block' };
@@ -650,7 +677,7 @@ export class SlbGuard {
   static check(): void {
     SlbGuard.tracer();
     const maps: string = SlbGuard.read('/proc/self/maps').toLowerCase();
-    const libs: string[] = ['frida', 'gum-js', 'gadget', 'xposed', 'substrate', 'libinject', 'hook', 'lspd', 'lsposed', 'riru', 'zygisk', 'dobby', 'sandhook', 'linjector'];
+    const libs: string[] = ['frida', 'gum-js', 'gadget', 'xposed', 'substrate', 'libinject', 'hook', 'lspd', 'lsposed', 'riru', 'zygisk', 'dobby', 'sandhook', 'linjector'].concat(SlbGuard.sigs.inject !== undefined ? SlbGuard.sigs.inject : []);
     for (let k: number = 0; k < libs.length; k++) {
       if (maps.indexOf(libs[k]) >= 0) {
         SlbGuard.hit(1, libs[k]);
@@ -674,7 +701,7 @@ export class SlbGuard {
     if (tcp.indexOf(':69A2 00000000:0000 0A') >= 0 || tcp.indexOf(':69A2 00000000000000000000000000000000:0000 0A') >= 0) {
       SlbGuard.hit(1, 'port:27042');
     }
-    const su: string[] = ['/system/bin/su', '/system/xbin/su', '/vendor/bin/su', '/sbin/su', '/data/local/tmp/su', '/system/xbin/daemonsu', '/data/adb/magisk', '/data/adb/ksu', '/data/adb/ap', '/data/adb/modules', '/system/app/Superuser', '/data/local/tmp/frida-server'];
+    const su: string[] = ['/system/bin/su', '/system/xbin/su', '/vendor/bin/su', '/sbin/su', '/data/local/tmp/su', '/system/xbin/daemonsu', '/data/adb/magisk', '/data/adb/ksu', '/data/adb/ap', '/data/adb/modules', '/system/app/Superuser', '/data/local/tmp/frida-server'].concat(SlbGuard.sigs.rootfiles !== undefined ? SlbGuard.sigs.rootfiles : []);
     for (let k: number = 0; k < su.length; k++) {
       if (SlbGuard.exists(su[k])) {
         SlbGuard.hit(2, su[k]);

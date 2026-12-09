@@ -505,7 +505,8 @@ export async function hardenApk(input, policy, opts = {}) {
       seed: ctx.seed.toString('base64'),
       expect: { cert: certHash.toString('hex') },
       secrets: {},
-      platforms: { android: { cert: certHash.toString('hex') } }
+      platforms: { android: { cert: certHash.toString('hex') } },
+      detections: Object.fromEntries(Object.entries(P.detections || {}).filter(([k, v]) => !k.startsWith('_') && v && v.action).map(([k, v]) => [k, v.action]))
     }
     saveBuild(rec)
     if (opts.aab) Object.assign(rec, { work, dec, stubPkg: ctx.pkg }) // 临时目录信息不写进构建记录

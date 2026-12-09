@@ -23,7 +23,7 @@ import { canonical, edSign, PROJECT_ROOT } from '../core/util.mjs'
 import { listBuilds, loadBuild, saveBuild, BUILDS_DIR } from '../core/build-record.mjs'
 import { stats as hardenStats, history } from '../core/report.mjs'
 
-import { createRiskCtl } from './riskctl.mjs'
+import { createRiskCtl, translateDetections, consistency } from './riskctl.mjs'
 const HERE = dirname(fileURLToPath(import.meta.url))
 // 「金融严格」预设：银行招标通常要求 Root / 越狱 / 模拟器 / 虚拟机 / 多开 / 代理一律阻断
 const STRICT = {
@@ -306,7 +306,8 @@ export async function start({ port = 8790, data, local = false, token } = {}) {
           rc.onSeen(body, req.socket.remoteAddress, 'policy')
           const o = overrides()
           // 熔断降级优先于人工配置（到期自动恢复）
-          const detections = { ...(o.global?.detections || {}), ...(o.builds?.[body.buildId]?.detections || {}), ...rc.fuseOverrides(body.buildId) }
+          // 规范名 / 任一端的名字统一换成该端的名字（root ↔ jailbreak、screenShare ↔ mirror），保证同一策略三端行为一致
+          const detections = translateDetections({ ...(o.global?.detections || {}), ...(o.builds?.[body.buildId]?.detections || {}), ...rc.fuseOverrides(body.buildId) }, body.platform)
           return signed(res, req, { policy: { detections, revoked: revoked().devices.includes(body.device), sigs: rc.sigsFor(body.platform) } })
         }
         if (path === '/api/v1/attest') {
@@ -427,6 +428,10 @@ export async function start({ port = 8790, data, local = false, token } = {}) {
         if (seg[0] === 'fuse' && req.method === 'DELETE') {
           rc.resetFuse(u.searchParams.get('build') || '', u.searchParams.get('name') || '')
           return send(res, 200, { ok: true })
+        }
+        if (seg[0] === 'consistency') {
+          const o = overrides()
+          return send(res, 200, consistency(listBuilds(), (id) => ({ ...(o.global?.detections || {}), ...(o.builds?.[id]?.detections || {}) })))
         }
         if (seg[0] === 'intel') return send(res, 200, seg[1] ? rc.score(decodeURIComponent(seg[1])) : rc.topRisk(+(u.searchParams.get('limit') || 50)))
         if (seg[0] === 'uploads' && req.method === 'POST') {

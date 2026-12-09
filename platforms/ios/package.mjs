@@ -83,7 +83,7 @@ export async function hardenIosPackage(input, policy, opts = {}) {
         extra.push(join(work, 'vm.c'))
       }
       try {
-        execFileSync('xcrun', ['--sdk', sdk, 'clang', '-target', target, '-fobjc-arc', '-O2', '-w', '-dynamiclib', '-fvisibility=hidden', '-framework', 'Foundation', s.platform === 'macos' ? '-framework' : '-framework', s.platform === 'macos' ? 'AppKit' : 'UIKit', '-install_name', `@executable_path/Frameworks/${libName}`, srcFile, ...extra, '-o', o], { stdio: ['ignore', 'pipe', 'pipe'] })
+        execFileSync('xcrun', ['--sdk', sdk, 'clang', '-target', target, '-fobjc-arc', '-O2', '-w', '-dynamiclib', '-fvisibility=hidden', '-framework', 'Foundation', '-framework', 'Security', s.platform === 'macos' ? '-framework' : '-framework', s.platform === 'macos' ? 'AppKit' : 'UIKit', '-install_name', `@executable_path/Frameworks/${libName}`, srcFile, ...extra, '-o', o], { stdio: ['ignore', 'pipe', 'pipe'] })
       } catch (e) {
         throw new Error(`防护库编译失败（${s.arch}）：${String(e.stderr || e.message).split('\n').filter((l) => /error/.test(l)).slice(0, 4).join(' | ')}`)
       }
@@ -131,7 +131,7 @@ export async function hardenIosPackage(input, policy, opts = {}) {
     if (isIpa) {
       execFileSync('zip', ['-qry', out, 'Payload'], { cwd: work })
     } else cpSync(app, out, { recursive: true, verbatimSymlinks: true })
-    const rec = { buildId, platform: 'ios-package', createdAt: new Date().toISOString(), app: { name: info.CFBundleIdentifier, version: info.CFBundleShortVersionString }, output: out, guardLib: libName, expect: {}, secrets: {}, platforms: {} }
+    const rec = { buildId, platform: 'ios-package', createdAt: new Date().toISOString(), app: { name: info.CFBundleIdentifier, version: info.CFBundleShortVersionString }, output: out, guardLib: libName, expect: {}, secrets: {}, platforms: {}, detections: Object.fromEntries(Object.entries(policy.ios?.detections || {}).filter(([k, v]) => !k.startsWith('_') && v && v.action).map(([k, v]) => [k, v.action])) }
     saveBuild(rec)
     for (const x of findings) log[x.level === 'warn' ? 'warn' : 'ok'](x.msg)
     log.info(`报告：${writeReport({ kind: 'ios-package', version: '1.0.0', buildId, createdAt: rec.createdAt, target: info.CFBundleIdentifier, ok: true, errors: 0, warns: findings.filter((x) => x.level === 'warn').length, ms: Date.now() - t0, findings })}`)

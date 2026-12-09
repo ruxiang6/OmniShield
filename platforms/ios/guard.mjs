@@ -20,6 +20,8 @@ export function objcGuard(policy, buildId, extra = {}) {
   const team = policy.ios?.teamId || ''
   const interval = policy.runtime.intervalSeconds || 15
   const q = (s) => JSON.stringify(s)
+  const ecB = Buffer.from(policy.server?.serverEcPublicKey || '', 'base64')
+  const srv = policy.server?.url && ecB.length >= 65 ? { url: policy.server.url.replace(/\/$/, ''), ecRaw: [...ecB.subarray(ecB.length - 65)].map((x) => '0x' + x.toString(16)).join(','), buildId } : {}
   return `
 
 /* ── SLB-Shield 运行时防护（自动生成，build ${buildId}） ── */
@@ -39,13 +41,19 @@ export function objcGuard(policy, buildId, extra = {}) {
 #include <mach-o/getsect.h>
 #include <crt_externs.h>
 #include <CommonCrypto/CommonDigest.h>
+#import <Security/Security.h>
 #if TARGET_OS_IPHONE
 #import <UIKit/UIKit.h>
 #else
 #import <AppKit/AppKit.h>
 #endif
 
-static const int __slbg_acts_${id}[] = {${a.join(',')}};
+static int __slbg_acts_${id}[] = {${a.join(',')}};
+static NSArray *__slbg_names_${id}(void) { return @[${DETS.map((d) => '@' + q(d)).join(', ')}]; }
+static NSArray *__slbg_siglibs_${id};
+static NSArray *__slbg_sigfiles_${id};
+static void __slbg_enqueue_${id}(int det, NSString *detail, int act);
+static void __slbg_flush_${id}(BOOL sync);
 static NSMutableSet *__slbg_fired_${id};
 static NSString *__slbg_msg_${id}(NSString *kind, int code) {
   NSString *lang = [[NSLocale preferredLanguages] firstObject] ?: @"zh";
@@ -80,7 +88,115 @@ static void __slbg_alert_${id}(int code, BOOL quit) {
   });
   if (quit) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_SEC)), dispatch_get_global_queue(0, 0), ^{ exit(77); });
 }
-static void __slbg_hit_${id}(int det, NSString *detail) {
+${srv.url ? `/* ── 风控服务端（BK-080 / 081）：风险上报、策略与特征库拉取；响应 ECDSA P-256 验签 + 随机数回显，验签通过才采信 ── */
+static const uint8_t __slbg_ec_${id}[65] = {${srv.ecRaw}};
+static NSMutableArray *__slbg_queue_${id};
+static NSString *__slbg_dev_${id}(void) {
+  static NSString *dev;
+  if (dev) return dev;
+  NSString *raw = nil;
+#if TARGET_OS_IPHONE
+  raw = UIDevice.currentDevice.identifierForVendor.UUIDString;
+#else
+  char u[64] = {0};
+  size_t n = sizeof(u);
+  if (sysctlbyname([@"kern.uuid" UTF8String], u, &n, NULL, 0) == 0) raw = [NSString stringWithUTF8String:u];
+#endif
+  NSData *d = [[@"slb-shield-dev|" stringByAppendingString:raw ?: @"-"] dataUsingEncoding:NSUTF8StringEncoding];
+  uint8_t h[32];
+  CC_SHA256(d.bytes, (CC_LONG)d.length, h);
+  NSMutableString *x = [NSMutableString string];
+  for (int i = 0; i < 16; i++) [x appendFormat:@"%02x", h[i]];
+  return dev = x;
+}
+static NSDictionary *__slbg_call_${id}(NSString *api, NSDictionary *extra, double timeout) {
+  uint8_t r[16];
+  arc4random_buf(r, 16);
+  NSMutableString *nonce = [NSMutableString string];
+  for (int i = 0; i < 16; i++) [nonce appendFormat:@"%02x", r[i]];
+  NSMutableDictionary *b = [extra mutableCopy];
+#if TARGET_OS_IPHONE
+  NSString *plat = @"ios";
+#else
+  NSString *plat = @"macos";
+#endif
+  [b addEntriesFromDictionary:@{@"buildId" : ${'@' + q(srv.buildId)}, @"nonce" : nonce, @"ts" : @((long long)([NSDate date].timeIntervalSince1970 * 1000)), @"device" : __slbg_dev_${id}(), @"platform" : plat,
+                                @"appVersion" : [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @""}];
+  NSMutableURLRequest *q = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:[${'@' + q(srv.url)} stringByAppendingString:api]]];
+  q.HTTPMethod = @"POST";
+  q.timeoutInterval = timeout;
+  [q setValue:@"application/json" forHTTPHeaderField:@"content-type"];
+  q.HTTPBody = [NSJSONSerialization dataWithJSONObject:b options:0 error:nil];
+  __block NSData *out = nil;
+  dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+  NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+  cfg.connectionProxyDictionary = @{}; /* 不走系统代理 */
+  NSURLSession *ss = [NSURLSession sessionWithConfiguration:cfg];
+  [[ss dataTaskWithRequest:q completionHandler:^(NSData *d, NSURLResponse *rs, NSError *e) { out = d; dispatch_semaphore_signal(sem); }] resume];
+  dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC)));
+  [ss finishTasksAndInvalidate];
+  if (!out) return nil;
+  NSDictionary *resp = [NSJSONSerialization JSONObjectWithData:out options:0 error:nil];
+  NSString *raw = [resp isKindOfClass:NSDictionary.class] ? resp[@"raw"] : nil;
+  NSData *sig = [resp isKindOfClass:NSDictionary.class] && resp[@"sigEc"] ? [[NSData alloc] initWithBase64EncodedString:resp[@"sigEc"] options:0] : nil;
+  if (![raw isKindOfClass:NSString.class] || !sig) return nil;
+  NSDictionary *attr = @{(__bridge id)kSecAttrKeyType : (__bridge id)kSecAttrKeyTypeECSECPrimeRandom, (__bridge id)kSecAttrKeyClass : (__bridge id)kSecAttrKeyClassPublic, (__bridge id)kSecAttrKeySizeInBits : @256};
+  SecKeyRef k = SecKeyCreateWithData((__bridge CFDataRef)[NSData dataWithBytes:__slbg_ec_${id} length:65], (__bridge CFDictionaryRef)attr, NULL);
+  if (!k) return nil;
+  NSData *rawData = [raw dataUsingEncoding:NSUTF8StringEncoding];
+  BOOL ok = SecKeyVerifySignature(k, kSecKeyAlgorithmECDSASignatureMessageX962SHA256, (__bridge CFDataRef)rawData, (__bridge CFDataRef)sig, NULL);
+  CFRelease(k);
+  if (!ok) return nil;
+  NSDictionary *data = [NSJSONSerialization JSONObjectWithData:rawData options:0 error:nil];
+  return [data isKindOfClass:NSDictionary.class] && [data[@"nonce"] isEqual:nonce] ? data : nil;
+}
+static void __slbg_enqueue_${id}(int det, NSString *detail, int act) {
+  NSArray *acts = @[@"ignore", @"log", @"report", @"warn", @"block", @"exit"];
+  @synchronized(__slbg_queue_${id}) {
+    if (__slbg_queue_${id}.count < 200) [__slbg_queue_${id} addObject:@{@"code" : [NSString stringWithFormat:@"I%02d", det], @"name" : __slbg_names_${id}()[det], @"detail" : detail.length > 200 ? [detail substringToIndex:200] : detail, @"action" : acts[act]}];
+  }
+}
+static void __slbg_flush_${id}(BOOL sync) {
+  void (^go)(void) = ^{
+    NSArray *evs;
+    @synchronized(__slbg_queue_${id}) {
+      if (!__slbg_queue_${id}.count) return;
+      evs = [__slbg_queue_${id} copy];
+    }
+    if (__slbg_call_${id}(@"/api/v1/risk", @{@"events" : evs}, sync ? 2 : 8)) @synchronized(__slbg_queue_${id}) { [__slbg_queue_${id} removeObjectsInArray:evs]; }
+  };
+  if (sync) go();
+  else dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), go);
+}
+static NSString *__slbg_sigpath_${id}(void) { return [NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject stringByAppendingPathComponent:@".slbsig"]; }
+static void __slbg_applysigs_${id}(NSDictionary *sg) {
+  if (![sg isKindOfClass:NSDictionary.class]) return;
+  __slbg_siglibs_${id} = [sg[@"inject"] isKindOfClass:NSArray.class] ? sg[@"inject"] : @[];
+  __slbg_sigfiles_${id} = [sg[@"jbfiles"] isKindOfClass:NSArray.class] ? sg[@"jbfiles"] : @[];
+}
+static void __slbg_pull_${id}(void) {
+  NSDictionary *d = __slbg_call_${id}(@"/api/v1/policy", @{}, 8);
+  NSDictionary *p = [d[@"policy"] isKindOfClass:NSDictionary.class] ? d[@"policy"] : nil;
+  if (!p) return;
+  NSDictionary *det = [p[@"detections"] isKindOfClass:NSDictionary.class] ? p[@"detections"] : @{};
+  NSArray *names = __slbg_names_${id}();
+  NSArray *acts = @[@"ignore", @"log", @"report", @"warn", @"block", @"exit"];
+  for (NSString *k in det) {
+    NSUInteger i = [names indexOfObject:k];
+    NSDictionary *v = [det[k] isKindOfClass:NSDictionary.class] ? det[k] : nil;
+    NSUInteger a = v ? [acts indexOfObject:v[@"action"]] : NSNotFound;
+    if (i != NSNotFound && a != NSNotFound) __slbg_acts_${id}[i] = (int)a;
+  }
+  NSDictionary *sg = [p[@"sigs"] isKindOfClass:NSDictionary.class] ? p[@"sigs"] : nil;
+  if (sg) {
+    __slbg_applysigs_${id}(sg);
+    [[NSJSONSerialization dataWithJSONObject:sg options:0 error:nil] writeToFile:__slbg_sigpath_${id}() atomically:YES];
+  }
+  if ([p[@"revoked"] boolValue]) { __slbg_enqueue_${id}(12, @"revoked", 4); __slbg_flush_${id}(YES); __slbg_alert_${id}(12, YES); }
+}
+` : `static void __slbg_enqueue_${id}(int det, NSString *detail, int act) {}
+static void __slbg_flush_${id}(BOOL sync) {}
+`}static void __slbg_hit_${id}(int det, NSString *detail) {
   int act = __slbg_acts_${id}[det];
   if (act == 0) return;
   BOOL first;
@@ -88,6 +204,10 @@ static void __slbg_hit_${id}(int det, NSString *detail) {
     NSString *k = [NSString stringWithFormat:@"%d|%@", det, detail];
     first = ![__slbg_fired_${id} containsObject:k];
     [__slbg_fired_${id} addObject:k];
+  }
+  if (first && act >= 2) {
+    __slbg_enqueue_${id}(det, detail, act);
+    __slbg_flush_${id}(act >= 4);
   }
   if (act == 5) exit(77);
   if (act == 4) __slbg_alert_${id}(det, YES);
@@ -106,11 +226,12 @@ static void __slbg_checks_${id}(void) {
     if (!nm) continue;
     NSString *s = [[NSString stringWithUTF8String:nm] lowercaseString];
     for (NSString *b in bad) if ([s.lastPathComponent containsString:b]) { __slbg_hit_${id}(1, s.lastPathComponent); break; }
+    for (NSString *b in __slbg_siglibs_${id}) if ([b isKindOfClass:NSString.class] && b.length && [s.lastPathComponent containsString:b.lowercaseString]) { __slbg_hit_${id}(1, s.lastPathComponent); break; }
     for (NSString *b in @[${LOC_LIBS.map((x) => '@' + q(x)).join(', ')}]) if ([s.lastPathComponent containsString:b]) { __slbg_hit_${id}(11, s.lastPathComponent); break; }
   }
   if (getenv([@"DYLD_INSERT_LIBRARIES" UTF8String])) __slbg_hit_${id}(1, @"env");
 #if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
-  for (NSString *p in @[${JB_PATHS.map((s) => '@' + q(s)).join(', ')}]) {
+  for (NSString *p in [@[${JB_PATHS.map((s) => '@' + q(s)).join(', ')}] arrayByAddingObjectsFromArray:__slbg_sigfiles_${id} ?: @[]]) {
     struct stat st;
     if (stat(p.UTF8String, &st) == 0) { __slbg_hit_${id}(2, p); break; }
   }
@@ -332,6 +453,9 @@ static void __slbg_location_${id}(void) {
 }
 __attribute__((constructor)) static void __slbg_boot_${id}(void) {
   __slbg_fired_${id} = [NSMutableSet set];
+${srv.url ? `  __slbg_queue_${id} = [NSMutableArray array];
+  @try { __slbg_applysigs_${id}([NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:__slbg_sigpath_${id}()] ?: [NSData data] options:0 error:nil]); } @catch (id e) {}
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ @autoreleasepool { __slbg_pull_${id}(); __slbg_flush_${id}(NO); } });` : ''}
   if (__slbg_acts_${id}[0] >= 4) {
     typedef int (*ptrace_t)(int, pid_t, caddr_t, int);
     ptrace_t pt = (ptrace_t)dlsym(RTLD_DEFAULT, [@"ptrace" UTF8String]);
@@ -346,7 +470,13 @@ __attribute__((constructor)) static void __slbg_boot_${id}(void) {
   static dispatch_source_t timer;
   timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
   dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)${interval} * NSEC_PER_SEC), (uint64_t)${interval} * NSEC_PER_SEC, NSEC_PER_SEC);
-  dispatch_source_set_event_handler(timer, ^{ __slbg_checks_${id}(); __slbg_hooks_${id}(); __slbg_frida_${id}(); });
+  dispatch_source_set_event_handler(timer, ^{
+    static int tick = 0;
+    tick++;
+    __slbg_checks_${id}(); __slbg_hooks_${id}(); __slbg_frida_${id}();
+${srv.url ? `    __slbg_flush_${id}(NO);
+    if (tick % 40 == 0) __slbg_pull_${id}();` : ''}
+  });
   dispatch_resume(timer);
 #if TARGET_OS_IPHONE
   NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];

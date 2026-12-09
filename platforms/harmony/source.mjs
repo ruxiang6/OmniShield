@@ -726,7 +726,7 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
     findings.push({ level: c.hits.length ? 'warn' : 'ok', id: 'abc', msg: `产物复检：${c.abcFiles} 个 .abc 中抽查 ${c.checked} 段原文，${c.hits.length ? `仍能找到 ${c.hits.length} 段（多为必须保留字面量的位置）：${c.hits.slice(0, 5).join(' / ')}` : '均未出现'}` })
   }
   for (const x of findings) log[x.level === 'warn' ? 'warn' : 'ok'](x.msg)
-  const rec = { buildId, platform: 'harmony-source', createdAt: new Date().toISOString(), app: { name: basename(input) }, output: outDir, totals, expect: P.fingerprint ? { fingerprint: P.fingerprint } : {}, secrets: {}, platforms: {} }
+  const rec = { buildId, platform: 'harmony-source', createdAt: new Date().toISOString(), app: { name: basename(input) }, output: outDir, totals, expect: P.fingerprint ? { fingerprint: P.fingerprint } : {}, secrets: {}, platforms: {}, detections: Object.fromEntries(Object.entries(P.detections || {}).filter(([k, v]) => !k.startsWith('_') && v && v.action).map(([k, v]) => [k, v.action])) }
   saveBuild(rec)
   // 崩溃堆栈还原（H-07）：每个文件的「加固后行 → 原文行」映射、局部改名表，以及编译器生成的 sourceMaps 与 ArkGuard 名称缓存
   try {
