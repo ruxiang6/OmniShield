@@ -462,7 +462,12 @@
     "clipboardClear": false,
     "_检测说明": "hook = fishhook 改写导入表（默认阻断）；swizzle = 网络关键方法被交换（部分统计 / APM SDK 也会交换，默认只上报）；proxy = 系统代理 / VPN 隧道（默认只上报）",
     "stripLogs": true,
-    "backgroundBlur": true
+    "backgroundBlur": true,
+    "_vmp": "代码虚拟化（BK-050，IPA / .app 安装包模式，arm64）：include 写函数名通配（按符号表选，需未 strip 符号的包），选中函数翻译成随机编码的虚拟指令，解释器编进注入的防护库；含向量运算的函数自动跳过",
+    "vmp": {
+      "include": [],
+      "maxFunctions": 500
+    }
   },
   "harmony": {
     "_说明": "鸿蒙 ArkTS 源码加固策略（源到源，遵守华为规则：不加壳、不改 .abc）。arkGuard 叠加官方名称混淆；fingerprint 填正式签名证书指纹后启用重签名检测（H04）",
@@ -558,7 +563,7 @@
     "reservedStrings": []
   },
   "desktop": {
-    "_native": "桌面原生程序（Linux ELF；Windows PE / macOS Mach-O 开发中）：antiDebug 启动反调试、integrity 解密后代码哈希校验；vmp.include = 要虚拟化的函数名通配（只支持 arm64，需要符号表）",
+    "_native": "桌面原生程序：antiDebug 启动反调试、integrity 解密后代码哈希校验；vmp.include = 要虚拟化的函数名通配（arm64：Linux ELF 与 macOS Mach-O，需要符号表）",
     "native": {
       "antiDebug": true,
       "integrity": true,

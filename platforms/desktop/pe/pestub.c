@@ -26,15 +26,37 @@ struct pe_params {
 };
 __attribute__((visibility("hidden"), used)) volatile struct pe_params slb_pe_params __attribute__((section(".data.params"))) = {0x57424c53u};
 
-typedef int (__attribute__((ms_abi)) *vp_fn)(void *, size_t, uint32_t, uint32_t *);
-typedef void (__attribute__((ms_abi)) *ep_fn)(uint32_t);
+#if defined(__x86_64__)
+#define WINAPI __attribute__((ms_abi))
+#define PEB_LDR 0x18
+#define LDR_LIST 0x20
+#define ENT_BASE 0x20
+#define ENT_NAMELEN 0x48
+#define ENT_NAMEBUF 0x50
+#define NT_EXPORT 0x88
+#else
+/* 32 位：Windows API 为 stdcall；PEB / LDR 结构字段为 32 位 */
+#define WINAPI __attribute__((stdcall))
+#define PEB_LDR 0x0c
+#define LDR_LIST 0x14
+#define ENT_BASE 0x10
+#define ENT_NAMELEN 0x24
+#define ENT_NAMEBUF 0x28
+#define NT_EXPORT 0x78
+#endif
+typedef int (WINAPI *vp_fn)(void *, size_t, uint32_t, uint32_t *);
+typedef void (WINAPI *ep_fn)(uint32_t);
 
 extern char slb_pe_entry[];
 extern char slb_ret_true[];
 
 static uint8_t *peb(void) {
   uint8_t *p;
+#if defined(__x86_64__)
   __asm__ volatile("mov %%gs:0x60, %0" : "=r"(p));
+#else
+  __asm__ volatile("mov %%fs:0x30, %0" : "=r"(p));
+#endif
   return p;
 }
 
@@ -51,12 +73,12 @@ static int name_eq(const uint16_t *w, uint32_t wlen, const char *a) {
 
 /* 按模块名在 PEB 的已加载模块链表里找基址 */
 static uint8_t *module(const char *name) {
-  uint8_t *ldr = *(uint8_t **)(peb() + 0x18);
-  uint8_t *head = ldr + 0x20; /* InMemoryOrderModuleList */
+  uint8_t *ldr = *(uint8_t **)(peb() + PEB_LDR);
+  uint8_t *head = ldr + LDR_LIST; /* InMemoryOrderModuleList */
   for (uint8_t *e = *(uint8_t **)head; e && e != head; e = *(uint8_t **)e) {
-    uint16_t len = *(uint16_t *)(e + 0x48);
-    const uint16_t *buf = *(const uint16_t **)(e + 0x50);
-    if (buf && name_eq(buf, len / 2, name)) return *(uint8_t **)(e + 0x20);
+    uint16_t len = *(uint16_t *)(e + ENT_NAMELEN);
+    const uint16_t *buf = *(const uint16_t **)(e + ENT_NAMEBUF);
+    if (buf && name_eq(buf, len / 2, name)) return *(uint8_t **)(e + ENT_BASE);
   }
   return 0;
 }
@@ -64,7 +86,7 @@ static uint8_t *module(const char *name) {
 static void *export_of(uint8_t *m, const char *fn) {
   if (!m) return 0;
   uint8_t *nt = m + *(uint32_t *)(m + 0x3c);
-  uint32_t erva = *(uint32_t *)(nt + 0x88), esz = *(uint32_t *)(nt + 0x8c);
+  uint32_t erva = *(uint32_t *)(nt + NT_EXPORT), esz = *(uint32_t *)(nt + NT_EXPORT + 4);
   if (!erva) return 0;
   uint8_t *ed = m + erva;
   uint32_t n = *(uint32_t *)(ed + 0x18);
@@ -117,7 +139,12 @@ static void unpack(uint8_t *base) {
   for (int i = 0; i < 16; i++) same |= cv[i] ^ slb_pe_params.canary[i];
   if (same) return;
   uint8_t *pb = peb();
-  if ((slb_pe_params.flags & 2) && (pb[2] || (*(volatile uint32_t *)(pb + 0xbc) & 0x70))) die();
+#if defined(__x86_64__)
+  const uint32_t ngf = *(volatile uint32_t *)(pb + 0xbc);
+#else
+  const uint32_t ngf = *(volatile uint32_t *)(pb + 0x68);
+#endif
+  if ((slb_pe_params.flags & 2) && (pb[2] || (ngf & 0x70))) die();
   vp_fn vp = (vp_fn)api("VirtualProtect");
   if (!vp) die();
   sha_t s;
@@ -154,7 +181,12 @@ static void unpack(uint8_t *base) {
 static uint8_t *image_base(void) { return (uint8_t *)slb_pe_entry - slb_pe_params.entry_rva; }
 
 /* 入口：reason 只对 DLL 有意义（1 = DLL_PROCESS_ATTACH）；返回原入口地址 */
-__attribute__((ms_abi, used)) uintptr_t slb_pe_c(uint32_t reason) {
+#if defined(__x86_64__)
+#define ENTRY_CC __attribute__((ms_abi, used))
+#else
+#define ENTRY_CC __attribute__((cdecl, used))
+#endif
+ENTRY_CC uintptr_t slb_pe_c(uint32_t reason) {
   uint8_t *base = image_base();
   if (!slb_pe_params.is_dll || reason == 1) unpack(base);
   if (!slb_pe_params.oep_rva) return (uintptr_t)slb_ret_true; /* 原 DLL 没有 DllMain：返回 TRUE */
@@ -162,13 +194,14 @@ __attribute__((ms_abi, used)) uintptr_t slb_pe_c(uint32_t reason) {
 }
 
 /* TLS 回调（排在原有回调之前）：进程附加时先解密 */
-__attribute__((ms_abi, used)) void slb_pe_tls(void *h, uint32_t reason, void *r) {
+WINAPI __attribute__((used)) void slb_pe_tls(void *h, uint32_t reason, void *r) {
   (void)h;
   (void)r;
   if (reason == 1) unpack(image_base());
 }
 
-/* 入口跳板：保存参数寄存器，按 MS ABI 调 slb_pe_c，恢复后跳回原入口（栈与返回地址不变） */
+/* 入口跳板：保存寄存器，调 slb_pe_c，恢复后跳回原入口（栈与返回地址不变） */
+#if defined(__x86_64__)
 __attribute__((naked, used, section(".text.entry"))) void slb_pe_entry_fn(void) {
   __asm__ volatile(
       ".globl slb_pe_entry\n"
@@ -184,3 +217,22 @@ __attribute__((naked, used, section(".text.entry"))) void slb_pe_entry_fn(void) 
       "slb_ret_true:\n"
       "mov $1, %eax\n ret\n");
 }
+#else
+/* 32 位：EXE 入口无参数；DllMain(hinst, reason, reserved) 为 stdcall，reason 在 [esp+8] */
+__attribute__((naked, used, section(".text.entry"))) void slb_pe_entry_fn(void) {
+  __asm__ volatile(
+      ".globl slb_pe_entry\n"
+      "slb_pe_entry:\n"
+      "pushal\n"
+      "mov 40(%esp), %eax\n"
+      "push %eax\n"
+      "call slb_pe_c\n"
+      "add $4, %esp\n"
+      "mov %eax, 28(%esp)\n"
+      "popal\n"
+      "jmp *%eax\n"
+      ".globl slb_ret_true\n"
+      "slb_ret_true:\n"
+      "mov $1, %eax\n ret $12\n");
+}
+#endif

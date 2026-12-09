@@ -31,7 +31,7 @@
 | **iOS** IPA / 源码 | 注入防护动态库 + 重签名 | OC / Swift / C 字符串加密、平坦化、虚假控制流、符号混淆 | 越狱 / 调试 / 注入 / Hook / 方法交换 / 代理 / 截屏录屏 / 重签名 / 完整性 |
 | **鸿蒙 NEXT** | HAP 安全检测与重签名（遵守华为规则：不加壳、不改 .abc） | ArkTS 源到源混淆、C/C++ 混淆、首选项 / 数据库 / rawfile 加密、证书固定、崩溃堆栈还原 | 调试 / 注入 / Root / 模拟器 / 代理 / VPN / 投屏 / 无障碍 / 分身 / 完整性 / 变速 |
 | **H5 / 小程序** | — | JS 平坦化、字符串加密、伪代码、防调试、域名绑定、多态 | 禁止控制台、反调试 |
-| **桌面** | Electron 安装包；**Linux ELF / Windows PE 加壳**（代码段加密 + 加载桩 + 反调试 + 完整性）；**macOS Mach-O** 注入防护 | Electron JS 深度混淆 + 主进程加壳 | 反调试、反注入、代码与资源完整性 |
+| **桌面** | Electron 安装包；**Linux ELF / Windows PE（x64 / x86）加壳**（代码段加密 + 加载桩 + 反调试 + 完整性）；**macOS Mach-O** 注入防护 | Electron JS 深度混淆 + 主进程加壳 | 反调试、反注入、代码与资源完整性 |
 
 另有**安全组件包**（`shield kit`）：AES / SM4 密钥白盒、交易签名（白盒 CMAC）、四端安全键盘、鸿蒙国密 SDK；以及**风控后端**：风险上报（ECDSA 签名响应）、策略实时下发、设备吊销、控制台。
 
@@ -81,7 +81,7 @@ node shield.mjs harden ./server-bin --target desktop     # Linux ELF / Windows P
 
 ## 限制
 
-如实说明，见 [docs/待办清单.md](docs/待办清单.md)：SO / 函数虚拟化只支持 arm64；Windows 只支持 x64 PE；iOS 编译器级混淆需要自建 LLVM；鸿蒙按华为规则不做加壳与虚拟机；root / 管理员权限下的外部内存读写无法从应用内完全阻止。**任何加固都只是提高逆向成本，不能替代服务端校验。**
+如实说明，见 [docs/待办清单.md](docs/待办清单.md)：SO / 函数虚拟化只支持 arm64；Windows 不支持 ARM64 PE；iOS 编译器级混淆需要自建 LLVM；鸿蒙按华为规则不做加壳与虚拟机；root / 管理员权限下的外部内存读写无法从应用内完全阻止。**任何加固都只是提高逆向成本，不能替代服务端校验。**
 
 ## 参与贡献
 
@@ -112,7 +112,7 @@ node shield.mjs harden ./server-bin --target desktop     # Linux ELF / Windows P
 - **Android**: DEX encryption & packing bound to the signing certificate, string encryption, method extraction, **DEX virtualization (VMP)**, **Java2C**, control-flow flattening, SO packing / anti-theft / anti-hook, **arm64 SO virtualization**, full-file integrity, transparent SQLite & SharedPreferences encryption, multi-channel builds.
 - **iOS / macOS**: guard dylib injection + re-signing; ObjC / Swift / C source obfuscation; jailbreak, debugger, injection, hook, swizzle, re-sign and integrity checks.
 - **HarmonyOS NEXT**: ArkTS source-to-source obfuscation, C/C++ obfuscation, data encryption, certificate pinning, crash-stack restoration — fully compliant with Huawei's rules (no packing, no .abc rewriting).
-- **Desktop**: Electron hardening; Linux ELF and Windows x64 PE packing with anti-debug and integrity; macOS Mach-O guard injection.
+- **Desktop**: Electron hardening; Linux ELF and Windows PE (x64 / x86) packing with anti-debug and integrity; macOS Mach-O guard injection.
 - **Verifiable**: every build is self-checked (round-trip decryption, verifier passes, plaintext gone) and produces an HTML report.
 
 Quick start: `npm install && node shield.mjs doctor && node shield.mjs harden app.apk --target android`. Server: `docker compose -f deploy/server/docker-compose.yml up -d`. Desktop client: see Releases (macOS arm64/x64, Windows x64/ia32).

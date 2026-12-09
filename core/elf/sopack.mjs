@@ -325,7 +325,7 @@ export function unpackForVerify(out, pkg = '') {
   return { entry, segVaddr: seg.vaddr, flags: b.readUInt32LE(P + 316), origEntry: Number(b.readBigUInt64LE(P + 320)), textHash: b.subarray(P + 328, P + 360).toString('hex'), ranges }
 }
 
-function chachaBlock(key, ctr) {
+export function chachaBlock(key, ctr) {
   const s = new Uint32Array(16)
   s.set([0x61707865, 0x3320646e, 0x79622d32, 0x6b206574])
   for (let i = 0; i < 8; i++) s[4 + i] = key.readUInt32LE(i * 4)

@@ -13,7 +13,8 @@ import { saveBuild } from '../../core/build-record.mjs'
 import { objcGuard } from './guard.mjs'
 import { transformFile } from '../../core/c-obfuscate/transform.mjs'
 
-import { slices, textHash, isMachO, integrityManifest, addLoadDylib } from '../../core/macho.mjs'
+import { slices, textHash, isMachO, integrityManifest, addLoadDylib, machoFunctions } from '../../core/macho.mjs'
+import { virtualizeMacho, globPattern } from '../../core/machovm.mjs'
 
 const plist = (f) => JSON.parse(execFileSync('plutil', ['-convert', 'json', '-o', '-', f], { encoding: 'utf8' }))
 
@@ -45,6 +46,24 @@ export async function hardenIosPackage(input, policy, opts = {}) {
     if (sls.some((s) => s.encrypted)) throw new Error('这是 App Store 加密过的 IPA（FairPlay），无法加固：请提供开发 / 企业 / Ad Hoc 导出的未加密包')
     log.ok(`${info.CFBundleIdentifier}  ${info.CFBundleShortVersionString || ''}  切片：${sls.map((s) => `${s.arch}/${s.platform}`).join('、')}`)
 
+    // 0. 代码虚拟化（BK-050，ios.vmp.include = 函数名通配）：arm64 切片里选中函数翻译成虚拟指令，解释器编进防护库
+    let vmC = null
+    const vpats = (policy.ios?.vmp?.include || []).map(globPattern)
+    if (vpats.length) {
+      const arm = sls.find((x) => x.arch === 'arm64')
+      if (!arm) findings.push({ level: 'warn', id: 'vmp', msg: '代码虚拟化只支持 arm64 切片' })
+      else {
+        const r = virtualizeMacho(bin, arm, vpats, policy.ios?.vmp?.maxFunctions)
+        if (r.skip) findings.push({ level: 'warn', id: 'vmp', msg: `代码虚拟化未执行：${r.skip}` })
+        else {
+          vmC = r.c
+          writeFileSync(exe, bin)
+          findings.push({ level: 'ok', id: 'vmp', msg: `代码虚拟化：${r.funcs.length} 个函数（${r.insns} 条 arm64 指令）转成随机编码的虚拟指令，原机器码抹掉，解释器编进防护库` })
+        }
+        for (const x of (r.skipped || []).slice(0, 8)) findings.push({ level: 'warn', id: 'vmp', msg: `未虚拟化 ${x}` })
+      }
+    }
+
     // 1. 运行时防护 → 字符串加密 + 平坦化 → 按切片编译动态库
     const libName = `lib${randomBytes(4).toString('hex')}.dylib`
     const integrity = policy.ios?.detections?.integrity?.action !== 'ignore' ? integrityManifest(app, info.CFBundleExecutable, bin, sls) : null
@@ -58,7 +77,16 @@ export async function hardenIosPackage(input, policy, opts = {}) {
       const sdk = s.platform === 'macos' ? 'macosx' : sim ? 'iphonesimulator' : 'iphoneos'
       const target = s.platform === 'macos' ? `${s.arch}-apple-macos${s.minos}` : `${s.arch}-apple-ios${s.minos}${sim ? '-simulator' : ''}`
       const o = join(work, `${libName}.${s.arch}`)
-      execFileSync('xcrun', ['--sdk', sdk, 'clang', '-target', target, '-fobjc-arc', '-O2', '-w', '-dynamiclib', '-fvisibility=hidden', '-framework', 'Foundation', s.platform === 'macos' ? '-framework' : '-framework', s.platform === 'macos' ? 'AppKit' : 'UIKit', '-install_name', `@executable_path/Frameworks/${libName}`, srcFile, '-o', o], { stdio: ['ignore', 'pipe', 'pipe'] })
+      const extra = []
+      if (vmC && s.arch === 'arm64') {
+        writeFileSync(join(work, 'vm.c'), vmC)
+        extra.push(join(work, 'vm.c'))
+      }
+      try {
+        execFileSync('xcrun', ['--sdk', sdk, 'clang', '-target', target, '-fobjc-arc', '-O2', '-w', '-dynamiclib', '-fvisibility=hidden', '-framework', 'Foundation', s.platform === 'macos' ? '-framework' : '-framework', s.platform === 'macos' ? 'AppKit' : 'UIKit', '-install_name', `@executable_path/Frameworks/${libName}`, srcFile, ...extra, '-o', o], { stdio: ['ignore', 'pipe', 'pipe'] })
+      } catch (e) {
+        throw new Error(`防护库编译失败（${s.arch}）：${String(e.stderr || e.message).split('\n').filter((l) => /error/.test(l)).slice(0, 4).join(' | ')}`)
+      }
       execFileSync('xcrun', ['strip', '-x', o])
       parts.push(o)
     }

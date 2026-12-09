@@ -37,6 +37,7 @@ struct slb_vmp {
  * 指令数据地址直接是指针，装载基址取主程序的 slide */
 #define SYM(x) "_" x
 #include <sys/mman.h>
+#include <string.h>
 #include <crt_externs.h>
 __attribute__((visibility("hidden"))) extern const vfunc_t SLB_TAB[];
 __attribute__((visibility("hidden"))) extern const struct slb_vmp slb_vmp;
@@ -297,10 +298,10 @@ static void vrun(uint8_t *orig_tf) {
   const uint8_t *src = (const uint8_t *)(uintptr_t)fn->code_vaddr;
 #else
   uintptr_t base = (uintptr_t)&slb_vmp - (uintptr_t)slb_vmp.self_vaddr;
-  st.x[XBASE] = base;
   const vfunc_t *fn = (const vfunc_t *)(base + slb_vmp.tab_vaddr) + id;
   const uint8_t *src = (const uint8_t *)(base + fn->code_vaddr);
 #endif
+  st.x[XBASE] = base;
   uint32_t n = fn->n;
   uint64_t fstart = base + fn->fvaddr, fend = fstart + fn->fsize;
   /* 解密到解释器栈 */

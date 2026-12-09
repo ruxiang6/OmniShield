@@ -1,5 +1,6 @@
 // Windows PE 加壳校验样本（不依赖 CRT / 头文件）：导入 kernel32、.rdata 字符串、重定位（全局函数指针表）、TLS 回调
 typedef unsigned long long u64;
+typedef __SIZE_TYPE__ uptr; // 指针宽度：x64 为 8 字节、x86 为 4 字节（TLS 目录字段随之变化）
 typedef unsigned int u32;
 __declspec(dllimport) void *__stdcall GetStdHandle(u32);
 __declspec(dllimport) int __stdcall WriteFile(void *, const void *, u32, u32 *, void *);
@@ -15,11 +16,11 @@ static void out(const char *s, u32 n) { u32 w; WriteFile(GetStdHandle((u32)-11),
 u32 _tls_index = 0;
 __attribute__((section(".tls"))) char _tls_start = 0;
 __attribute__((section(".tls$ZZZ"))) char _tls_end = 0;
-__attribute__((section(".CRT$XLA"))) void (*__xl_a)(void *, u32, void *) = 0;
+__attribute__((section(".CRT$XLA"))) void (__stdcall *__xl_a)(void *, u32, void *) = 0;
 static void __stdcall tls_cb(void *h, u32 reason, void *r) { if (reason == 1) g_tls_hits += 1 + (u32)OPS[0](1, 2); }
-__attribute__((section(".CRT$XLB"))) void (*__xl_b)(void *, u32, void *) = tls_cb;
-__attribute__((section(".CRT$XLZ"))) void (*__xl_z)(void *, u32, void *) = 0;
-const struct { u64 a, b, c, d; u32 e, f; } _tls_used = { (u64)&_tls_start, (u64)&_tls_end, (u64)&_tls_index, (u64)(&__xl_a + 1), 0, 0 };
+__attribute__((section(".CRT$XLB"))) void (__stdcall *__xl_b)(void *, u32, void *) = tls_cb;
+__attribute__((section(".CRT$XLZ"))) void (__stdcall *__xl_z)(void *, u32, void *) = 0;
+const struct { uptr a, b, c, d; u32 e, f; } _tls_used = { (uptr)&_tls_start, (uptr)&_tls_end, (uptr)&_tls_index, (uptr)(&__xl_a + 1), 0, 0 };
 void mainCRTStartup(void) {
   u32 h = 2166136261u;
   for (const char *p = SECRET; *p; p++) h = (h ^ (unsigned char)*p) * 16777619u;

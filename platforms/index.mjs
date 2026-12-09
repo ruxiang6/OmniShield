@@ -90,7 +90,7 @@ export const DIRECTIONS = {
     name: '桌面端（Windows / macOS / Linux）',
     dir: 'platforms/desktop/',
     status: 'ready',
-    inputs: ['Electron 工程（编译产物 out/）', '.exe / .dmg / .AppImage / .deb（Electron 安装包）', 'Linux ELF 可执行程序 / .so（x86_64 / arm64）', 'Windows 原生 .exe / .dll（x64）', 'macOS 原生 .app / 可执行程序 / .dylib（arm64 / x86_64）'],
+    inputs: ['Electron 工程（编译产物 out/）', '.exe / .dmg / .AppImage / .deb（Electron 安装包）', 'Linux ELF 可执行程序 / .so（x86_64 / arm64）', 'Windows 原生 .exe / .dll（x64 / x86）', 'macOS 原生 .app / 可执行程序 / .dylib（arm64 / x86_64）'],
     features: ['Electron：JS 深度混淆 + 检测因子织入、主进程代码加壳、原生核心（.node）反调试与完整性、资源签名清单 / asar 完整性 / Fuse 核对、安装包复检', 'Linux ELF：代码 / 常量段加密 + 加载桩、反调试、代码完整性、arm64 函数虚拟化', 'Windows PE：.text / .rdata 加密 + 新节加载桩、入口与 TLS 回调接管、反调试、代码完整性（保留重定位 / 导入 / CFG）', 'macOS Mach-O：注入运行时防护库（反调试 / 反注入 / Hook 检测 / 重签名检测 / 代码与资源完整性）+ 重签名（保留 hardened runtime）'],
     uses: ['core/util.mjs', 'core/build-record.mjs', 'core/report.mjs', 'core/c-obfuscate/', 'core/elf/', 'core/macho.mjs', 'core/native/', 'core/toolchain.mjs'],
     accepts: (d) => d.platform === 'desktop',

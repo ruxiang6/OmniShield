@@ -16,11 +16,11 @@ const HERE = dirname(fileURLToPath(import.meta.url))
 const align = (v, a) => Math.ceil(v / a) * a
 
 /** 编译加载桩为平坦映像（ELF 目标、位置无关、Windows API 按 ms_abi 调用），按源码哈希缓存 */
-export function buildPeStub() {
+export function buildPeStub(arch = 'x64') {
   const src = join(HERE, 'pe', 'pestub.c')
   const hdr = join(SHIELD_DIR, 'core', 'native', 'crypto.h')
-  const h = createHash('sha256').update(readFileSync(src)).update(readFileSync(hdr)).digest('hex').slice(0, 12)
-  const dir = join(CACHE_DIR, `pestub-${h}`)
+  const h = createHash('sha256').update(readFileSync(src)).update(readFileSync(hdr)).update(arch).digest('hex').slice(0, 12)
+  const dir = join(CACHE_DIR, `pestub-${arch}-${h}`)
   const bin = join(dir, 'stub.bin')
   const meta = join(dir, 'stub.json')
   if (!existsSync(bin) || !existsSync(meta)) {
@@ -28,7 +28,7 @@ export function buildPeStub() {
     const { lld } = sdk()
     const res = execFileSync('clang', ['-print-resource-dir'], { encoding: 'utf8' }).trim()
     const obj = join(dir, 'stub.o')
-    execFileSync('clang', ['-target', 'x86_64-linux-gnu', '-std=c11', '-O2', '-fPIC', '-ffreestanding', '-fno-stack-protector', '-mno-red-zone', '-fno-jump-tables', '-fno-builtin', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '-fvisibility=hidden', '-w', '-nostdinc', '-isystem', `${res}/include`, '-c', src, '-o', obj], { stdio: 'pipe' })
+    execFileSync('clang', ['-target', arch === 'x86' ? 'i386-linux-gnu' : 'x86_64-linux-gnu', '-std=c11', '-O2', '-fPIC', '-ffreestanding', '-fno-stack-protector', '-mno-red-zone', '-fno-jump-tables', '-fno-builtin', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '-fvisibility=hidden', '-w', '-nostdinc', '-isystem', `${res}/include`, '-c', src, '-o', obj], { stdio: 'pipe' })
     const ld = join(dir, 'stub.ld')
     writeFileSync(ld, 'SECTIONS { . = 0; .all : { *(.text.entry) *(.text*) *(.rodata*) *(.got*) *(.data.params) *(.data*) *(.bss*) *(COMMON) } /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) } }\n')
     const elf = join(dir, 'stub.elf')
@@ -56,19 +56,21 @@ export function parsePe(b) {
     chars: b.readUInt16LE(fh + 18),
     magic: b.readUInt16LE(opt)
   }
-  if (p.magic !== 0x20b) return p
+  if (p.magic !== 0x20b && p.magic !== 0x10b) return p
+  p.is64 = p.magic === 0x20b
+  const dd = p.is64 ? 112 : 96
   Object.assign(p, {
     entry: b.readUInt32LE(opt + 16),
-    imageBase: b.readBigUInt64LE(opt + 24),
+    imageBase: p.is64 ? b.readBigUInt64LE(opt + 24) : BigInt(b.readUInt32LE(opt + 28)),
     secAlign: b.readUInt32LE(opt + 32),
     fileAlign: b.readUInt32LE(opt + 36),
     sizeOfImage: b.readUInt32LE(opt + 56),
     sizeOfHeaders: b.readUInt32LE(opt + 60),
     dllChars: b.readUInt16LE(opt + 70),
-    nDirs: b.readUInt32LE(opt + 108)
+    nDirs: b.readUInt32LE(opt + dd - 4)
   })
   p.dirs = []
-  for (let i = 0; i < Math.min(16, p.nDirs); i++) p.dirs.push({ rva: b.readUInt32LE(opt + 112 + i * 8), size: b.readUInt32LE(opt + 116 + i * 8), o: opt + 112 + i * 8 })
+  for (let i = 0; i < Math.min(16, p.nDirs); i++) p.dirs.push({ rva: b.readUInt32LE(opt + dd + i * 8), size: b.readUInt32LE(opt + dd + 4 + i * 8), o: opt + dd + i * 8 })
   p.secOff = opt + p.optSize
   p.secs = []
   for (let i = 0; i < p.nsec; i++) {
@@ -87,7 +89,9 @@ function loaderTouched(b, p) {
   const out = []
   const add = (rva, len) => len > 0 && rva > 0 && out.push([rva, len])
   const va2rva = (va) => Number(BigInt(va) - p.imageBase)
-  const u64 = (rva) => b.readBigUInt64LE(p.off(rva))
+  const PS = p.is64 ? 8 : 4
+  const u64 = (rva) => (p.is64 ? b.readBigUInt64LE(p.off(rva)) : BigInt(b.readUInt32LE(p.off(rva))))
+  const ORD = p.is64 ? 63n : 31n
   const u32 = (rva) => b.readUInt32LE(p.off(rva))
   const cstr = (rva) => {
     const o = p.off(rva)
@@ -124,14 +128,14 @@ function loaderTouched(b, p) {
       add(name, cstr(name))
       for (const t of [oft, ft].filter(Boolean)) {
         let n = 0
-        for (; u64(t + n * 8) !== 0n; n++) {
-          const v = u64(t + n * 8)
-          if (t === oft && !(v >> 63n)) {
+        for (; u64(t + n * PS) !== 0n; n++) {
+          const v = u64(t + n * PS)
+          if (t === oft && !(v >> ORD)) {
             const hn = Number(v & 0x7fffffffn)
             add(hn, 2 + cstr(hn + 2))
           }
         }
-        add(t, (n + 1) * 8)
+        add(t, (n + 1) * PS)
       }
     }
   }
@@ -141,17 +145,17 @@ function loaderTouched(b, p) {
   if (td && td.rva) {
     const o = td.rva
     const start = va2rva(u64(o))
-    const end = va2rva(u64(o + 8))
-    const index = va2rva(u64(o + 16))
-    const cbs = u64(o + 24)
+    const end = va2rva(u64(o + PS))
+    const index = va2rva(u64(o + PS * 2))
+    const cbs = u64(o + PS * 3)
     add(start, end - start)
     add(index, 4)
-    tls = { dirRva: o, callbacks: [] }
+    tls = { dirRva: o, field: o + PS * 3, callbacks: [] }
     if (cbs) {
       const cr = va2rva(cbs)
       let n = 0
-      for (; u64(cr + n * 8) !== 0n; n++) tls.callbacks.push(u64(cr + n * 8))
-      add(cr, (n + 1) * 8)
+      for (; u64(cr + n * PS) !== 0n; n++) tls.callbacks.push(u64(cr + n * PS))
+      add(cr, (n + 1) * PS)
     }
   }
   // 5. 加载配置：CFG 等表（加载器建立 CFG 位图时读取）、各函数指针
@@ -159,20 +163,39 @@ function loaderTouched(b, p) {
   let lcUnknown = false
   if (lc && lc.rva) {
     const size = u32(lc.rva)
-    const f64 = (off) => (off + 8 <= size ? u64(lc.rva + off) : 0n)
-    const flags = 0x94 <= size ? u32(lc.rva + 0x90) : 0
-    const ent = 4 + ((flags >>> 28) & 0xf)
-    for (const off of [0x58, 0x70, 0x78, 0xd0, 0xd8, 0xe8, 0x120, 0x128, 0x130, 0x140]) {
-      const v = f64(off)
-      if (v) add(va2rva(v), 8)
+    const fP = (off) => (off + PS <= size ? u64(lc.rva + off) : 0n)
+    if (p.is64) {
+      const flags = 0x94 <= size ? u32(lc.rva + 0x90) : 0
+      const ent = 4 + ((flags >>> 28) & 0xf)
+      for (const off of [0x58, 0x70, 0x78, 0xd0, 0xd8, 0xe8, 0x120, 0x128, 0x130, 0x140]) {
+        const v = fP(off)
+        if (v) add(va2rva(v), 8)
+      }
+      for (const [tOff, cOff] of [[0x80, 0x88], [0xa0, 0xa8], [0xb0, 0xb8], [0x110, 0x118]]) {
+        const t = fP(tOff)
+        const c = Number(fP(cOff))
+        if (t && c) add(va2rva(t), c * ent)
+      }
+      // 动态值重定位表、易失元数据：结构不定，出现时不加密 .rdata
+      if (fP(0xc0) || fP(0x108)) lcUnknown = true
+    } else {
+      // 32 位：SafeSEH 处理函数表（每项 4 字节 RVA）、CFG 表、各函数指针
+      const flags = 0x5c <= size ? u32(lc.rva + 0x58) : 0
+      const ent = 4 + ((flags >>> 28) & 0xf)
+      for (const off of [0x3c, 0x48, 0x4c]) {
+        const v = fP(off)
+        if (v) add(va2rva(v), 4)
+      }
+      const seh = fP(0x40)
+      const nseh = Number(fP(0x44))
+      if (seh && nseh) add(va2rva(seh), nseh * 4)
+      for (const [tOff, cOff] of [[0x50, 0x54], [0x68, 0x6c], [0x70, 0x74]]) {
+        const t = fP(tOff)
+        const c = Number(fP(cOff))
+        if (t && c) add(va2rva(t), c * ent)
+      }
+      if (size > 0x78 && fP(0x78)) lcUnknown = true
     }
-    for (const [tOff, cOff, e] of [[0x80, 0x88, ent], [0xa0, 0xa8, ent], [0xb0, 0xb8, ent], [0x110, 0x118, ent]]) {
-      const t = f64(tOff)
-      const c = Number(f64(cOff))
-      if (t && c) add(va2rva(t), c * e)
-    }
-    // 动态值重定位表、易失元数据：结构不定，出现时不加密 .rdata
-    if (f64(0xc0) || f64(0x108)) lcUnknown = true
   }
   return { ranges: out, relocs, tls, lcUnknown }
 }
@@ -247,7 +270,10 @@ function peChecksum(b, ckOff) {
  */
 export function packPe(input, opts = {}) {
   const p = parsePe(input)
-  if (p.machine !== 0x8664 || p.magic !== 0x20b) return { skip: '只支持 64 位（x64）PE' }
+  const x64 = p.machine === 0x8664 && p.magic === 0x20b
+  const x86 = p.machine === 0x14c && p.magic === 0x10b
+  if (!x64 && !x86) return { skip: '只支持 x64 / x86 的 PE（ARM64 PE 暂不支持）' }
+  const PS = x64 ? 8 : 4
   if (p.dirs[14]?.rva) return { skip: '.NET 程序集（托管代码）不适用原生加壳' }
   const warn = []
   const isDll = !!(p.chars & 0x2000)
@@ -273,7 +299,7 @@ export function packPe(input, opts = {}) {
   }
   const ranges = encSecs.map((s) => ({ name: s.name, rva: s.rva, size: Math.min(s.vsize || s.rawSize, s.rawSize), raw: s.raw }))
   // 新节布局：[加载桩][跳过表][新 TLS 回调表][新重定位]
-  const stub = buildPeStub()
+  const stub = buildPeStub(x64 ? 'x64' : 'x86')
   const last = p.secs[p.secs.length - 1]
   const newRva = align(last.rva + Math.max(last.vsize, last.rawSize), p.secAlign)
   const newRaw = align(buf.length, p.fileAlign)
@@ -289,7 +315,7 @@ export function packPe(input, opts = {}) {
   if (touched.tls && touched.tls.callbacks.length) {
     cur = align(cur, 8)
     tlsArr = { rva: newRva + cur, n: touched.tls.callbacks.length + 2 }
-    cur += tlsArr.n * 8
+    cur += tlsArr.n * PS
   }
   const relocsPresent = p.dirs[5] && p.dirs[5].rva
   if (tlsArr && relocsPresent) {
@@ -298,15 +324,15 @@ export function packPe(input, opts = {}) {
     const old = buf.subarray(p.off(p.dirs[5].rva), p.off(p.dirs[5].rva) + p.dirs[5].size)
     const page = tlsArr.rva & ~0xfff
     const ents = []
-    for (let i = 0; i < tlsArr.n - 1; i++) ents.push((10 << 12) | ((tlsArr.rva + i * 8) - page))
+    for (let i = 0; i < tlsArr.n - 1; i++) ents.push(((x64 ? 10 : 3) << 12) | ((tlsArr.rva + i * PS) - page))
     // 跨页时分块
     const blocks = []
     const byPage = new Map()
     for (let i = 0; i < tlsArr.n - 1; i++) {
-      const r = tlsArr.rva + i * 8
+      const r = tlsArr.rva + i * PS
       const pg = r & ~0xfff
       if (!byPage.has(pg)) byPage.set(pg, [])
-      byPage.get(pg).push((10 << 12) | (r - pg))
+      byPage.get(pg).push(((x64 ? 10 : 3) << 12) | (r - pg))
     }
     for (const [pg, es] of byPage) {
       if (es.length % 2) es.push(0)
@@ -330,8 +356,9 @@ export function packPe(input, opts = {}) {
   const imageBase = p.imageBase
   if (tlsArr) {
     const o = tlsArr.rva - newRva
-    seg.writeBigUInt64LE(imageBase + BigInt(newRva + stub.tls), o)
-    touched.tls.callbacks.forEach((v, i) => seg.writeBigUInt64LE(v, o + 8 + i * 8))
+    const wP = (v, at) => (x64 ? seg.writeBigUInt64LE(v, at) : seg.writeUInt32LE(Number(v), at))
+    wP(imageBase + BigInt(newRva + stub.tls), o)
+    touched.tls.callbacks.forEach((v, i) => wP(v, o + PS + i * PS))
     // 末尾 0 已有
   }
   if (relocData) relocData.data.copy(seg, relocData.rva - newRva)
@@ -377,14 +404,17 @@ export function packPe(input, opts = {}) {
   // 安全目录清零（签名失效）；TLS 回调表、重定位目录指到新位置
   out.writeUInt32LE(0, p.dirs[4].o)
   out.writeUInt32LE(0, p.dirs[4].o + 4)
-  if (tlsArr) out.writeBigUInt64LE(imageBase + BigInt(tlsArr.rva), p.off(touched.tls.dirRva + 24))
+  if (tlsArr) {
+    if (x64) out.writeBigUInt64LE(imageBase + BigInt(tlsArr.rva), p.off(touched.tls.field))
+    else out.writeUInt32LE(Number(imageBase) + tlsArr.rva, p.off(touched.tls.field))
+  }
   if (relocData) {
     out.writeUInt32LE(relocData.rva, p.dirs[5].o)
     out.writeUInt32LE(relocData.data.length, p.dirs[5].o + 4)
   }
   if (tlsArr && !relocsPresent && p.dllChars & 0x40) warn.push('没有重定位表却声明了 ASLR，新 TLS 回调表按固定基址写入')
   out.writeUInt32LE(peChecksum(out, p.opt + 64), p.opt + 64)
-  return { buf: out, isDll, ranges: ranges.map(({ name, rva, size }) => ({ name, rva, size })), skips: skips.length, tlsHooked: !!tlsArr, warn }
+  return { buf: out, isDll, arch: x64 ? 'x64' : 'x86', tlsField: touched.tls?.field ?? -1, ranges: ranges.map(({ name, rva, size }) => ({ name, rva, size })), skips: skips.length, tlsHooked: !!tlsArr, warn }
 }
 
 /** 静态复检：按产物自带参数还原加密区段（跳过表处原样），返回各区段明文与参数 */
@@ -432,13 +462,14 @@ export async function hardenPe(input, policy, opts = {}) {
   // 静态复检：还原结果必须与原文件一致（TLS 回调表地址字段是有意改写的，除外）
   const u = unpackPeForVerify(r.buf)
   const p0 = parsePe(src)
-  const tlsField = r.tlsHooked ? p0.dirs[9].rva + 24 : -1
+  const tlsField = r.tlsHooked ? r.tlsField : -1
+  const PSZ = r.arch === 'x86' ? 4 : 8
   const same = u.ranges.every((x) => {
     const a = Buffer.from(src.subarray(p0.off(x.rva), p0.off(x.rva) + x.size))
     const b = Buffer.from(x.plain)
     if (tlsField >= x.rva && tlsField < x.rva + x.size) {
-      a.fill(0, tlsField - x.rva, tlsField - x.rva + 8)
-      b.fill(0, tlsField - x.rva, tlsField - x.rva + 8)
+      a.fill(0, tlsField - x.rva, tlsField - x.rva + PSZ)
+      b.fill(0, tlsField - x.rva, tlsField - x.rva + PSZ)
     }
     return a.equals(b)
   })

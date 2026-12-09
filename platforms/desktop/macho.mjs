@@ -12,7 +12,10 @@ import { log } from '../../core/util.mjs'
 import { writeReport } from '../../core/report.mjs'
 import { saveBuild } from '../../core/build-record.mjs'
 import { transformFile } from '../../core/c-obfuscate/transform.mjs'
-import { slices, integrityManifest, addLoadDylib, headerRoom, rpaths, loadCmdSize, removeLoadCommand } from '../../core/macho.mjs'
+import { slices, integrityManifest, addLoadDylib, headerRoom, rpaths, loadCmdSize, removeLoadCommand, machoFunctions } from '../../core/macho.mjs'
+
+import { virtualizeMacho, globPattern as glob } from '../../core/machovm.mjs'
+
 import { objcGuard } from '../ios/guard.mjs'
 
 const plist = (f) => JSON.parse(execFileSync('plutil', ['-convert', 'json', '-o', '-', f], { encoding: 'utf8' }))
@@ -102,6 +105,29 @@ export async function hardenMacho(input, policy, opts = {}) {
     const hardened = /flags=0x[0-9a-f]*\(.*runtime/.test(orig)
     log.ok(`${name}  ${isApp ? '.app' : isDylib ? '动态库' : '可执行程序'}  切片：${sls.map((s) => s.arch).join('、')}${hardened ? '  hardened runtime' : ''}`)
 
+    // 1.5 arm64 函数虚拟化（desktop.native.vmp.include）：改写主程序文件与 bin（完整性清单按改写后的代码算）
+    let vmC = null
+    const vpats = (policy.desktop?.native?.vmp?.include || []).map(glob)
+    if (vpats.length && !isDylib) {
+      const arm = sls.find((x) => x.arch === 'arm64')
+      if (!arm) add('warn', 'vmp', '函数虚拟化只支持 arm64 切片，本程序没有 arm64')
+      else {
+        const cur = readFileSync(exe)
+        const armCur = slices(cur).find((x) => x.arch === 'arm64')
+        const r = virtualizeMacho(cur, armCur, vpats, policy.desktop?.native?.vmp?.maxFunctions)
+        if (r.skip) add('warn', 'vmp', `函数虚拟化未执行：${r.skip}`)
+        else {
+          writeFileSync(exe, cur)
+          // bin 用同样的改写（偏移相同：去签名 / 删加载命令只改头部）
+          const armBin = arm
+          for (const [name, f] of machoFunctions(bin, armBin)) if (r.funcs.includes(name)) cur.copy(bin, f.off, f.off - armBin.off + armCur.off, f.off - armBin.off + armCur.off + f.size)
+          vmC = r.c
+          add('ok', 'vmp', `函数虚拟化：${r.funcs.length} 个函数（${r.insns} 条 arm64 指令）转成随机编码的虚拟指令，原机器码抹掉，解释器编进防护库`)
+        }
+        for (const x of (r.skipped || []).slice(0, 8)) add('warn', 'vmp', `未虚拟化 ${x}`)
+      }
+    }
+
     // 2. 防护库：完整性清单 → 生成防护代码 → 字符串加密 + 平坦化 → 按切片编译
     const integ = MP.ios.detections.integrity?.action !== 'ignore' && !isDylib ? integrityManifest(isApp ? root : root, isApp ? `Contents/MacOS/${basename(exe)}` : basename(exe), bin, sls) : null
     if (integ) integ.skip.push(isApp ? `Contents/Frameworks/${libName}` : libName)
@@ -111,7 +137,16 @@ export async function hardenMacho(input, policy, opts = {}) {
     const parts = []
     for (const s of sls) {
       const o = join(work, `${libName}.${s.arch}`)
-      execFileSync('xcrun', ['--sdk', 'macosx', 'clang', '-target', `${s.arch}-apple-macos${s.minos || '11.0'}`, '-fobjc-arc', '-O2', '-w', '-dynamiclib', '-fvisibility=hidden', '-framework', 'Foundation', '-framework', 'AppKit', '-install_name', loadPath, srcFile, '-o', o], { stdio: ['ignore', 'pipe', 'pipe'] })
+      const extra = []
+      if (vmC && s.arch === 'arm64') {
+        writeFileSync(join(work, 'vm.c'), vmC)
+        extra.push(join(work, 'vm.c'))
+      }
+      try {
+        execFileSync('xcrun', ['--sdk', 'macosx', 'clang', '-target', `${s.arch}-apple-macos${s.minos || '11.0'}`, '-fobjc-arc', '-O2', '-w', '-dynamiclib', '-fvisibility=hidden', '-framework', 'Foundation', '-framework', 'AppKit', '-install_name', loadPath, srcFile, ...extra, '-o', o], { stdio: ['ignore', 'pipe', 'pipe'] })
+      } catch (e) {
+        throw new Error(`防护库编译失败（${s.arch}）：${String(e.stderr || e.message).split('\n').filter((l) => /error/.test(l)).slice(0, 4).join(' | ')}`)
+      }
       execFileSync('xcrun', ['strip', '-x', o])
       parts.push(o)
     }

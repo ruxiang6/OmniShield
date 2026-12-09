@@ -73,7 +73,15 @@ sh('clang', ...wcc, '-Xclang', '-cfguard', '-DSLB_CFG', '-c', join(W, 'hello.c')
 spawnSync(join(NB, 'lld-link'), ['/nologo', '/entry:mainCRTStartup', '/subsystem:console', '/nodefaultlib', '/dynamicbase', '/guard:cf', `/out:${join(T, 'hello-cfg.exe')}`, join(T, 'hello-cfg.obj'), join(T, 'kernel32.lib')])
 sh('clang', ...wcc, '-c', join(W, 'lib.c'), '-o', join(T, 'lib.obj'))
 sh(join(NB, 'lld-link'), '/nologo', '/dll', '/entry:_DllMainCRTStartup', '/nodefaultlib', '/dynamicbase', `/out:${join(T, 'slbtest.dll')}`, join(T, 'lib.obj'))
-for (const [f, secret] of [['hello.exe', 'WIN-PE-SECRET'], ['hello-cfg.exe', 'WIN-PE-SECRET'], ['slbtest.dll', 'WIN-DLL-SECRET']]) {
+// 32 位（x86）样本：stdcall 修饰名的 kernel32 导入库
+writeFileSync(join(T, 'k32-x86.def'), 'LIBRARY kernel32.dll\nEXPORTS\nGetStdHandle@4\nWriteFile@20\nExitProcess@4\n')
+sh(join(NB, 'llvm-dlltool'), '-m', 'i386', '-k', '-d', join(T, 'k32-x86.def'), '-l', join(T, 'kernel32-x86.lib'))
+const w32 = ['-target', 'i686-pc-windows-msvc', '-O2', '-ffreestanding', '-fno-stack-protector', '-fno-builtin', '-mno-stack-arg-probe']
+sh('clang', ...w32, '-c', join(W, 'hello.c'), '-o', join(T, 'hello32.obj'))
+sh(join(NB, 'lld-link'), '/nologo', '/machine:x86', '/entry:mainCRTStartup', '/subsystem:console', '/nodefaultlib', '/dynamicbase', '/safeseh:no', `/out:${join(T, 'hello32.exe')}`, join(T, 'hello32.obj'), join(T, 'kernel32-x86.lib'))
+sh('clang', ...w32, '-c', join(W, 'lib.c'), '-o', join(T, 'lib32.obj'))
+sh(join(NB, 'lld-link'), '/nologo', '/machine:x86', '/dll', '/entry:_DllMainCRTStartup@12', '/nodefaultlib', '/dynamicbase', '/safeseh:no', `/out:${join(T, 'slbtest32.dll')}`, join(T, 'lib32.obj'))
+for (const [f, secret] of [['hello.exe', 'WIN-PE-SECRET'], ['hello-cfg.exe', 'WIN-PE-SECRET'], ['slbtest.dll', 'WIN-DLL-SECRET'], ['hello32.exe', 'WIN-PE-SECRET'], ['slbtest32.dll', 'WIN-DLL-SECRET']]) {
   const src = readFileSync(join(T, f))
   const r = packPe(src, { antiDebug: true, integrity: true })
   if (r.skip) {
@@ -88,19 +96,20 @@ for (const [f, secret] of [['hello.exe', 'WIN-PE-SECRET'], ['hello-cfg.exe', 'WI
   } catch {}
   const u = unpackPeForVerify(r.buf)
   const p0 = parsePe(src)
-  const tlsField = r.tlsHooked ? p0.dirs[9].rva + 24 : -1
+  const tlsField = r.tlsHooked ? r.tlsField : -1
+  const PSZ = r.arch === 'x86' ? 4 : 8
   const same = u.ranges.every((x) => {
     const a = Buffer.from(src.subarray(p0.off(x.rva), p0.off(x.rva) + x.size))
     const b = Buffer.from(x.plain)
     if (tlsField >= x.rva && tlsField < x.rva + x.size) {
-      a.fill(0, tlsField - x.rva, tlsField - x.rva + 8)
-      b.fill(0, tlsField - x.rva, tlsField - x.rva + 8)
+      a.fill(0, tlsField - x.rva, tlsField - x.rva + PSZ)
+      b.fill(0, tlsField - x.rva, tlsField - x.rva + PSZ)
     }
     return a.equals(b)
   })
   const cfgSame = !f.includes('cfg') || ((ro.match(/GuardFidTable \[([\s\S]*?)\]/) || [])[1] || '').trim() === ((execFileSync(join(NB, 'llvm-readobj'), ['--coff-load-config', join(T, f)], { encoding: 'utf8' }).match(/GuardFidTable \[([\s\S]*?)\]/) || [])[1] || '').trim()
   const ok = /Name: \.slb/.test(ro) && same && !r.buf.includes(Buffer.from(secret)) && u.hashOf() === u.textHash && u.oep === p0.entry && u.canaryOk && cfgSame && (f.endsWith('.dll') ? /slb_dll_hash/.test(ro) : /WriteFile/.test(ro))
-  check(`PE ${f}：加壳 + 静态复检${r.tlsHooked ? '（接管 TLS 回调）' : ''}`, ok, `跳过表 ${r.skips} 段，还原${same ? '一致' : '不一致'}，CFG 表${cfgSame ? '原样' : '被改'}`)
+  check(`PE ${f}（${r.arch}）：加壳 + 静态复检${r.tlsHooked ? '（接管 TLS 回调）' : ''}`, ok, `跳过表 ${r.skips} 段，还原${same ? '一致' : '不一致'}，CFG 表${cfgSame ? '原样' : '被改'}`)
 }
 
 // ── macOS Mach-O（本机运行） ──
@@ -138,6 +147,16 @@ if (process.platform === 'darwin') {
     const dbg = spawnSync('lldb', ['--batch', '-o', 'run', '--', hb], { encoding: 'utf8' })
     check('Mach-O：调试器附加被拒绝', /exited with status = 45/.test(dbg.stdout), (dbg.stdout.match(/exited with status = \d+/) || [''])[0])
   }
+  // arm64 函数虚拟化：选中函数翻译成虚拟指令、解释器编进防护库，arm64 / x86_64 结果均与原版一致
+  const vb = join(T, 'vmtest')
+  sh('clang', '-O2', '-arch', 'arm64', '-arch', 'x86_64', '-Wl,-headerpad,0x100', join(M, 'vmtest.c'), '-o', vb)
+  const vwant = sh(vb)
+  writeFileSync(join(T, 'vmp.json'), JSON.stringify({ desktop: { native: { vmp: { include: ['slb_*'] } } } }))
+  const vr = shield('harden', vb, '--target', 'desktop', '--out', join(T, 'vo', 'vmtest'), '--policy', join(T, 'vmp.json'))
+  const vn = (vr.stdout.match(/函数虚拟化：(\d+) 个函数/) || [])[1]
+  const va = spawnSync(join(T, 'vo', 'vmtest'), { encoding: 'utf8' })
+  const vx = spawnSync('arch', ['-x86_64', join(T, 'vo', 'vmtest')], { encoding: 'utf8' })
+  check(`Mach-O：arm64 函数虚拟化后结果与原版一致（${vn || 0} 个函数）`, +vn >= 4 && va.status === 0 && va.stdout === vwant && vx.stdout === vwant, `${va.status} ${va.stdout.trim().slice(0, 60)}`)
 }
 
 rmSync(T, { recursive: true, force: true })
