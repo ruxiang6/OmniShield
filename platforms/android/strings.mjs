@@ -112,6 +112,9 @@ export function encryptDexStrings(t, input, work, opts = {}) {
     }
     return false
   }
+  // 默认配置文件加密（F2）：本应用自己的 Context 子类（每条继承链最上层的那个）注入 getSharedPreferences 覆盖
+  const isApp = (c) => !skip.some((p) => c.slice(1).startsWith(p))
+  const ctxApp = new Set(opts.spDefault ? [...supers.keys()].filter((c) => isApp(c) && isContext(c)) : [])
   const doStrings = opts.encrypt !== false
   const logLevels = opts.stripLogs === true ? [...LOG_LEVELS, 'stdout'] : Array.isArray(opts.stripLogs) ? opts.stripLogs : []
   const dirs = readdirSync(sm).filter((d) => /^smali(_classes\d+)?$/.test(d))
@@ -132,6 +135,15 @@ export function encryptDexStrings(t, input, work, opts = {}) {
           src = r.out
           stats.logs += r.n
           n += 0.5 // 有改动但不计字符串数（下面取整）
+        }
+      }
+      if (opts.spDefault) {
+        const c = (/^\.class([^\n]*?) (L[^;\s]+;)\s*$/m.exec(src) || [])
+        const su = (/^\.super (L[^;\s]+;)/m.exec(src) || [])[1]
+        if (c[2] && ctxApp.has(c[2]) && !/\binterface\b/.test(c[1]) && !ctxApp.has(su) && !/^\.method [^\n]*getSharedPreferences\(Ljava\/lang\/String;I\)Landroid\/content\/SharedPreferences;/m.test(src)) {
+          src += `\n.method public getSharedPreferences(Ljava/lang/String;I)Landroid/content/SharedPreferences;\n    .registers 4\n    invoke-super {p0, p1, p2}, ${su}->getSharedPreferences(Ljava/lang/String;I)Landroid/content/SharedPreferences;\n    move-result-object v0\n    invoke-static {p0, p1, v0}, ${spCls}->wrap(Landroid/content/Context;Ljava/lang/String;Landroid/content/SharedPreferences;)Landroid/content/SharedPreferences;\n    move-result-object v0\n    return-object v0\n.end method\n`
+          stats.spDef = (stats.spDef || 0) + 1
+          n += 0.5
         }
       }
       if (opts.spEncrypt) {
@@ -254,6 +266,12 @@ export function encryptDexStrings(t, input, work, opts = {}) {
     .sort((a, b) => (+a.replace(/\D/g, '') || 1) - (+b.replace(/\D/g, '') || 1))
     .map((f) => readFileSync(join(dx, f)))
   if (stats.sp) log.ok(`本地数据加密：${stats.sp} 处 getSharedPreferences 调用改为加密存储`)
+  if (opts.spDefault) {
+    stats.spDef = stats.spDef || 0
+    // 没有自定义 Application：补一个带覆盖的 Application（由壳创建），让 getApplicationContext() 打开的默认配置文件也经过包装
+    if (!opts.origApp) stats.spApp = true
+    log.ok(`默认配置文件加密（F2）：${stats.spDef} 个 Context 子类注入 getSharedPreferences 覆盖${stats.spApp ? '，补充 Application 子类' : ''}`)
+  }
   if (stats.loc) log.ok(`虚拟定位检测：${stats.loc} 处读取经纬度的调用接入检测`)
   if (cff && stats.cff) log.ok(`控制流平坦化：${stats.cff} 个方法切成 ${stats.cffBlocks} 个代码块，打乱顺序后经状态分发跳转`)
   if (vm) {
@@ -265,7 +283,7 @@ export function encryptDexStrings(t, input, work, opts = {}) {
     if (vm.reasons.length) log.warn(`代码虚拟化跳过 ${vm.reasons.length} 个指定方法：${vm.reasons.slice(0, 8).join('；')}`)
   }
   const vmBlob = vm && vm.methods.length ? serialize(vm.methods, vm.pool) : null
-  if (!doStrings && !stats.sp && !stats.loc && !vmBlob) {
+  if (!doStrings && !stats.sp && !stats.spDef && !stats.spApp && !stats.loc && !vmBlob) {
     log.ok(`日志删除：${stats.logs} 处（${stats.files} 个类）`)
     return { dexes, stats, vm: null }
   }
@@ -275,7 +293,7 @@ export function encryptDexStrings(t, input, work, opts = {}) {
   mkdirSync(srcDir, { recursive: true })
   const srcs = []
   if (doStrings) writeFileSync(join(srcDir, 'S.java'), decoderJava(pkg, key)), srcs.push('S')
-  if (stats.sp) {
+  if (stats.sp || stats.spDef || stats.spApp) {
     const k0 = randomBytes(32)
     writeFileSync(
       join(srcDir, 'E.java'),
@@ -283,8 +301,13 @@ export function encryptDexStrings(t, input, work, opts = {}) {
         .replace('__PKG__', pkg)
         .replace('__K__', [...k0].map((b) => (b > 127 ? b - 256 : b)).join(','))
         .replace('__SKIP__', (opts.spSkip || []).map((x) => JSON.stringify(String(x))).join(', '))
+        .replace('__DEF__', opts.spDefault ? 'true' : 'false')
     )
     srcs.push('E')
+    if (stats.spApp) {
+      writeFileSync(join(srcDir, 'P.java'), `package ${pkg};\n\n/** 默认配置文件加密（F2）：应用没有自定义 Application 时由壳创建本类 */\npublic class P extends android.app.Application {\n    @Override\n    public android.content.SharedPreferences getSharedPreferences(String name, int mode) {\n        return E.wrap(this, name, super.getSharedPreferences(name, mode));\n    }\n}\n`)
+      srcs.push('P')
+    }
   }
   if (stats.loc) {
     writeFileSync(join(srcDir, 'M.java'), readFileSync(join(HERE, 'helpers', 'M.java'), 'utf8').replace('__PKG__', pkg).replace('__STUB__', opts.stub))
@@ -301,7 +324,7 @@ export function encryptDexStrings(t, input, work, opts = {}) {
   execFileSync(t.java, ['-cp', t.d8jar, 'com.android.tools.r8.D8', '--release', '--min-api', '21', '--lib', t.androidJar, '--output', join(jd, 'dex'), ...classes], { stdio: 'pipe' })
   dexes.push(readFileSync(join(jd, 'dex', 'classes.dex')))
   log.ok(`DEX 字符串加密：${stats.files} 个类、${stats.strings} 处字符串（第三方库 ${stats.skippedFiles} 个类未处理）${logLevels.length ? `；日志删除 ${stats.logs} 处` : ''}`)
-  return { dexes, stats, vm: vmBlob ? { blob: vmBlob, cls: `${pkg}.V`, reasons: vm.reasons, j2c: vm.methods.map((m, id) => ({ id, insns: m.insns, j2c: m.j2c })).filter((m) => m.j2c) } : null }
+  return { dexes, stats, app: stats.spApp ? `${pkg}.P` : null, vm: vmBlob ? { blob: vmBlob, cls: `${pkg}.V`, reasons: vm.reasons, j2c: vm.methods.map((m, id) => ({ id, insns: m.insns, j2c: m.j2c })).filter((m) => m.j2c) } : null }
 }
 
 export { existsSync }

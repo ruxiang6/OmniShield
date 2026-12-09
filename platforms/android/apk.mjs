@@ -224,6 +224,7 @@ export async function hardenApk(input, policy, opts = {}) {
 
     // DEX 字符串加密：业务代码的字符串常量改为「密文 + 解密调用」（dump 出 DEX 也看不到原文）
     let dexStats = null
+    let helperApp = null
     const ctx = {
       pkg: `${String.fromCharCode(97 + (rand(1)[0] % 26))}${rand(3).toString('hex')}.${String.fromCharCode(97 + (rand(1)[0] % 26))}${rand(2).toString('hex')}`,
       seed: rand(32),
@@ -243,10 +244,12 @@ export async function hardenApk(input, policy, opts = {}) {
     let vmOut = null
     const cffOn = !!P.cff && P.cff.enabled !== false
     if (P.stringEncrypt !== false || P.stripLogs || spEncrypt || P.detections.mockLocation || (vmpOn && nativeOk) || cffOn) {
-      const r = encryptDexStrings(t, input, work, { exclude: P.stringExclude || [], encrypt: P.stringEncrypt !== false, stripLogs: P.stripLogs, spEncrypt, spSkip: P.dataEncrypt?.skip || [], mockLocation: (P.detections.mockLocation?.action || 'ignore') !== 'ignore', stub: `${ctx.pkg}.A`, cff: cffOn ? P.cff : null, vmp: vmpOn && nativeOk ? { include: P.vmp?.include || [], auto: !!P.vmp?.auto, maxMethods: P.vmp?.maxMethods, perm, java2c: j2cOn ? { include: P.java2c.include || [], auto: !!P.java2c.auto } : null } : null })
+      const r = encryptDexStrings(t, input, work, { exclude: P.stringExclude || [], encrypt: P.stringEncrypt !== false, stripLogs: P.stripLogs, spEncrypt, spSkip: P.dataEncrypt?.skip || [], spDefault: spEncrypt && !!P.dataEncrypt?.defaultPrefs, origApp, mockLocation: (P.detections.mockLocation?.action || 'ignore') !== 'ignore', stub: `${ctx.pkg}.A`, cff: cffOn ? P.cff : null, vmp: vmpOn && nativeOk ? { include: P.vmp?.include || [], auto: !!P.vmp?.auto, maxMethods: P.vmp?.maxMethods, perm, java2c: j2cOn ? { include: P.java2c.include || [], auto: !!P.java2c.auto } : null } : null })
       dexes.splice(0, dexes.length, ...r.dexes)
       dexStats = r.stats
       vmOut = r.vm
+      if (r.app) helperApp = r.app
+      if (r.stats.spDef !== undefined) F.add('ok', 'spdef', `默认配置文件加密（F2）：本应用 ${r.stats.spDef} 个 Context 子类注入 getSharedPreferences 覆盖${r.app ? '、补充 Application 子类' : ''}，系统 / androidx 设置界面经 Context 读写时同样加密；旧明文条目照常读出、写入时转密文`)
       if (r.stats.cff) F.add('ok', 'cff', `控制流平坦化（BK-007）：${r.stats.cff} 个方法切成 ${r.stats.cffBlocks} 个代码块打乱顺序，块间经状态寄存器 + sparse-switch 分发跳转（寄存器活跃性 + 流敏感类型推导，只在各存活寄存器类型可确定且一致处切块，保证通过 ART 校验）`)
       if (vmOut && r.stats.java2c) F.add('ok', 'java2c', `Java2C（BK-005）：${r.stats.java2c} 个方法转成 C 代码编进原生核心（每个 ABI 编译为机器码），安装包里不再有这些方法的字节码，DEX 中只剩调用桩`)
       if (vmOut && r.stats.vmp - (r.stats.java2c || 0) > 0) F.add('ok', 'vmp', `代码虚拟化（BK-004）：${r.stats.vmp - (r.stats.java2c || 0)} 个方法的 DEX 指令转成本次加固随机编码的虚拟指令，DEX 中只剩调用解释器的桩；字节码在内存中加密，执行时才解密${vmOut.reasons.length ? `；${vmOut.reasons.length} 个指定方法含不支持的结构未虚拟化` : ''}`)
@@ -385,7 +388,7 @@ export async function hardenApk(input, policy, opts = {}) {
     const cfg = {
       buildId,
       cert: certHash.toString('hex'),
-      app: origApp,
+      app: origApp || helperApp || '',
       factory: origFactory,
       so: Object.fromEntries(Object.entries(soBlobs).map(([abi, b]) => [abi, b.name])),
       soEph: P.soEphemeral !== false,

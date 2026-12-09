@@ -33,11 +33,15 @@ import javax.crypto.spec.SecretKeySpec;
  *   键名：HMAC 后存储（磁盘上看不到原键名）；值：AES-GCM，附加数据绑定键名与类型；
  *   数据密钥：随机生成，由 Android Keystore 密钥包裹（API 23+），低版本退回设备绑定派生；
  *   兼容：旧版本留下的明文条目照常读出，下次写入时自动转成密文（升级无感）。
- * 默认配置文件（包名_preferences）不加密：系统设置界面（PreferenceFragment）直接读写它。
+ * 默认配置文件（包名_preferences）：默认不加密（系统 / androidx 设置界面直接读写它）；
+ *   开启 dataEncrypt.defaultPrefs 时（F2），加固给本应用的 Context 子类（Activity / Application / Service…）注入
+ *   getSharedPreferences 覆盖 → wrap()，设置界面经 Context 打开它时同样拿到加密包装；为兼容没有经过包装的读写路径，
+ *   它的旧明文条目不做一次性迁移（照常读出，经包装写入时转成密文）。
  */
 public final class E implements SharedPreferences {
     static final byte[] K0 = {__K__};
     static final String PFX = "_e";
+    static final boolean DEF = __DEF__;
     static final ConcurrentHashMap<String, E> CACHE = new ConcurrentHashMap<String, E>();
     static final Set<String> SKIP = new HashSet<String>();
     static volatile byte[] dk;
@@ -55,7 +59,19 @@ public final class E implements SharedPreferences {
 
     public static SharedPreferences sp(Context c, String name, int mode) {
         SharedPreferences r = c.getSharedPreferences(name, mode);
-        if (r == null || name == null || SKIP.contains(name) || name.equals(c.getPackageName() + "_preferences")) return r;
+        if (r instanceof E) return r; // Context 子类里的覆盖已经包装过
+        boolean def = name != null && name.equals(c.getPackageName() + "_preferences");
+        if (r == null || name == null || SKIP.contains(name) || (def && !DEF)) return r;
+        return of(c, name, r, !def);
+    }
+
+    /** 注入到本应用 Context 子类的 getSharedPreferences 覆盖调用：只处理默认配置文件（其他文件只在业务代码调用处加密，保持原范围） */
+    public static SharedPreferences wrap(Context c, String name, SharedPreferences r) {
+        if (!DEF || r == null || r instanceof E || name == null || SKIP.contains(name) || !name.equals(c.getPackageName() + "_preferences")) return r;
+        return of(c, name, r, false);
+    }
+
+    static SharedPreferences of(Context c, String name, SharedPreferences r, boolean migrate) {
         try {
             key(c);
         } catch (Throwable t) {
@@ -63,16 +79,16 @@ public final class E implements SharedPreferences {
         }
         E e = CACHE.get(name);
         if (e == null || e.raw != r) {
-            e = new E(r, name);
+            e = new E(r, name, migrate);
             CACHE.put(name, e);
         }
         return e;
     }
 
-    E(SharedPreferences raw, String file) {
+    E(SharedPreferences raw, String file, boolean migrate) {
         this.raw = raw;
         this.file = file;
-        migrate();
+        if (migrate) migrate();
     }
 
     /** 旧版本明文条目一次性转成密文（升级无感，转换后磁盘上不再有明文） */

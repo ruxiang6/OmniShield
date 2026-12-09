@@ -308,9 +308,10 @@
       "zh": "「{app}」已进入后台运行，请注意账号安全",
       "en": "{app} is now running in the background"
     },
-    "_dataEncrypt": "本地数据透明加密（BK-030，免集成 SDK）：业务代码通过 getSharedPreferences 打开的配置文件，键名 HMAC、值 AES-GCM，数据密钥由 Android Keystore 保护；旧版本明文数据照常读出、写入时自动转密文。skip 填不加密的配置文件名（例如需要与第三方库共享的文件）；默认配置文件（包名_preferences）始终不加密；sqlite = 原生核心接管系统 SQLite 的默认 VFS，本应用数据目录下的数据库 / WAL / 日志落盘即加密（ChaCha20，按页偏移），旧版本明文库首次启动自动转换；需要原生核心",
+    "_dataEncrypt": "本地数据透明加密（BK-030，免集成 SDK）：业务代码通过 getSharedPreferences 打开的配置文件，键名 HMAC、值 AES-GCM，数据密钥由 Android Keystore 保护；旧版本明文数据照常读出、写入时自动转密文。skip 填不加密的配置文件名（例如需要与第三方库共享的文件）；默认配置文件（包名_preferences）默认不加密，defaultPrefs = true 时也加密（F2：给本应用的 Context 子类注入 getSharedPreferences 覆盖，系统 / androidx 设置界面一样走加密；第三方库若绕开本应用 Context 读写它，会读不到经加密写入的值，开启前请实测）；sqlite = 原生核心接管系统 SQLite 的默认 VFS，本应用数据目录下的数据库 / WAL / 日志落盘即加密（ChaCha20，按页偏移），旧版本明文库首次启动自动转换；需要原生核心",
     "dataEncrypt": {
       "sharedPreferences": true,
+      "defaultPrefs": false,
       "skip": [],
       "sqlite": true
     },
