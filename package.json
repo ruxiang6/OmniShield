@@ -1,6 +1,6 @@
 {
   "name": "omnishield",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Open-source all-platform app hardening: Android / iOS / HarmonyOS / H5 & mini-programs / desktop (Windows, macOS, Linux)",
   "type": "module",
   "bin": {

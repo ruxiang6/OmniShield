@@ -15,6 +15,7 @@ import { fileURLToPath } from 'url'
 import { randomBytes } from 'crypto'
 import { generate } from './whitebox/whitebox.mjs'
 import { generate as generateSM4 } from './whitebox/sm4wb.mjs'
+import { zipAdd } from '../cli.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const walk = (d, o = []) => {
@@ -51,7 +52,6 @@ const SERVER_JS = `// 服务端解密示例：node decrypt.mjs <base64 密文> [
 // 明文 = challenge(UTF-8) ‖ 0x00 ‖ 输入内容(UTF-8)
 import { createCipheriv, createDecipheriv } from 'crypto'
 import { readFileSync } from 'fs'
-import { zipAdd } from '../cli.mjs'
 const keyOf = (alg) => Buffer.from(readFileSync(new URL(alg === 'sm4' ? './wb-sm4-key.hex' : './wb-key.hex', import.meta.url), 'utf8').trim(), 'hex')
 export function open(b64, challenge, alg = 'aes') {
   const c = Buffer.from(b64, 'base64')

@@ -99,6 +99,7 @@ public class Calc extends Base {
     }
 
     static String tries() {
+        counter = 0; // 同上：同一进程里再次运行时结果保持确定
         StringBuilder sb = new StringBuilder();
         int[] arr = new int[2];
         for (int i = 0; i < 4; i++) {
@@ -162,6 +163,7 @@ public class Calc extends Base {
     }
 
     public static String selfTest() {
+        hits = 0; // 界面被系统重建时 selfTest 会在同一进程里再跑一次：先清零，结果才确定
         Calc c = new Calc("n1");
         c.next();
         int n2 = c.next();

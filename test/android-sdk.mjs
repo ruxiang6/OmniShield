@@ -69,8 +69,15 @@ if (serial && built) {
     adb('install', apk)
     adb('logcat', '-c')
     adb('shell', 'am', 'start', '-n', `${P}/.MainActivity`)
-    sleep(5000)
-    const ui = (adb('exec-out', 'uiautomator', 'dump', '/dev/tty').match(/SDK_HOST_OK[^"]*/) || [''])[0]
+    // 界面渲染完才读：连续两次读到相同的结果才采用（Android 10 模拟器首次启动较慢）
+    let ui = ''
+    let prev = null
+    for (let i = 0; i < 12; i++) {
+      sleep(i ? 1500 : 4000)
+      ui = (adb('exec-out', 'uiautomator', 'dump', '/dev/tty').match(/SDK_HOST_OK[^"]*/) || [''])[0]
+      if (ui && ui === prev) break
+      prev = ui
+    }
     const logs = (adb('logcat', '-d').match(/PaySdk|init merchant|signed ORD/g) || []).length
     return { ui, logs }
   }
@@ -112,6 +119,7 @@ if (serial && built) {
   }
   const vo = okv ? run(ho) : { ui: 'BUILD_FAIL' }
   const vv = okv ? run(hv) : { ui: 'BUILD_FAIL' }
+  if (vo.ui !== vv.ui) writeFileSync(join(tmpdir(), 'sdk-vmp-diff.txt'), `原版：${vo.ui}\n加固：${vv.ui}\n`)
   check('设备：SDK 代码虚拟化 + Java2C 后运行结果与原版逐字一致（含异常处理、同步块）', vo.ui.includes('calc=') && vo.ui === vv.ui, vv.ui.slice(-120))
   adb('uninstall', P)
 } else if (!serial) console.log('  （未设置 ANDROID_SERIAL，跳过设备运行比对）')

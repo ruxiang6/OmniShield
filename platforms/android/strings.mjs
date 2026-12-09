@@ -9,6 +9,7 @@ import { randomBytes } from 'crypto'
 import { ensureDir, log } from '../../core/util.mjs'
 import { Pool, serialize, virtualizeSmali, vmpMatcher } from './vmp.mjs'
 import { flattenSmali } from './cff.mjs'
+import { unzipTo } from '../../core/cli.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const CONTEXT_ROOTS = new Set(['Landroid/content/Context;', 'Landroid/content/ContextWrapper;', 'Landroid/view/ContextThemeWrapper;', 'Landroid/app/Activity;', 'Landroid/app/Application;', 'Landroid/app/Service;', 'Landroid/app/IntentService;', 'Landroid/app/ListActivity;', 'Landroid/app/NativeActivity;', 'Landroid/preference/PreferenceActivity;', 'Landroid/accounts/AccountAuthenticatorActivity;', 'Landroid/app/job/JobService;', 'Landroid/inputmethodservice/InputMethodService;', 'Landroid/service/notification/NotificationListenerService;', 'Landroid/accessibilityservice/AccessibilityService;', 'Landroid/app/backup/BackupAgent;', 'Landroid/app/backup/BackupAgentHelper;'])
@@ -52,7 +53,6 @@ function decoderJava(pkg, key) {
   return `package ${pkg};
 
 import java.util.concurrent.ConcurrentHashMap;
-import { unzipTo } from '../../core/cli.mjs'
 
 public final class S {
     private static final byte[] K = {${[...key].map((b) => (b > 127 ? b - 256 : b)).join(',')}};

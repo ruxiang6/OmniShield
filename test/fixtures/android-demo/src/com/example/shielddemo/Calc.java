@@ -141,6 +141,7 @@ public class Calc {
     }
 
     static String tries() {
+        counter = 0; // 同上：同一进程里再次运行时结果保持确定
         StringBuilder sb = new StringBuilder();
         int[] arr = new int[2];
         for (int i = 0; i < 4; i++) {
