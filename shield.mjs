@@ -13,7 +13,8 @@
  *        鸿蒙 HAP / HSP / APP：安全检测（不改 .abc）；[--p12 证书.p12 --p12-pass 口令 --key-alias 别名 --key-pass 口令 --cert 证书.cer --profile 描述文件.p7b] 重签名
  *   node shield.mjs channel <已加固.apk> [--channels ...] [--out-dir 目录]  出渠道包（不重新加固）；不给 --channels 则读出包内渠道号
  *   node shield.mjs ndk-obf <C/C++ 源码目录> [--out 目录]  安卓 NDK 源码混淆（编译前：字符串加密、平坦化、虚假控制流、指令替换）
- *   node shield.mjs kit --out 目录 [--key 32位十六进制] [--sm4-key 32位十六进制] [--platforms android,c,harmony,ios,web]
+ *   node shield.mjs kit --out 目录 [--key 32位十六进制] [--sm4-key 32位十六进制] [--module-key 模块签名私钥.pem] [--platforms android,c,harmony,ios,web]
+ *   node shield.mjs sign-module <模块文件> --key module-sign-private.pem --name 模块名 --version 版本号 [--bundle 包名] [--expires-days 天数]
  *                                                安全组件包：按应用生成密钥白盒表 + 各端安全键盘 SDK（密钥只出现在 server/wb-key.hex）
  *   node shield.mjs prepare [--root 目录]         桌面端：对编译产物 out/ 加固（build.mjs 自动调用）
  *   node shield.mjs scan <目录 | 安装包...>       安全扫描 / 复检（.exe .dmg .AppImage .deb、解包目录、out/）
@@ -27,7 +28,7 @@
  *
  * 通用参数：--policy 策略.json（与默认策略深合并）
  */
-import { readFileSync, existsSync, readdirSync } from 'fs'
+import { readFileSync, existsSync, readdirSync, writeFileSync } from 'fs'
 import { join, resolve } from 'path'
 import { PROJECT_ROOT, SHIELD_DIR, SHIELD_VERSION, loadPolicy, log } from './core/util.mjs'
 import { prepare } from './platforms/desktop/prepare.mjs'
@@ -197,8 +198,19 @@ try {
           log.warn(`安卓 SDK 工具不全，跳过安卓组件：${e.message}`)
         }
       }
-      const r = (await import('./core/kits/kit.mjs')).buildKit({ out, key: opt('key'), sm4Key: opt('sm4-key'), platforms: plats, t })
-      log.ok(`安全组件包已生成 → ${out}（白盒表 ${r.tables}；密钥 server/wb-key.hex 只放服务端）`)
+      const r = (await import('./core/kits/kit.mjs')).buildKit({ out, key: opt('key'), sm4Key: opt('sm4-key'), moduleKey: opt('module-key') ? resolve(opt('module-key')) : null, platforms: plats, t })
+      log.ok(`安全组件包已生成 → ${out}（白盒表 ${r.tables}；密钥 server/wb-key.hex 只放服务端；模块签名私钥 ${r.moduleKey} 只放发布服务器）`)
+      break
+    }
+    case 'sign-module': {
+      // 动态模块（热更新）签名（BK-076）：shield sign-module <模块文件> --key 私钥.pem --name 模块名 --version 版本号 [--bundle 包名] [--expires-days 天数] [--out 清单]
+      const file = positional[0]
+      if (!file || !opt('key') || !opt('name') || opt('version') === undefined) throw new Error('用法：shield sign-module <模块文件> --key module-sign-private.pem --name 模块名 --version 版本号 [--bundle 包名] [--expires-days 天数] [--out 清单路径]')
+      const { signModule } = await import('./core/kits/module/module.mjs')
+      const m = signModule(readFileSync(resolve(file)), readFileSync(resolve(opt('key')), 'utf8'), { name: opt('name'), version: opt('version'), bundle: opt('bundle', '*'), expiresDays: Number(opt('expires-days', 0)) })
+      const outp = resolve(opt('out', file + '.slbsig'))
+      writeFileSync(outp, m)
+      log.ok(`模块已签名 → ${outp}（随模块一起下发，客户端用 SLBModuleVerifier / ModuleVerifier 校验后再加载）`)
       break
     }
     case 'prepare':

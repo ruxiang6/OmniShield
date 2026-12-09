@@ -8,6 +8,8 @@
 //     harmony/*.ets              鸿蒙：白盒（AES / SM4）+ 安全键盘组件 + 国密 SDK（SlbGm：SM2 / SM3 / SM4）
 //     ios/*                      iOS：白盒 + 安全键盘（Objective-C）
 //     web/slb-kit.js             H5：白盒 + 安全键盘
+//     server/module-sign-private.pem、sign-module.mjs   动态模块（热更新）签名私钥与签名脚本（BK-076，只放发布服务器）
+//     ios/SLBModuleVerifier.{h,m}、安卓 com.slbshield.mod.ModuleVerifier   客户端模块校验（公钥编进源码）
 import { execFileSync } from 'child_process'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs'
 import { dirname, join } from 'path'
@@ -16,6 +18,7 @@ import { randomBytes } from 'crypto'
 import { generate } from './whitebox/whitebox.mjs'
 import { generate as generateSM4 } from './whitebox/sm4wb.mjs'
 import { zipAdd } from '../cli.mjs'
+import { moduleKeys, iosSources, javaSource, SERVER_SIGN_JS } from './module/module.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const walk = (d, o = []) => {
@@ -23,11 +26,11 @@ const walk = (d, o = []) => {
   return o
 }
 
-export function buildAndroidKit(t, out) {
+export function buildAndroidKit(t, out, extra = []) {
   const w = join(out, '.build-android')
   rmSync(w, { recursive: true, force: true })
   mkdirSync(join(w, 'classes'), { recursive: true })
-  const srcs = [...walk(join(HERE, 'keyboard', 'android', 'src')), join(HERE, 'whitebox', 'runtime', 'WhiteBox.java'), join(HERE, 'whitebox', 'runtime', 'WhiteBoxSM4.java'), join(HERE, 'whitebox', 'runtime', 'Sealer.java'), join(HERE, 'whitebox', 'runtime', 'BlockCipher.java'), join(HERE, 'whitebox', 'runtime', 'TxSign.java')].filter((f) => f.endsWith('.java'))
+  const srcs = [...extra, ...walk(join(HERE, 'keyboard', 'android', 'src')), join(HERE, 'whitebox', 'runtime', 'WhiteBox.java'), join(HERE, 'whitebox', 'runtime', 'WhiteBoxSM4.java'), join(HERE, 'whitebox', 'runtime', 'Sealer.java'), join(HERE, 'whitebox', 'runtime', 'BlockCipher.java'), join(HERE, 'whitebox', 'runtime', 'TxSign.java')].filter((f) => f.endsWith('.java'))
   execFileSync(t.javac, ['-nowarn', '-Xlint:-options', '-source', '8', '-target', '8', '-encoding', 'UTF-8', '-bootclasspath', t.androidJar, '-d', join(w, 'classes'), ...srcs], { stdio: 'pipe' })
   const jar = join(out, 'android', 'slb-kit.jar')
   mkdirSync(dirname(jar), { recursive: true })
@@ -39,7 +42,7 @@ export function buildAndroidKit(t, out) {
   copyFileSync(jar, join(aw, 'classes.jar'))
   writeFileSync(join(aw, 'AndroidManifest.xml'), '<?xml version="1.0" encoding="utf-8"?>\n<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.slbshield.kb">\n  <uses-sdk android:minSdkVersion="21" />\n  <uses-permission android:name="android.permission.HIDE_OVERLAY_WINDOWS" />\n</manifest>\n')
   writeFileSync(join(aw, 'R.txt'), '')
-  writeFileSync(join(aw, 'proguard.txt'), '-keep class com.slbshield.kb.SecureInput { public *; }\n-keep class com.slbshield.kb.SecureInput$Listener { *; }\n-keep class com.slbshield.wb.WhiteBox { public *; }\n')
+  writeFileSync(join(aw, 'proguard.txt'), '-keep class com.slbshield.kb.SecureInput { public *; }\n-keep class com.slbshield.kb.SecureInput$Listener { *; }\n-keep class com.slbshield.wb.WhiteBox { public *; }\n-keep class com.slbshield.mod.ModuleVerifier { public *; }\n-keep class com.slbshield.mod.ModuleVerifier$Rejected { public *; }\n')
   const aar = join(out, 'android', 'slb-kit.aar')
   rmSync(aar, { force: true })
   zipAdd(aar, aw, ['AndroidManifest.xml', 'classes.jar', 'R.txt', 'proguard.txt'])
@@ -110,7 +113,7 @@ if (process.argv[2] === 'tx') console.log(JSON.stringify(verifyTx(JSON.parse(pro
 else if (process.argv[2]) console.log(JSON.stringify(open(process.argv[2], process.argv[3] || undefined, process.argv[4] || 'aes')))
 `
 
-export function buildKit({ out, key, sm4Key, platforms = ['android', 'c', 'harmony', 'ios', 'web'], t }) {
+export function buildKit({ out, key, sm4Key, moduleKey, platforms = ['android', 'c', 'harmony', 'ios', 'web'], t }) {
   mkdirSync(out, { recursive: true })
   const k = key ? Buffer.from(key, 'hex') : randomBytes(16)
   if (k.length !== 16) throw new Error('--key 须为 32 位十六进制（AES-128）')
@@ -125,8 +128,21 @@ export function buildKit({ out, key, sm4Key, platforms = ['android', 'c', 'harmo
   writeFileSync(join(out, 'whitebox', 'wb-sm4.bin'), generateSM4(k4))
   writeFileSync(join(out, 'server', 'wb-sm4-key.hex'), k4.toString('hex') + '\n', { mode: 0o600 })
   writeFileSync(join(out, 'server', 'decrypt.mjs'), SERVER_JS)
-  const res = { tables: join(out, 'whitebox', 'wb.bin') }
-  if (platforms.includes('android') && t) Object.assign(res, buildAndroidKit(t, out))
+  // 动态模块签名（BK-076）：沿用 --module-key 指定的私钥（换密钥会让已发布的模块全部校验失败），否则新生成
+  const mk = moduleKeys(moduleKey ? readFileSync(moduleKey, 'utf8') : existsSync(join(out, 'server', 'module-sign-private.pem')) ? readFileSync(join(out, 'server', 'module-sign-private.pem'), 'utf8') : null)
+  writeFileSync(join(out, 'server', 'module-sign-private.pem'), mk.privPem, { mode: 0o600 })
+  writeFileSync(join(out, 'server', 'module-sign-public.der'), mk.spki)
+  writeFileSync(join(out, 'server', 'sign-module.mjs'), SERVER_SIGN_JS)
+  const res = { tables: join(out, 'whitebox', 'wb.bin'), moduleKey: join(out, 'server', 'module-sign-private.pem') }
+  if (platforms.includes('android') && t) {
+    const jd = join(out, '.build-mod', 'com', 'slbshield', 'mod')
+    mkdirSync(jd, { recursive: true })
+    writeFileSync(join(jd, 'ModuleVerifier.java'), javaSource(mk.spki))
+    Object.assign(res, buildAndroidKit(t, out, [join(jd, 'ModuleVerifier.java')]))
+    mkdirSync(join(out, 'android', 'src', 'com', 'slbshield', 'mod'), { recursive: true })
+    copyFileSync(join(jd, 'ModuleVerifier.java'), join(out, 'android', 'src', 'com', 'slbshield', 'mod', 'ModuleVerifier.java'))
+    rmSync(join(out, '.build-mod'), { recursive: true, force: true })
+  }
   if (platforms.includes('c')) {
     mkdirSync(join(out, 'c'), { recursive: true })
     for (const f of ['slb_whitebox.c', 'slb_whitebox.h', 'slb_whitebox_sm4.c', 'slb_whitebox_sm4.h']) copyFileSync(join(HERE, 'whitebox', 'runtime', f), join(out, 'c', f))
@@ -139,7 +155,12 @@ export function buildKit({ out, key, sm4Key, platforms = ['android', 'c', 'harmo
       for (const f of ['WhiteBox.ets', 'WhiteBoxSM4.ets', 'TxSign.ets']) copyFileSync(join(HERE, 'whitebox', 'runtime', f), join(out, p, f))
       copyFileSync(join(HERE, 'gm', 'harmony', 'SlbGm.ets'), join(out, p, 'SlbGm.ets'))
     }
-    if (p === 'ios') for (const f of ['slb_whitebox.c', 'slb_whitebox.h', 'slb_whitebox_sm4.c', 'slb_whitebox_sm4.h']) copyFileSync(join(HERE, 'whitebox', 'runtime', f), join(out, p, f))
+    if (p === 'ios') {
+      for (const f of ['slb_whitebox.c', 'slb_whitebox.h', 'slb_whitebox_sm4.c', 'slb_whitebox_sm4.h']) copyFileSync(join(HERE, 'whitebox', 'runtime', f), join(out, p, f))
+      const { h, m } = iosSources(mk.raw)
+      writeFileSync(join(out, p, 'SLBModuleVerifier.h'), h)
+      writeFileSync(join(out, p, 'SLBModuleVerifier.m'), m)
+    }
     if (existsSync(src)) for (const f of readdirSync(src)) copyFileSync(join(src, f), join(out, p, f))
   }
   return res

@@ -33,7 +33,7 @@
 | **H5 / 小程序** | — | JS 平坦化、字符串加密、伪代码、防调试、域名绑定、多态 | 禁止控制台、反调试 |
 | **桌面** | Electron 安装包；**Linux ELF / Windows PE（x64 / x86）加壳**（代码段加密 + 加载桩 + 反调试 + 完整性）；**macOS Mach-O** 注入防护；**函数虚拟化**（arm64 / x86_64，Linux / Windows / macOS） | Electron JS 深度混淆 + 主进程加壳 | 反调试、反注入、代码与资源完整性 |
 
-另有**安全组件包**（`shield kit`）：AES / SM4 密钥白盒、交易签名（白盒 CMAC）、四端安全键盘、鸿蒙国密 SDK；以及**风控后端**：风险上报（ECDSA 签名响应）、策略实时下发、设备吊销、控制台。
+另有**安全组件包**（`shield kit`）：AES / SM4 密钥白盒、交易签名（白盒 CMAC）、四端安全键盘、鸿蒙国密 SDK、[动态模块（热更新）签名校验](docs/动态模块签名.md)（iOS / 安卓，防篡改 + 防回滚）；以及**风控后端**：风险上报（ECDSA 签名响应）、策略实时下发、设备吊销、控制台。
 
 ## 快速开始
 
@@ -113,6 +113,7 @@ node shield.mjs harden ./server-bin --target desktop     # Linux ELF / Windows P
 - **iOS / macOS**: guard dylib injection + re-signing; ObjC / Swift / C source obfuscation; jailbreak, debugger, injection, hook, swizzle, re-sign and integrity checks.
 - **HarmonyOS NEXT**: ArkTS source-to-source obfuscation, C/C++ obfuscation, data encryption, certificate pinning, crash-stack restoration — fully compliant with Huawei's rules (no packing, no .abc rewriting).
 - **Desktop**: Electron hardening; Linux ELF and Windows PE (x64 / x86) packing with anti-debug and integrity; macOS Mach-O guard injection; arm64 / x86_64 function virtualization.
+- **Hot-update module signing**: ECDSA-signed manifests verified by the iOS / Android SDK (tamper, bundle binding, expiry and anti-rollback checks).
 - **Verifiable**: every build is self-checked (round-trip decryption, verifier passes, plaintext gone) and produces an HTML report.
 
 Quick start: `npm install && node shield.mjs doctor && node shield.mjs harden app.apk --target android`. Server: `docker compose -f deploy/server/docker-compose.yml up -d`. Desktop client: see Releases (macOS arm64/x64, Windows x64/ia32).
