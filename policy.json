@@ -473,7 +473,7 @@
       "mirror": {
         "action": "report"
       },
-      "_mockLocation": "虚拟定位：iOS 15+ 位置来源为软件模拟（isSimulatedBySoftware），或加载了虚拟定位插件",
+      "_mockLocation": "虚拟定位：业务从任何接口（代理回调、manager.location、iOS 17 CLLocationUpdate、MapKit）读坐标时检查 —— iOS 15+ 位置来源为软件模拟（isSimulatedBySoftware）、瞬移（扣除精度后速度超过客机且距离超过 5 公里）、加载了虚拟定位插件（覆盖 iOS 15 以下）",
       "mockLocation": {
         "action": "report"
       },

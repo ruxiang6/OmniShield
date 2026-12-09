@@ -31,6 +31,7 @@ export function objcGuard(policy, buildId, extra = {}) {
 #include <arpa/inet.h>
 #include <mach-o/dyld.h>
 #include <dlfcn.h>
+#include <math.h>
 #include <unistd.h>
 #include <TargetConditionals.h>
 #include <objc/runtime.h>
@@ -232,17 +233,64 @@ static void __slbg_resign_${id}(void) {
   NSString *team = [rest substringWithRange:NSMakeRange(a.location + a.length, b.location - a.location - a.length)];
   if (![team isEqualToString:want]) __slbg_hit_${id}(4, team);
 }
-/* 虚拟定位（iOS 15+ CLLocationSourceInformation.isSimulatedBySoftware）：
-   接管 CLLocationManager 的 setDelegate:，给业务的 locationManager:didUpdateLocations: 包一层，先检查位置来源再交给业务。免改源码，不用定位的 App 不受影响 */
+/* 虚拟定位（BK-060 / F7）：免改源码，不链接 CoreLocation（不用定位的 App 不受影响）
+   · 接管 -[CLLocation coordinate]：业务从任何接口拿到位置（代理回调、manager.location、iOS 17 CLLocationUpdate、MapKit…）
+     真正读坐标时先检查，同一个位置对象只查一次
+   · iOS 15+：位置来源 isSimulatedBySoftware；所有版本：瞬移（两次定位扣除精度误差后速度超过客机、距离超过 5 公里）；
+     首次读坐标时扫一遍虚拟定位插件特征（已加载动态库名 / 插件文件，覆盖 iOS 15 以下）
+   · 另外接管 CLLocationManager.setDelegate:，给定位回调包一层（业务不读坐标也能发现） */
+typedef struct { double lat, lon; } __slbg_coord_t;
 static NSMutableSet *__slbg_wrapped_${id};
-static void __slbg_locs_${id}(NSArray *locs) {
-  SEL si = NSSelectorFromString(@"sourceInformation");
-  SEL sim = NSSelectorFromString(@"isSimulatedBySoftware");
-  for (id l in locs) {
-    if (![l respondsToSelector:si]) return;
-    id info = ((id (*)(id, SEL))objc_msgSend)(l, si);
-    if (info && [info respondsToSelector:sim] && ((BOOL (*)(id, SEL))objc_msgSend)(info, sim)) { __slbg_hit_${id}(11, @"simulated"); return; }
+static __slbg_coord_t (*__slbg_coordimp_${id})(id, SEL);
+static void *__slbg_lastobj_${id};
+static double __slbg_last_${id}[4]; /* 纬度、经度、时间、精度（上一次精度可信的定位） */
+static int __slbg_plugscan_${id};
+static int __slbg_nosim_${id} = ${extra.testNoSim ? 1 : 0}; /* 只用于测试：跳过系统来源字段，单独验证瞬移 / 插件判断 */
+static void __slbg_plugins_${id}(void) {
+  const char *names[] = {"locationfaker", "locsim", "relocate", "locationhandle", "fakelocation", "fakegps", "gpsfaker", "anygo", "locationchanger", "locationspoofer", "locationsimulator", "gpscheat", NULL};
+  for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+    const char *p = _dyld_get_image_name(i);
+    const char *b = p ? strrchr(p, '/') : NULL;
+    NSString *base = [[NSString stringWithUTF8String:b ? b + 1 : (p ?: "")] lowercaseString];
+    for (int k = 0; names[k]; k++)
+      if ([base hasPrefix:[NSString stringWithUTF8String:names[k]]]) { __slbg_hit_${id}(11, [@"plugin:" stringByAppendingString:base]); return; }
   }
+  NSArray *files = @[@"/Library/MobileSubstrate/DynamicLibraries/LocationFaker.dylib", @"/Library/MobileSubstrate/DynamicLibraries/Relocate.dylib", @"/Library/MobileSubstrate/DynamicLibraries/LocSim.dylib",
+                     @"/Library/MobileSubstrate/DynamicLibraries/LocationHandle.dylib", @"/var/jb/Library/MobileSubstrate/DynamicLibraries/LocationFaker.dylib", @"/var/jb/Library/MobileSubstrate/DynamicLibraries/Relocate.dylib",
+                     @"/var/jb/Library/MobileSubstrate/DynamicLibraries/LocSim.dylib", @"/Applications/LocationFaker.app", @"/Applications/Relocate.app", @"/Applications/LocSim.app"];
+  for (NSString *f in files) {
+    struct stat st;
+    if (stat(f.fileSystemRepresentation, &st) == 0) { __slbg_hit_${id}(11, [@"plugin:" stringByAppendingString:f.lastPathComponent]); return; }
+  }
+}
+static void __slbg_loc1_${id}(id l, __slbg_coord_t c) {
+  if (!l) return;
+  @synchronized(__slbg_wrapped_${id}) {
+    if ((__bridge void *)l == __slbg_lastobj_${id}) return;
+    __slbg_lastobj_${id} = (__bridge void *)l;
+    if (!__slbg_plugscan_${id}) { __slbg_plugscan_${id} = 1; __slbg_plugins_${id}(); }
+    SEL si = NSSelectorFromString(@"sourceInformation"), sim = NSSelectorFromString(@"isSimulatedBySoftware");
+    if (!__slbg_nosim_${id} && [l respondsToSelector:si]) {
+      id info = ((id (*)(id, SEL))objc_msgSend)(l, si);
+      if (info && [info respondsToSelector:sim] && ((BOOL (*)(id, SEL))objc_msgSend)(info, sim)) { __slbg_hit_${id}(11, @"simulated"); return; }
+    }
+    /* 瞬移 */
+    double acc = ((double (*)(id, SEL))objc_msgSend)(l, NSSelectorFromString(@"horizontalAccuracy"));
+    id ts = ((id (*)(id, SEL))objc_msgSend)(l, NSSelectorFromString(@"timestamp"));
+    double t = ts ? [ts timeIntervalSince1970] : 0;
+    if (acc < 0 || acc > 200 || t <= 0 || fabs(c.lat) > 90) return;
+    if (__slbg_last_${id}[2] > 0 && t > __slbg_last_${id}[2]) {
+      double r = M_PI / 180, dlat = (c.lat - __slbg_last_${id}[0]) * r, dlon = (c.lon - __slbg_last_${id}[1]) * r;
+      double h = sin(dlat / 2) * sin(dlat / 2) + cos(c.lat * r) * cos(__slbg_last_${id}[0] * r) * sin(dlon / 2) * sin(dlon / 2);
+      double dist = 6371000.0 * 2 * atan2(sqrt(h), sqrt(1 - h)) - acc - __slbg_last_${id}[3], dt = t - __slbg_last_${id}[2];
+      if (dist > 5000 && dist / dt > 340) __slbg_hit_${id}(11, [NSString stringWithFormat:@"teleport:%.0fkm/%.0fs", dist / 1000, dt]);
+    }
+    __slbg_last_${id}[0] = c.lat; __slbg_last_${id}[1] = c.lon; __slbg_last_${id}[2] = t; __slbg_last_${id}[3] = acc;
+  }
+}
+static void __slbg_locs_${id}(NSArray *locs) {
+  SEL cs = NSSelectorFromString(@"coordinate");
+  for (id l in locs) if (__slbg_coordimp_${id} && [l respondsToSelector:cs]) __slbg_loc1_${id}(l, __slbg_coordimp_${id}(l, cs));
 }
 static void __slbg_wrap_${id}(id delegate) {
   SEL s = NSSelectorFromString(@"locationManager:didUpdateLocations:");
@@ -260,11 +308,22 @@ static void __slbg_wrap_${id}(id delegate) {
   }));
 }
 static void __slbg_location_${id}(void) {
+  __slbg_wrapped_${id} = [NSMutableSet set];
+  Class lc = NSClassFromString(@"CLLocation");
+  SEL cs = NSSelectorFromString(@"coordinate");
+  Method cm = lc ? class_getInstanceMethod(lc, cs) : NULL;
+  if (cm) {
+    __slbg_coordimp_${id} = (__slbg_coord_t (*)(id, SEL))method_getImplementation(cm);
+    method_setImplementation(cm, imp_implementationWithBlock(^__slbg_coord_t(id me) {
+      __slbg_coord_t c = __slbg_coordimp_${id}(me, cs);
+      __slbg_loc1_${id}(me, c);
+      return c;
+    }));
+  }
   Class c = NSClassFromString(@"CLLocationManager");
   SEL s = NSSelectorFromString(@"setDelegate:");
   Method m = c ? class_getInstanceMethod(c, s) : NULL;
   if (!m) return;
-  __slbg_wrapped_${id} = [NSMutableSet set];
   IMP orig = method_getImplementation(m);
   method_setImplementation(m, imp_implementationWithBlock(^(id me, id d) {
     if (d) __slbg_wrap_${id}(d);
@@ -325,7 +384,7 @@ __attribute__((constructor)) static void __slbg_boot_${id}(void) {
 `
 }
 
-export function swiftGuard(policy, buildId) {
+export function swiftGuard(policy, buildId, extra = {}) {
   const id = randomBytes(3).toString('hex')
   const BLUR = policy.ios?.backgroundBlur === false ? 'false' : 'true'
   const a = acts(policy)
@@ -348,11 +407,18 @@ import UIKit
 #elseif canImport(AppKit)
 import AppKit
 #endif
+#if canImport(CoreLocation)
+import CoreLocation
+#endif
 
 fileprivate final class ${name}_State: @unchecked Sendable {
     let lock = NSLock()
     var fired = Set<String>()
     var wrapped = Set<UnsafeMutableRawPointer>()
+    let locLock = NSLock()
+    var lastObj: ObjectIdentifier?
+    var last: (lat: Double, lon: Double, t: Double, acc: Double)?
+    var plugScanned = false
 }
 
 enum ${name} {
@@ -478,8 +544,27 @@ enum ${name} {
         if act == 4 { alert(det, quit: true) } else if act == 3 && first { alert(det, quit: false) }
     }
 
-    /// 虚拟定位（iOS 15+ isSimulatedBySoftware）：接管 CLLocationManager.setDelegate:，给业务的定位回调包一层，先检查位置来源
+    /// 虚拟定位（BK-060 / F7）：接管 -[CLLocation coordinate]（任何接口拿到的位置读坐标时都先检查：代理回调、manager.location、
+    /// iOS 17 CLLocationUpdate、MapKit…）+ CLLocationManager.setDelegate:；判断：iOS 15+ 来源字段、瞬移、虚拟定位插件特征
+    fileprivate static let noSim = ${extra.testNoSim ? 'true' : 'false'} // 只用于测试：跳过系统来源字段
+    #if canImport(CoreLocation)
+    fileprivate static var coordImp: (@convention(c) (AnyObject, Selector) -> CLLocationCoordinate2D)?
+    #endif
     fileprivate static func location() {
+        #if canImport(CoreLocation)
+        let cs = NSSelectorFromString("coordinate")
+        if let lc = NSClassFromString("CLLocation"), let cm = class_getInstanceMethod(lc, cs) {
+            typealias Get = @convention(c) (AnyObject, Selector) -> CLLocationCoordinate2D
+            let orig = unsafeBitCast(method_getImplementation(cm), to: Get.self)
+            coordImp = orig
+            let blk: @convention(block) (AnyObject) -> CLLocationCoordinate2D = { me in
+                let c = orig(me, cs)
+                checkLocation(me, c.latitude, c.longitude)
+                return c
+            }
+            method_setImplementation(cm, imp_implementationWithBlock(blk))
+        }
+        #endif
         let s = NSSelectorFromString("setDelegate:")
         guard let c = NSClassFromString("CLLocationManager"), let m = class_getInstanceMethod(c, s) else { return }
         typealias SetD = @convention(c) (AnyObject, Selector, AnyObject?) -> Void
@@ -489,6 +574,38 @@ enum ${name} {
             orig(me, s, d)
         }
         method_setImplementation(m, imp_implementationWithBlock(blk))
+    }
+
+    fileprivate static func locationPlugins() {
+        let names = ["locationfaker", "locsim", "relocate", "locationhandle", "fakelocation", "fakegps", "gpsfaker", "anygo", "locationchanger", "locationspoofer", "locationsimulator", "gpscheat"]
+        for i in 0..<_dyld_image_count() {
+            guard let p = _dyld_get_image_name(i) else { continue }
+            let base = (String(cString: p) as NSString).lastPathComponent.lowercased()
+            if let n = names.first(where: { base.hasPrefix($0) }) { hit(11, "plugin:" + n); return }
+        }
+        let files = ["/Library/MobileSubstrate/DynamicLibraries/LocationFaker.dylib", "/Library/MobileSubstrate/DynamicLibraries/Relocate.dylib", "/Library/MobileSubstrate/DynamicLibraries/LocSim.dylib",
+                     "/Library/MobileSubstrate/DynamicLibraries/LocationHandle.dylib", "/var/jb/Library/MobileSubstrate/DynamicLibraries/LocationFaker.dylib", "/var/jb/Library/MobileSubstrate/DynamicLibraries/Relocate.dylib",
+                     "/var/jb/Library/MobileSubstrate/DynamicLibraries/LocSim.dylib", "/Applications/LocationFaker.app", "/Applications/Relocate.app", "/Applications/LocSim.app"]
+        for f in files { var st = stat(); if stat(f, &st) == 0 { hit(11, "plugin:" + (f as NSString).lastPathComponent); return } }
+    }
+
+    fileprivate static func checkLocation(_ l: AnyObject, _ lat: Double, _ lon: Double) {
+        state.locLock.lock()
+        defer { state.locLock.unlock() }
+        if state.lastObj == ObjectIdentifier(l) { return }
+        state.lastObj = ObjectIdentifier(l)
+        if !state.plugScanned { state.plugScanned = true; locationPlugins() }
+        if !noSim, l.responds(to: NSSelectorFromString("sourceInformation")), let info = l.value(forKey: "sourceInformation") as AnyObject?,
+           info.responds(to: NSSelectorFromString("isSimulatedBySoftware")), (info.value(forKey: "isSimulatedBySoftware") as? Bool) == true { hit(11, "simulated"); return }
+        guard let acc = (l.value(forKey: "horizontalAccuracy") as? NSNumber)?.doubleValue, let t = (l.value(forKey: "timestamp") as? Date)?.timeIntervalSince1970,
+              acc >= 0, acc <= 200, abs(lat) <= 90 else { return }
+        if let p = state.last, t > p.t {
+            let r = Double.pi / 180, dlat = (lat - p.lat) * r, dlon = (lon - p.lon) * r
+            let h = sin(dlat / 2) * sin(dlat / 2) + cos(lat * r) * cos(p.lat * r) * sin(dlon / 2) * sin(dlon / 2)
+            let dist = 6371000.0 * 2 * atan2(sqrt(h), sqrt(1 - h)) - acc - p.acc, dt = t - p.t
+            if dist > 5000 && dist / dt > 340 { hit(11, "teleport:\(Int(dist / 1000))km/\(Int(dt))s") }
+        }
+        state.last = (lat, lon, t, acc)
     }
 
     fileprivate static func wrapLocation(_ d: AnyObject) {
@@ -502,11 +619,12 @@ enum ${name} {
         typealias Upd = @convention(c) (AnyObject, Selector, AnyObject, NSArray) -> Void
         let orig = unsafeBitCast(method_getImplementation(m), to: Upd.self)
         let blk: @convention(block) (AnyObject, AnyObject, NSArray) -> Void = { me, mgr, locs in
-            for l in locs {
-                let o = l as AnyObject
-                guard o.responds(to: NSSelectorFromString("sourceInformation")), let info = o.value(forKey: "sourceInformation") as AnyObject? else { break }
-                if info.responds(to: NSSelectorFromString("isSimulatedBySoftware")), (info.value(forKey: "isSimulatedBySoftware") as? Bool) == true { hit(11, "simulated"); break }
+            #if canImport(CoreLocation)
+            if let imp = coordImp {
+                let cs = NSSelectorFromString("coordinate")
+                for l in locs { let o = l as AnyObject; let c = imp(o, cs); checkLocation(o, c.latitude, c.longitude) }
             }
+            #endif
             orig(me, s, mgr, locs)
         }
         method_setImplementation(m, imp_implementationWithBlock(blk))
