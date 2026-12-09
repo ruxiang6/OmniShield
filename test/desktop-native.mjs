@@ -157,6 +157,14 @@ if (process.platform === 'darwin') {
   const va = spawnSync(join(T, 'vo', 'vmtest'), { encoding: 'utf8' })
   const vx = spawnSync('arch', ['-x86_64', join(T, 'vo', 'vmtest')], { encoding: 'utf8' })
   check(`Mach-O：arm64 函数虚拟化后结果与原版一致（${vn || 0} 个函数）`, +vn >= 4 && va.status === 0 && va.stdout === vwant && vx.stdout === vwant, `${va.status} ${va.stdout.trim().slice(0, 60)}`)
+  // 向量指令（NEON）：-O3 自动向量化 + 内建函数，全部函数必须能虚拟化且结果一致
+  const wb = join(T, 'vectest')
+  sh('clang', '-O3', '-arch', 'arm64', '-Wl,-headerpad,0x100', join(M, 'vectest.c'), '-o', wb)
+  const wwant = sh(wb)
+  const wr = shield('harden', wb, '--target', 'desktop', '--out', join(T, 'wo', 'vectest'), '--policy', join(T, 'vmp.json'))
+  const wn = (wr.stdout.match(/函数虚拟化：(\d+) 个函数/) || [])[1]
+  const wa = spawnSync(join(T, 'wo', 'vectest'), { encoding: 'utf8' })
+  check(`Mach-O：含向量指令的函数虚拟化后结果一致（${wn || 0} 个函数，无跳过）`, +wn >= 26 && !/未虚拟化/.test(wr.stdout) && wa.status === 0 && wa.stdout === wwant, `${wa.status} ${wa.stdout.trim().replace(/\n/g, ' ')}`)
 }
 
 rmSync(T, { recursive: true, force: true })

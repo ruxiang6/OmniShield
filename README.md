@@ -27,7 +27,7 @@
 
 | 方向 | 免源码（安装包） | 源码 | 运行时防护 |
 |---|---|---|---|
-| **安卓** APK / AAB / SDK | DEX 整体加密加壳（密钥绑定签名证书）、字符串加密、函数抽取、**DEX 虚拟化（VMP）**、**Java2C**、控制流平坦化、SO 加壳 / 防盗用 / 防 Hook、**SO 虚拟化（arm64）**、全文件完整性、数据库与配置透明加密、多渠道 | NDK C/C++ 混淆 | 调试 / 注入 / Frida / Root / 模拟器 / 云手机 / 多开 / 代理 / 投屏 / 无障碍滥用 / 远控 / 修改器 / 虚拟定位 / 界面劫持 |
+| **安卓** APK / AAB / SDK | DEX 整体加密加壳（密钥绑定签名证书）、字符串加密、函数抽取、**DEX 虚拟化（VMP）**、**Java2C**、控制流平坦化、SO 加壳 / 防盗用 / 防 Hook、**SO 虚拟化（arm64，含 NEON 向量指令）**、全文件完整性、数据库与配置透明加密、多渠道 | NDK C/C++ 混淆 | 调试 / 注入 / Frida / Root / 模拟器 / 云手机 / 多开 / 代理 / 投屏 / 无障碍滥用 / 远控 / 修改器 / 虚拟定位 / 界面劫持 |
 | **iOS** IPA / 源码 | 注入防护动态库 + 重签名 | OC / Swift / C 字符串加密、平坦化、虚假控制流、符号混淆 | 越狱 / 调试 / 注入 / Hook / 方法交换 / 代理 / 截屏录屏 / 重签名 / 完整性 |
 | **鸿蒙 NEXT** | HAP 安全检测与重签名（遵守华为规则：不加壳、不改 .abc） | ArkTS 源到源混淆、C/C++ 混淆、首选项 / 数据库 / rawfile 加密、证书固定、崩溃堆栈还原 | 调试 / 注入 / Root / 模拟器 / 代理 / VPN / 投屏 / 无障碍 / 分身 / 完整性 / 变速 |
 | **H5 / 小程序** | — | JS 平坦化、字符串加密、伪代码、防调试、域名绑定、多态 | 禁止控制台、反调试 |
@@ -109,7 +109,7 @@ node shield.mjs harden ./server-bin --target desktop     # Linux ELF / Windows P
 **OmniShield** is an open-source, all-platform application hardening toolkit: **Android, iOS, HarmonyOS NEXT, H5 / mini-programs, and desktop (Windows, macOS, Linux)** — one engine, one policy format, one risk-control backend, deployable on your own server or used as a local desktop client.
 
 - **No source needed**: harden APK / AAB / AAR / IPA / ELF / PE / Mach-O directly; add source-level protection when you have the code.
-- **Android**: DEX encryption & packing bound to the signing certificate, string encryption, method extraction, **DEX virtualization (VMP)**, **Java2C**, control-flow flattening, SO packing / anti-theft / anti-hook, **arm64 SO virtualization**, full-file integrity, transparent SQLite & SharedPreferences encryption, multi-channel builds.
+- **Android**: DEX encryption & packing bound to the signing certificate, string encryption, method extraction, **DEX virtualization (VMP)**, **Java2C**, control-flow flattening, SO packing / anti-theft / anti-hook, **arm64 SO virtualization (incl. NEON SIMD)**, full-file integrity, transparent SQLite & SharedPreferences encryption, multi-channel builds.
 - **iOS / macOS**: guard dylib injection + re-signing; ObjC / Swift / C source obfuscation; jailbreak, debugger, injection, hook, swizzle, re-sign and integrity checks.
 - **HarmonyOS NEXT**: ArkTS source-to-source obfuscation, C/C++ obfuscation, data encryption, certificate pinning, crash-stack restoration — fully compliant with Huawei's rules (no packing, no .abc rewriting).
 - **Desktop**: Electron hardening; Linux ELF and Windows PE (x64 / x86) packing with anti-debug and integrity; macOS Mach-O guard injection.

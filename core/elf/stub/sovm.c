@@ -12,8 +12,26 @@
 enum {
   V_NOP, V_ADDI, V_ADDSR, V_ADDER, V_ADC, V_LOGI, V_LOGSR, V_MOVW, V_BFM, V_EXTR, V_CCMP, V_CSEL, V_DP1, V_DP2, V_DP3,
   V_LDST, V_LDP, V_LDX, V_B, V_BEXT, V_BL, V_BLEXT, V_BCOND, V_CBZ, V_TBZ, V_BR, V_BLR, V_RET, V_BAR, V_MRS, V_MSR, V_SVC, V_TRAP,
-  V_FMOVG, V_FCVTI, V_FP1, V_FP2, V_FP3, V_FCMP, V_FCSEL, V_FMOVI, V_VMOVI, V_VMOV, V_VCNT, V_VADDLV,
+  V_FMOVG, V_FCVTI, V_FP1, V_FP2, V_FP3, V_FCMP, V_FCSEL, V_FMOVI, V_VMOVI, V_VMOV, V_VCNT, V_VADDLV, V_VEC, V_VLDST,
   V__COUNT
+};
+
+/* V_VEC 子操作（加壳器从这里读取顺序）：a = 元素宽度 log2（源宽度），c 位 0 = Q（128 位）、位 1 = 无符号、位 2 = 「2」（取高半部分），
+ * imm = 移位量 / 元素序号 / 表长等 */
+enum {
+  VS_ADD, VS_SUB, VS_MUL, VS_MLA, VS_MLS, VS_AND, VS_BIC, VS_ORR, VS_ORN, VS_EOR, VS_BSL, VS_BIT, VS_BIF,
+  VS_CMEQ, VS_CMGT, VS_CMGE, VS_CMHI, VS_CMHS, VS_CMTST, VS_MAX, VS_MIN, VS_ADDP, VS_MAXP, VS_MINP, VS_ABD, VS_QADD, VS_QSUB,
+  VS_FADD, VS_FSUB, VS_FMUL, VS_FDIV, VS_FMLA, VS_FMLS, VS_FMAX, VS_FMIN, VS_FMAXNM, VS_FMINNM, VS_FCMEQ, VS_FCMGE, VS_FCMGT, VS_FADDP, VS_FABD,
+  VS_ADDL, VS_ADDW, VS_SUBL, VS_SUBW, VS_MLAL, VS_MLSL, VS_MULL,
+  VS_REV64, VS_REV32, VS_REV16, VS_NOT, VS_RBIT, VS_CLZ, VS_CMGT0, VS_CMGE0, VS_CMEQ0, VS_CMLE0, VS_CMLT0, VS_ABS, VS_NEG, VS_XTN, VS_SQXTN, VS_UQXTN, VS_SQXTUN,
+  VS_FABS, VS_FNEG, VS_FSQRT, VS_SCVTF, VS_UCVTF, VS_FCVTZS, VS_FCVTZU,
+  VS_ADDV, VS_MAXV, VS_MINV, VS_ADDLV, VS_FMAXV, VS_FMINV, VS_FMAXNMV, VS_FMINNMV,
+  VS_DUPE, VS_DUPG, VS_INSG, VS_INSE, VS_UMOV, VS_SMOV,
+  VS_ZIP1, VS_ZIP2, VS_UZP1, VS_UZP2, VS_TRN1, VS_TRN2, VS_EXT, VS_TBL, VS_TBX,
+  VS_SHL, VS_SHR, VS_SRA, VS_SHLL, VS_SHRN, VS_SLI, VS_SRI,
+  VS_MULE, VS_MLAE, VS_MLSE, VS_FMULE, VS_FMLAE, VS_FMLSE, VS_MULLE, VS_MLALE, VS_MLSLE,
+  VS_ADDPS, VS_FADDPS, VS_FMAXPS, VS_FMINPS, VS_ORRI, VS_BICI, VS_FMAXNMPS, VS_FMINNMPS,
+  VS__COUNT
 };
 
 #define XSP 31
@@ -276,6 +294,358 @@ static uint64_t ror64(uint64_t v, unsigned r, unsigned w) {
 #define WR(d, v, sf) do { if ((d) != XZR) st.x[d] = (sf) ? (uint64_t)(v) : (uint64_t)(uint32_t)(v); } while (0)
 #define FD(i) (*(double *)&st.v[i][0])
 #define FS(i) (*(float *)&st.v[i][0])
+
+/* ── 向量寄存器按元素读写（小端：元素 i 在第 i 个 2^es 字节） ── */
+static uint64_t vl(const uint64_t *v, unsigned es, unsigned i) {
+  const uint8_t *b = (const uint8_t *)v;
+  uint64_t x = 0;
+  for (unsigned k = 0; k < (1u << es); k++) x |= (uint64_t)b[(i << es) + k] << (8 * k);
+  return x;
+}
+static void vs(uint64_t *v, unsigned es, unsigned i, uint64_t x) {
+  uint8_t *b = (uint8_t *)v;
+  for (unsigned k = 0; k < (1u << es); k++) b[(i << es) + k] = (uint8_t)(x >> (8 * k));
+}
+static int64_t sx(uint64_t x, unsigned es) {
+  unsigned bits = 8u << es;
+  return bits >= 64 ? (int64_t)x : (int64_t)(x << (64 - bits)) >> (64 - bits);
+}
+static uint64_t emask(unsigned es) { return es >= 3 ? ~0ull : ((1ull << (8u << es)) - 1); }
+static double vf(const uint64_t *v, unsigned es, unsigned i) {
+  uint64_t x = vl(v, es, i);
+  if (es == 3) { double d; __builtin_memcpy(&d, &x, 8); return d; }
+  uint32_t u = (uint32_t)x; float f; __builtin_memcpy(&f, &u, 4); return f;
+}
+static uint64_t fv(double d, unsigned es) {
+  if (es == 3) { uint64_t x; __builtin_memcpy(&x, &d, 8); return x; }
+  float f = (float)d; uint32_t u; __builtin_memcpy(&u, &f, 4); return u;
+}
+static uint64_t sat(int64_t x, unsigned es, int uns) {
+  unsigned bits = 8u << es;
+  if (uns) { int64_t mx = (int64_t)((1ull << bits) - 1); return (uint64_t)(x < 0 ? 0 : x > mx ? mx : x); }
+  int64_t mx = (int64_t)((1ull << (bits - 1)) - 1), mn = -mx - 1;
+  return (uint64_t)(x < mn ? mn : x > mx ? mx : x) & emask(es);
+}
+static double fmaxv(double x, double y, int nm) {
+  if (x != x || y != y) return nm ? (x != x ? y : x) : x + y;
+  if (x == y) return __builtin_signbit(x) ? y : x;
+  return x > y ? x : y;
+}
+static double fminv(double x, double y, int nm) {
+  if (x != x || y != y) return nm ? (x != x ? y : x) : x + y;
+  if (x == y) return __builtin_signbit(x) ? x : y;
+  return x < y ? x : y;
+}
+
+/* 通用向量指令：op 字段见 VS_* */
+static void vec_exec(vstate *stp, unsigned sub, unsigned rd, unsigned rn, unsigned rm, unsigned ra, unsigned es, unsigned c, int64_t imm) {
+  vstate *s = stp;
+  uint64_t (*V)[2] = s->v;
+  const int Q = c & 1, U = (c >> 1) & 1, H2 = (c >> 2) & 1;
+  const unsigned bytes = Q ? 16 : 8, n = (c & 8) ? 1 : bytes >> es; /* c 位 3 = 标量形式（只算第 0 个元素） */
+  uint64_t r[2] = {0, 0}, d0[2] = {V[rd][0], V[rd][1]}, A[2] = {V[rn][0], V[rn][1]}, B[2] = {V[rm][0], V[rm][1]};
+  const uint64_t M = emask(es);
+  int keep = 0; /* 1 = 结果整寄存器写回（不按 Q 清高半） */
+  switch (sub) {
+    case VS_ADD: case VS_SUB: case VS_MUL: case VS_MLA: case VS_MLS: case VS_CMEQ: case VS_CMGT: case VS_CMGE: case VS_CMHI: case VS_CMHS: case VS_CMTST:
+    case VS_MAX: case VS_MIN: case VS_ABD: case VS_QADD: case VS_QSUB:
+      for (unsigned i = 0; i < n; i++) {
+        uint64_t x = vl(A, es, i), y = vl(B, es, i), z = vl(d0, es, i), o = 0;
+        int64_t sxv = sx(x, es), syv = sx(y, es);
+        switch (sub) {
+          case VS_ADD: o = x + y; break;
+          case VS_SUB: o = x - y; break;
+          case VS_MUL: o = x * y; break;
+          case VS_MLA: o = z + x * y; break;
+          case VS_MLS: o = z - x * y; break;
+          case VS_CMEQ: o = x == y ? M : 0; break;
+          case VS_CMGT: o = sxv > syv ? M : 0; break;
+          case VS_CMGE: o = sxv >= syv ? M : 0; break;
+          case VS_CMHI: o = x > y ? M : 0; break;
+          case VS_CMHS: o = x >= y ? M : 0; break;
+          case VS_CMTST: o = (x & y) ? M : 0; break;
+          case VS_MAX: o = U ? (x > y ? x : y) : (uint64_t)(sxv > syv ? sxv : syv); break;
+          case VS_MIN: o = U ? (x < y ? x : y) : (uint64_t)(sxv < syv ? sxv : syv); break;
+          case VS_ABD: o = U ? (x > y ? x - y : y - x) : (uint64_t)(sxv > syv ? sxv - syv : syv - sxv); break;
+          case VS_QADD: o = U ? (x + y > M ? M : x + y) : sat(sxv + syv, es, 0); break;
+          default: o = U ? (x < y ? 0 : x - y) : sat(sxv - syv, es, 0); break;
+        }
+        vs(r, es, i, o & M);
+      }
+      break;
+    case VS_AND: r[0] = A[0] & B[0]; r[1] = A[1] & B[1]; break;
+    case VS_BIC: r[0] = A[0] & ~B[0]; r[1] = A[1] & ~B[1]; break;
+    case VS_ORR: r[0] = A[0] | B[0]; r[1] = A[1] | B[1]; break;
+    case VS_ORN: r[0] = A[0] | ~B[0]; r[1] = A[1] | ~B[1]; break;
+    case VS_EOR: r[0] = A[0] ^ B[0]; r[1] = A[1] ^ B[1]; break;
+    case VS_BSL: for (int k = 0; k < 2; k++) r[k] = (d0[k] & A[k]) | (~d0[k] & B[k]); break;
+    case VS_BIT: for (int k = 0; k < 2; k++) r[k] = (A[k] & B[k]) | (d0[k] & ~B[k]); break;
+    case VS_BIF: for (int k = 0; k < 2; k++) r[k] = (d0[k] & B[k]) | (A[k] & ~B[k]); break;
+    case VS_ADDP: case VS_MAXP: case VS_MINP:
+      for (unsigned i = 0; i < n; i++) {
+        const uint64_t *src = i < n / 2 ? A : B;
+        unsigned j = (i % (n / 2)) * 2;
+        uint64_t x = vl(src, es, j), y = vl(src, es, j + 1);
+        int64_t a1 = sx(x, es), b1 = sx(y, es);
+        uint64_t o = sub == VS_ADDP ? x + y : sub == VS_MAXP ? (U ? (x > y ? x : y) : (uint64_t)(a1 > b1 ? a1 : b1)) : (U ? (x < y ? x : y) : (uint64_t)(a1 < b1 ? a1 : b1));
+        vs(r, es, i, o & M);
+      }
+      break;
+    case VS_FADD: case VS_FSUB: case VS_FMUL: case VS_FDIV: case VS_FMLA: case VS_FMLS: case VS_FMAX: case VS_FMIN: case VS_FMAXNM: case VS_FMINNM:
+    case VS_FCMEQ: case VS_FCMGE: case VS_FCMGT: case VS_FABD:
+      for (unsigned i = 0; i < n; i++) {
+        double x = vf(A, es, i), y = vf(B, es, i), z = vf(d0, es, i), o = 0;
+        uint64_t raw = 0;
+        int cmp = -1;
+        switch (sub) {
+          case VS_FADD: o = x + y; break;
+          case VS_FSUB: o = x - y; break;
+          case VS_FMUL: o = x * y; break;
+          case VS_FDIV: o = x / y; break;
+          case VS_FMLA: o = es == 3 ? __builtin_fma(x, y, z) : __builtin_fmaf((float)x, (float)y, (float)z); break;
+          case VS_FMLS: o = es == 3 ? __builtin_fma(-x, y, z) : __builtin_fmaf(-(float)x, (float)y, (float)z); break;
+          case VS_FMAX: o = fmaxv(x, y, 0); break;
+          case VS_FMIN: o = fminv(x, y, 0); break;
+          case VS_FMAXNM: o = fmaxv(x, y, 1); break;
+          case VS_FMINNM: o = fminv(x, y, 1); break;
+          case VS_FABD: o = __builtin_fabs(x - y); break;
+          case VS_FCMEQ: cmp = x == y; break;
+          case VS_FCMGE: cmp = x >= y; break;
+          default: cmp = x > y; break;
+        }
+        if (cmp >= 0) raw = cmp ? M : 0;
+        else if (es == 2) { float f = (float)o; uint32_t u; __builtin_memcpy(&u, &f, 4); raw = u; }
+        else raw = fv(o, es);
+        vs(r, es, i, raw);
+      }
+      break;
+    case VS_FADDP:
+      for (unsigned i = 0; i < n; i++) {
+        const uint64_t *src = i < n / 2 ? A : B;
+        unsigned j = (i % (n / 2)) * 2;
+        double o = vf(src, es, j) + vf(src, es, j + 1);
+        if (es == 2) { float f = (float)vf(src, es, j) + (float)vf(src, es, j + 1); uint32_t u; __builtin_memcpy(&u, &f, 4); vs(r, es, i, u); }
+        else vs(r, es, i, fv(o, es));
+      }
+      break;
+    case VS_ADDL: case VS_ADDW: case VS_SUBL: case VS_SUBW: case VS_MLAL: case VS_MLSL: case VS_MULL:
+    case VS_MULLE: case VS_MLALE: case VS_MLSLE: {
+      /* 宽窄混合：源元素 es，结果元素 es+1；「2」取源的高 64 位 */
+      unsigned cnt = 8 >> es, base = H2 ? cnt : 0;
+      for (unsigned i = 0; i < cnt; i++) {
+        uint64_t yv = (sub == VS_MULLE || sub == VS_MLALE || sub == VS_MLSLE) ? vl(B, es, (unsigned)imm) : vl(B, es, base + i);
+        int64_t xs, ys;
+        if (sub == VS_ADDW || sub == VS_SUBW) { uint64_t xw = vl(A, es + 1, i); xs = U ? (int64_t)xw : sx(xw, es + 1); }
+        else { uint64_t x = vl(A, es, base + i); xs = U ? (int64_t)x : sx(x, es); }
+        ys = U ? (int64_t)yv : sx(yv, es);
+        uint64_t z = vl(d0, es + 1, i), o;
+        switch (sub) {
+          case VS_ADDL: case VS_ADDW: o = (uint64_t)(xs + ys); break;
+          case VS_SUBL: case VS_SUBW: o = (uint64_t)(xs - ys); break;
+          case VS_MLAL: case VS_MLALE: o = z + (uint64_t)(xs * ys); break;
+          case VS_MLSL: case VS_MLSLE: o = z - (uint64_t)(xs * ys); break;
+          default: o = (uint64_t)(xs * ys); break;
+        }
+        vs(r, es + 1, i, o & emask(es + 1));
+      }
+      keep = 2;
+      break;
+    }
+    case VS_REV64: case VS_REV32: case VS_REV16: {
+      unsigned grp = sub == VS_REV64 ? 8 : sub == VS_REV32 ? 4 : 2, per = grp >> es;
+      for (unsigned i = 0; i < n; i++) vs(r, es, i, vl(A, es, (i / per) * per + (per - 1 - i % per)));
+      break;
+    }
+    case VS_NOT: r[0] = ~A[0]; r[1] = ~A[1]; break;
+    case VS_RBIT:
+      for (unsigned i = 0; i < bytes; i++) { uint8_t b = ((uint8_t *)A)[i], o = 0; for (int k = 0; k < 8; k++) if (b >> k & 1) o |= (uint8_t)(1 << (7 - k)); ((uint8_t *)r)[i] = o; }
+      break;
+    case VS_CLZ: case VS_CMGT0: case VS_CMGE0: case VS_CMEQ0: case VS_CMLE0: case VS_CMLT0: case VS_ABS: case VS_NEG:
+      for (unsigned i = 0; i < n; i++) {
+        uint64_t x = vl(A, es, i), o = 0;
+        int64_t v = sx(x, es);
+        switch (sub) {
+          case VS_CLZ: { unsigned bits = 8u << es, k = 0; while (k < bits && !((x >> (bits - 1 - k)) & 1)) k++; o = k; break; }
+          case VS_CMGT0: o = v > 0 ? M : 0; break;
+          case VS_CMGE0: o = v >= 0 ? M : 0; break;
+          case VS_CMEQ0: o = x == 0 ? M : 0; break;
+          case VS_CMLE0: o = v <= 0 ? M : 0; break;
+          case VS_CMLT0: o = v < 0 ? M : 0; break;
+          case VS_ABS: o = (uint64_t)(v < 0 ? -v : v); break;
+          default: o = (uint64_t)(-v); break;
+        }
+        vs(r, es, i, o & M);
+      }
+      break;
+    case VS_XTN: case VS_SQXTN: case VS_UQXTN: case VS_SQXTUN: {
+      /* 窄化：源元素 es+1 → es；「2」写高 64 位、保留低 64 位 */
+      unsigned cnt = 8 >> es;
+      r[0] = H2 ? d0[0] : 0;
+      for (unsigned i = 0; i < cnt; i++) {
+        uint64_t x = vl(A, es + 1, i), o;
+        if (sub == VS_XTN) o = x & M;
+        else if (sub == VS_SQXTN) o = sat(sx(x, es + 1), es, 0);
+        else if (sub == VS_UQXTN) o = x > M ? M : x;
+        else o = sat(sx(x, es + 1), es, 1);
+        vs(r, es, (H2 ? cnt : 0) + i, o);
+      }
+      keep = 2;
+      break;
+    }
+    case VS_FABS: case VS_FNEG: case VS_FSQRT: case VS_SCVTF: case VS_UCVTF: case VS_FCVTZS: case VS_FCVTZU:
+      for (unsigned i = 0; i < n; i++) {
+        uint64_t raw = vl(A, es, i), o;
+        double x = vf(A, es, i);
+        switch (sub) {
+          case VS_FABS: o = raw & (M >> 1); break;
+          case VS_FNEG: o = raw ^ (1ull << ((8u << es) - 1)); break;
+          case VS_FSQRT: o = es == 3 ? fv(__builtin_sqrt(x), 3) : fv(__builtin_sqrtf((float)x), 2); break;
+          case VS_SCVTF: o = es == 3 ? fv((double)(int64_t)raw, 3) : fv((float)(int32_t)raw, 2); break;
+          case VS_UCVTF: o = es == 3 ? fv((double)raw, 3) : fv((float)(uint32_t)raw, 2); break;
+          case VS_FCVTZS: o = es == 3 ? (uint64_t)(int64_t)x : (uint32_t)(int32_t)(float)x; break;
+          default: o = es == 3 ? (uint64_t)x : (uint32_t)(float)x; break;
+        }
+        vs(r, es, i, o & M);
+      }
+      break;
+    case VS_ADDV: case VS_MAXV: case VS_MINV: case VS_ADDLV: {
+      uint64_t acc = vl(A, es, 0);
+      int64_t sacc = U ? (int64_t)acc : sx(acc, es);
+      for (unsigned i = 1; i < n; i++) {
+        uint64_t x = vl(A, es, i);
+        int64_t v = U ? (int64_t)x : sx(x, es);
+        if (sub == VS_ADDV || sub == VS_ADDLV) sacc += v;
+        else if (sub == VS_MAXV) sacc = v > sacc ? v : sacc;
+        else sacc = v < sacc ? v : sacc;
+      }
+      unsigned oes = sub == VS_ADDLV ? es + 1 : es;
+      vs(r, oes, 0, (uint64_t)sacc & emask(oes));
+      keep = 1;
+      break;
+    }
+    case VS_FMAXV: case VS_FMINV: case VS_FMAXNMV: case VS_FMINNMV: {
+      double acc = vf(A, es, 0);
+      for (unsigned i = 1; i < n; i++) {
+        double x = vf(A, es, i);
+        acc = sub == VS_FMAXV ? fmaxv(acc, x, 0) : sub == VS_FMINV ? fminv(acc, x, 0) : sub == VS_FMAXNMV ? fmaxv(acc, x, 1) : fminv(acc, x, 1);
+      }
+      vs(r, es, 0, fv(acc, es));
+      keep = 1;
+      break;
+    }
+    case VS_DUPE: { uint64_t x = vl(A, es, (unsigned)imm); for (unsigned i = 0; i < n; i++) vs(r, es, i, x); break; }
+    case VS_DUPG: { uint64_t x = s->x[rn] & M; for (unsigned i = 0; i < n; i++) vs(r, es, i, x); break; }
+    case VS_INSG: r[0] = d0[0]; r[1] = d0[1]; vs(r, es, (unsigned)imm, s->x[rn] & M); keep = 1; break;
+    case VS_INSE: r[0] = d0[0]; r[1] = d0[1]; vs(r, es, (unsigned)imm, vl(A, es, ra)); keep = 1; break;
+    case VS_UMOV: if (rd != 32) s->x[rd] = vl(A, es, (unsigned)imm); return;
+    case VS_SMOV: { int64_t v = sx(vl(A, es, (unsigned)imm), es); if (rd != 32) s->x[rd] = Q ? (uint64_t)v : (uint32_t)v; return; }
+    case VS_ZIP1: case VS_ZIP2: { unsigned base = sub == VS_ZIP2 ? n / 2 : 0; for (unsigned i = 0; i < n / 2; i++) { vs(r, es, 2 * i, vl(A, es, base + i)); vs(r, es, 2 * i + 1, vl(B, es, base + i)); } break; }
+    case VS_UZP1: case VS_UZP2: { unsigned o = sub == VS_UZP2; for (unsigned i = 0; i < n; i++) { unsigned j = 2 * i + o; vs(r, es, i, j < n ? vl(A, es, j) : vl(B, es, j - n)); } break; }
+    case VS_TRN1: case VS_TRN2: { unsigned o = sub == VS_TRN2; for (unsigned i = 0; i < n / 2; i++) { vs(r, es, 2 * i, vl(A, es, 2 * i + o)); vs(r, es, 2 * i + 1, vl(B, es, 2 * i + o)); } break; }
+    case VS_EXT: { uint8_t t[32]; __builtin_memcpy(t, A, bytes); __builtin_memcpy(t + bytes, B, bytes); __builtin_memcpy(r, t + imm, bytes); break; }
+    case VS_TBL: case VS_TBX: {
+      unsigned len = (unsigned)imm + 1;
+      uint8_t tab[64];
+      for (unsigned k = 0; k < len; k++) __builtin_memcpy(tab + 16 * k, V[(rn + k) % 32], 16);
+      for (unsigned i = 0; i < bytes; i++) {
+        uint8_t ix = ((uint8_t *)B)[i];
+        ((uint8_t *)r)[i] = ix < 16 * len ? tab[ix] : sub == VS_TBX ? ((uint8_t *)d0)[i] : 0;
+      }
+      break;
+    }
+    case VS_SHL: case VS_SHR: case VS_SRA: case VS_SLI: case VS_SRI:
+      for (unsigned i = 0; i < n; i++) {
+        uint64_t x = vl(A, es, i), z = vl(d0, es, i), o;
+        unsigned bits = 8u << es, sh = (unsigned)imm;
+        uint64_t shr = U ? (sh >= bits ? 0 : x >> sh) : (uint64_t)(sh >= bits ? (sx(x, es) < 0 ? -1 : 0) : sx(x, es) >> sh);
+        if (sub == VS_SHL) o = sh >= 64 ? 0 : x << sh;
+        else if (sub == VS_SHR) o = shr;
+        else if (sub == VS_SRA) o = z + shr;
+        else if (sub == VS_SLI) { uint64_t mk = sh >= 64 ? 0 : (M << sh) & M; o = (z & ~mk) | ((x << sh) & mk); }
+        else { uint64_t mk = sh >= bits ? 0 : M >> sh; o = (z & ~mk) | ((x >> sh) & mk); }
+        vs(r, es, i, o & M);
+      }
+      break;
+    case VS_SHLL: { /* 扩宽左移：源 es → es+1，「2」取高半 */
+      unsigned cnt = 8 >> es, base = H2 ? cnt : 0;
+      for (unsigned i = 0; i < cnt; i++) { uint64_t x = vl(A, es, base + i); uint64_t w = U ? x : (uint64_t)sx(x, es); vs(r, es + 1, i, (w << imm) & emask(es + 1)); }
+      keep = 2;
+      break;
+    }
+    case VS_SHRN: { /* 窄化右移：源 es+1 → es */
+      unsigned cnt = 8 >> es;
+      r[0] = H2 ? d0[0] : 0;
+      for (unsigned i = 0; i < cnt; i++) vs(r, es, (H2 ? cnt : 0) + i, (vl(A, es + 1, i) >> imm) & M);
+      keep = 2;
+      break;
+    }
+    case VS_MULE: case VS_MLAE: case VS_MLSE:
+      for (unsigned i = 0; i < n; i++) {
+        uint64_t x = vl(A, es, i), y = vl(B, es, (unsigned)imm), z = vl(d0, es, i);
+        vs(r, es, i, (sub == VS_MULE ? x * y : sub == VS_MLAE ? z + x * y : z - x * y) & M);
+      }
+      break;
+    case VS_FMULE: case VS_FMLAE: case VS_FMLSE:
+      for (unsigned i = 0; i < n; i++) {
+        double x = vf(A, es, i), y = vf(B, es, (unsigned)imm), z = vf(d0, es, i), o;
+        if (sub == VS_FMULE) o = es == 3 ? x * y : (double)((float)x * (float)y);
+        else if (sub == VS_FMLAE) o = es == 3 ? __builtin_fma(x, y, z) : __builtin_fmaf((float)x, (float)y, (float)z);
+        else o = es == 3 ? __builtin_fma(-x, y, z) : __builtin_fmaf(-(float)x, (float)y, (float)z);
+        vs(r, es, i, fv(o, es));
+      }
+      break;
+    case VS_ADDPS: r[0] = A[0] + A[1]; keep = 1; break;
+    case VS_ORRI: r[0] = d0[0] | (uint64_t)imm; r[1] = d0[1] | (uint64_t)imm; break;
+    case VS_BICI: r[0] = d0[0] & ~(uint64_t)imm; r[1] = d0[1] & ~(uint64_t)imm; break;
+    case VS_FADDPS: case VS_FMAXPS: case VS_FMINPS: case VS_FMAXNMPS: case VS_FMINNMPS: {
+      double x = vf(A, es, 0), y = vf(A, es, 1);
+      double o = sub == VS_FADDPS ? (es == 3 ? x + y : (double)((float)x + (float)y)) : sub == VS_FMAXPS ? fmaxv(x, y, 0) : sub == VS_FMINPS ? fminv(x, y, 0) : sub == VS_FMAXNMPS ? fmaxv(x, y, 1) : fminv(x, y, 1);
+      vs(r, es, 0, fv(o, es));
+      keep = 1;
+      break;
+    }
+    default: __builtin_trap();
+  }
+  if (!Q && keep != 1 && keep != 2) r[1] = 0;
+  if (keep == 1) { V[rd][0] = r[0]; V[rd][1] = r[1]; return; }
+  V[rd][0] = r[0];
+  V[rd][1] = r[1];
+}
+
+/* 向量结构读写：a = 元素宽度 log2，b = 每组元素数（1-4），c 位 0 = Q、位 1 = 读（否则写）、位 2 = 复制到全部元素（LD1R 类）、位 3 = 单元素、
+ * ra = 寄存器个数（LD1 多寄存器形式），imm = 单元素序号；rm = 后变址寄存器（32 = 无，33 = 按传输字节数） */
+static void vldst_exec(vstate *s, unsigned rt, unsigned rn, unsigned rm, unsigned es, unsigned selem, unsigned c, unsigned nregs, int64_t idx) {
+  const int Q = c & 1, L = (c >> 1) & 1, rep = (c >> 2) & 1, single = (c >> 3) & 1;
+  uint8_t *addr = (uint8_t *)(uintptr_t)s->x[rn];
+  const unsigned esz = 1u << es;
+  unsigned total = 0;
+  if (single) {
+    for (unsigned k = 0; k < selem; k++) {
+      uint64_t *v = s->v[(rt + k) % 32];
+      if (L) {
+        uint64_t x = 0;
+        __builtin_memcpy(&x, addr + k * esz, esz);
+        if (rep) { v[0] = v[1] = 0; for (unsigned i = 0; i < (Q ? 16u : 8u) / esz; i++) vs(v, es, i, x); }
+        else vs(v, es, (unsigned)idx, x);
+      } else { uint64_t x = vl(v, es, (unsigned)idx); __builtin_memcpy(addr + k * esz, &x, esz); }
+    }
+    total = selem * esz;
+  } else {
+    const unsigned lanes = (Q ? 16u : 8u) / esz;
+    const unsigned rpt = selem == 1 ? nregs : 1;
+    for (unsigned r = 0; r < rpt; r++)
+      for (unsigned e = 0; e < lanes; e++)
+        for (unsigned k = 0; k < selem; k++) {
+          uint64_t *v = s->v[(rt + r + k) % 32];
+          uint8_t *p = addr + total;
+          if (L) { uint64_t x = 0; __builtin_memcpy(&x, p, esz); if (e == 0) { if (!Q) v[1] = 0; } vs(v, es, e, x); }
+          else { uint64_t x = vl(v, es, e); __builtin_memcpy(p, &x, esz); }
+          total += esz;
+        }
+  }
+  if (rm == 33) s->x[rn] += total;
+  else if (rm < 32) s->x[rn] += s->x[rm];
+}
 
 static void vrun(uint8_t *orig_tf) {
   uint8_t *tf = orig_tf;
@@ -710,6 +1080,8 @@ static void vrun(uint8_t *orig_tf) {
         st.v[rd][0] = r0; st.v[rd][1] = r1;
         break;
       }
+      case V_VEC: vec_exec(&st, b, rd, rn, rm, ra, a, c, imm); break;
+      case V_VLDST: vldst_exec(&st, rd, rn, rm, a, b, c, ra, imm); break;
       case V_VADDLV: { /* 各字节无符号相加，结果放 16 位 */
         uint64_t sum = 0;
         for (int k = 0; k < 8; k++) { sum += (st.v[rn][0] >> (k * 8)) & 0xff; if (a) sum += (st.v[rn][1] >> (k * 8)) & 0xff; }

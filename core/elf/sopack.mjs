@@ -55,7 +55,7 @@ export function buildStub(abi, withVm = false) {
 }
 
 /** 解析 ELF（小端，32 / 64 位） */
-function parse(b) {
+export function parse(b) {
   if (b.readUInt32BE(0) !== 0x7f454c46) throw new Error('不是 ELF')
   const is64 = b[4] === 2
   const U = (o) => (is64 ? Number(b.readBigUInt64LE(o)) : b.readUInt32LE(o))

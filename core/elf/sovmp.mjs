@@ -1,8 +1,9 @@
 // SO 虚拟化（BK-012，arm64，不需要源码）：把选中函数的 AArch64 机器码翻译成虚拟指令，由注入段里的解释器（native/sovm.c）执行。
 //   · 逐条翻译、与机器码一一对应（第 i 条机器码 = 第 i 条虚拟指令），函数内的 BR 跳转表按地址换算即可
 //   · 支持：整数运算 / 位运算 / 移位 / 位域 / 乘除 / 条件选择与比较、各种寻址的读写（含成对、独占、获取释放语义）、
-//          分支（函数内跳转、外部调用、尾调用、间接跳转）、TLS（栈保护）、系统调用、标量浮点运算与转换、常用 SIMD 寄存器搬运
-//   · 遇到不支持的指令（向量运算、LSE 原子指令、PAC 认证跳转等）整个函数跳过，保持原样
+//          分支（函数内跳转、外部调用、尾调用、间接跳转）、TLS（栈保护）、系统调用、标量浮点运算与转换、
+//          NEON 向量指令（整数 / 浮点运算、比较、移位、扩宽窄化、按元素、归约、置换、查表、立即数、LD1-4 / ST1-4 结构读写）
+//   · 遇到不支持的指令（LSE 原子指令、PAC 认证跳转、饱和舍入类 / 加密扩展向量指令等）整个函数跳过，保持原样
 import { readFileSync } from 'fs'
 import { dirname, join } from 'path'
 import { fileURLToPath } from 'url'
@@ -221,6 +222,10 @@ export function translateA64(code, fstart, opts = {}) {
           const S = (w >>> 12) & 1
           r = kind < 0 ? I('NOP') : I('LDST', { rd: rt, rn: base, rm: gp(rm, false), a: scale, b: kind, c: V | 8, ra: opt | ((S ? scale : 0) << 4) })
         } else return bad('atomic')
+      } else if (u32(w & 0xbf000000) === 0x0c000000 || u32(w & 0xbf000000) === 0x0d000000) {
+        // 向量结构读写（LD1-4 / ST1-4，多寄存器 / 单元素 / 复制）
+        r = simdLdSt(w, I, gp)
+        if (r.bad) return bad(r.bad)
       } else return bad('ldst')
     } else if ((op0 & 0b0111) === 0b0101) {
       // 数据处理（寄存器）
@@ -312,41 +317,284 @@ export function translateA64(code, fstart, opts = {}) {
       } else if (u32(w & 0xff000000) === 0x1f000000) {
         if (ptype > 1) return bad('fp3')
         r = I('FP3', { rd, rn, rm, ra: (w >>> 10) & 31, a: ptype, b: (((w >>> 21) & 1) << 1) | ((w >>> 15) & 1) })
-      } else if (u32(w & 0x9ff80c00) === 0x0f000400 && ((w >>> 10) & 3) === 1) {
-        // MOVI（只支持全字节掩码 / 字节复制 / 32 位移位三种）
+      } else if (u32(w & 0x9ff80400) === 0x0f000400) {
+        // MOVI / MVNI / ORR / BIC（向量立即数）
         const Q = (w >>> 30) & 1
         const op = (w >>> 29) & 1
         const cmode = (w >>> 12) & 15
         const imm8 = (((w >>> 16) & 7) << 5) | ((w >>> 5) & 31)
+        // AdvSIMDExpandImm：MOVI / MVNI 全部形式 + FMOV（向量）；ORR / BIC 立即数（cmode 奇数且 < 12）走 V_VEC
+        const B = BigInt(imm8)
+        const rep32 = (x) => (x & 0xffffffffn) | ((x & 0xffffffffn) << 32n)
+        const rep16 = (x) => { x &= 0xffffn; return x | (x << 16n) | (x << 32n) | (x << 48n) }
         let v
-        if (op === 1 && cmode === 14) {
-          v = 0n
-          for (let k = 0; k < 8; k++) if ((imm8 >> k) & 1) v |= 0xffn << BigInt(k * 8)
-        } else if (op === 0 && cmode === 14) {
-          v = 0n
-          for (let k = 0; k < 8; k++) v |= BigInt(imm8) << BigInt(k * 8)
-        } else if (op === 0 && (cmode & 9) === 0) {
-          const e = BigInt(imm8) << BigInt(((cmode >> 1) & 3) * 8)
-          v = e | (e << 32n)
-        } else if (cmode === 15 && ((w >>> 11) & 1) === 0) {
-          // FMOV（向量立即数）：.4s / .2s（op=0）或 .2d（op=1）
+        const orrBic = cmode < 12 && (cmode & 1)
+        if (cmode < 8) v = rep32(B << BigInt((cmode >> 1) * 8))
+        else if (cmode < 12) v = rep16(B << BigInt(((cmode >> 1) & 1) * 8))
+        else if (cmode === 12) v = rep32((B << 8n) | 0xffn)
+        else if (cmode === 13) v = rep32((B << 16n) | 0xffffn)
+        else if (cmode === 14 && op === 0) { v = 0n; for (let k = 0; k < 8; k++) v |= B << BigInt(k * 8) }
+        else if (cmode === 14) { v = 0n; for (let k = 0; k < 8; k++) if ((imm8 >> k) & 1) v |= 0xffn << BigInt(k * 8) }
+        else if (((w >>> 11) & 1) === 0) {
           const f = fpImm(imm8, op === 1)
-          v = op === 1 ? f : (BigInt(f) | (BigInt(f) << 32n))
+          v = op === 1 ? BigInt.asUintN(64, BigInt(f)) : (BigInt(f) | (BigInt(f) << 32n))
         } else return bad('movi')
-        if (op === 1 && cmode === 14 && !Q) {
-          // MOVI Dd, #imm（标量）：高 64 位清零
+        // MVNI：op = 1 且 cmode < 12（移位形式）或 12 / 13（移 1 形式）→ 取反
+        if (orrBic) r = I('VEC', { rd, rn: rd, rm: rd, b: vsOps()[op ? 'BICI' : 'ORRI'], c: Q, imm: BigInt.asIntN(64, v) })
+        else {
+          if (op === 1 && cmode < 14) v = ~v & 0xffffffffffffffffn
+          r = I('VMOVI', { rd, a: Q, imm: BigInt.asIntN(64, v) })
         }
-        r = I('VMOVI', { rd, a: Q, imm: BigInt.asIntN(64, v) })
       } else if (u32(w & 0xbfe0fc00) === 0x0ea01c00 && rm === rn) r = I('VMOV', { rd, rn, a: (w >>> 30) & 1 })
       else if (u32(w & 0xbffffc00) === 0x0e205800) r = I('VCNT', { rd, rn, a: (w >>> 30) & 1 })
       else if (u32(w & 0xbffffc00) === 0x2e303800) r = I('VADDLV', { rd, rn, a: (w >>> 30) & 1 })
-      else return bad('simd')
+      else {
+        r = advSimd(w, I, gp)
+        if (!r || r.bad) return bad(r?.bad || 'simd')
+      }
     } else if (w === 0 || u32(w & 0xffff0000) === 0) r = I('TRAP')
     else return bad('unknown')
     if (r.ext !== undefined) delete r.ext
     out.push(r)
   }
   return { ins: out }
+}
+
+// ── AdvSIMD 向量指令 → V_VEC（子操作顺序从解释器 VS_* 枚举读取） ──
+let VS = null
+function vsOps() {
+  if (VS) return VS
+  const src = readFileSync(join(HERE, 'stub', 'sovm.c'), 'utf8')
+  const m = /enum \{\s*(VS_[^}]*)\}/.exec(src)
+  VS = {}
+  m[1].split(',').map((x) => x.trim()).filter((x) => x && x !== 'VS__COUNT').forEach((x, i) => (VS[x.replace(/^VS_/, '')] = i))
+  return VS
+}
+const hiBit = (x) => 31 - Math.clz32(x)
+
+/** c 位：0 = Q，1 = 无符号，2 = 取高半（「2」后缀），3 = 标量 */
+function advSimd(w, I, gp) {
+  const S = vsOps()
+  const rd = w & 31
+  const rn = (w >>> 5) & 31
+  const rm = (w >>> 16) & 31
+  const Q = (w >>> 30) & 1
+  const U = (w >>> 29) & 1
+  const size = (w >>> 22) & 3
+  const V = (sub, f = {}) => {
+    if (S[sub] === undefined) return { bad: 'simd ' + sub }
+    return I('VEC', { rd, rn, rm, b: S[sub], ...f })
+  }
+  const fes = (w >>> 22) & 1 ? 3 : 2
+  // 三同（向量）
+  if (u32(w & 0x9f200400) === 0x0e200400 || u32(w & 0xdf200400) === 0x5e200400) {
+    const scalar = (w >>> 28) & 1
+    const op = (w >>> 11) & 31
+    const c = Q | (U << 1) | (scalar << 3)
+    if (op >= 0x18) {
+      const a = (w >>> 23) & 1
+      const t = U
+        ? (a ? { 0x1a: 'FABD', 0x1c: 'FCMGT' } : { 0x1a: 'FADDP', 0x1b: 'FMUL', 0x1c: 'FCMGE', 0x1f: 'FDIV' })
+        : (a ? { 0x18: 'FMINNM', 0x19: 'FMLS', 0x1a: 'FSUB', 0x1e: 'FMIN' } : { 0x18: 'FMAXNM', 0x19: 'FMLA', 0x1a: 'FADD', 0x1c: 'FCMEQ', 0x1e: 'FMAX' })
+      const sub = t[op]
+      if (!sub || (scalar && !['FABD', 'FCMGT', 'FCMGE', 'FCMEQ'].includes(sub)) || (!Q && fes === 3)) return { bad: 'simd fp3' }
+      return V(sub, { a: fes, c })
+    }
+    if (op === 3) {
+      if (scalar) return { bad: 'simd log' }
+      return V((U ? ['EOR', 'BSL', 'BIT', 'BIF'] : ['AND', 'BIC', 'ORR', 'ORN'])[size], { a: 0, c })
+    }
+    const t = U
+      ? { 1: 'QADD', 5: 'QSUB', 6: 'CMHI', 7: 'CMHS', 0xc: 'MAX', 0xd: 'MIN', 0xe: 'ABD', 0x10: 'SUB', 0x11: 'CMEQ', 0x12: 'MLS', 0x14: 'MAXP', 0x15: 'MINP' }
+      : { 1: 'QADD', 5: 'QSUB', 6: 'CMGT', 7: 'CMGE', 0xc: 'MAX', 0xd: 'MIN', 0xe: 'ABD', 0x10: 'ADD', 0x11: 'CMTST', 0x12: 'MLA', 0x13: 'MUL', 0x14: 'MAXP', 0x15: 'MINP', 0x17: 'ADDP' }
+    const sub = t[op]
+    if (!sub) return { bad: 'simd 3same' }
+    if (scalar && (size !== 3 || !['ADD', 'SUB', 'CMEQ', 'CMGT', 'CMGE', 'CMHI', 'CMHS', 'CMTST'].includes(sub))) return { bad: 'simd 3same scalar' }
+    if (!scalar && size === 3 && !Q) return { bad: 'simd 3same 1d' }
+    if (['MUL', 'MLA', 'MLS', 'MAX', 'MIN', 'ABD', 'MAXP', 'MINP'].includes(sub) && size === 3) return { bad: 'simd 3same d' }
+    return V(sub, { a: size, c })
+  }
+  // 二元杂项（向量 / 标量）
+  if (u32(w & 0x9f3e0c00) === 0x0e200800 || u32(w & 0xdf3e0c00) === 0x5e200800) {
+    const scalar = (w >>> 28) & 1
+    const op = (w >>> 12) & 31
+    const a = (w >>> 23) & 1
+    const c = Q | (U << 1) | (scalar << 3)
+    if ((op >= 0x0c && op <= 0x0f && a) || op >= 0x16) {
+      // 浮点
+      const t = U
+        ? (a ? { 0x0f: 'FNEG', 0x1b: 'FCVTZU', 0x1f: 'FSQRT' } : { 0x1d: 'UCVTF' })
+        : (a ? { 0x0f: 'FABS', 0x1b: 'FCVTZS' } : { 0x1d: 'SCVTF' })
+      const sub = t[op]
+      if (!sub || (!Q && !scalar && fes === 3)) return { bad: 'simd fp2' }
+      if (scalar && !['FCVTZU', 'FCVTZS', 'UCVTF', 'SCVTF'].includes(sub)) return { bad: 'simd fp2 scalar' }
+      return V(sub, { a: fes, c })
+    }
+    if (op === 0x12 || op === 0x14) {
+      if (scalar || size === 3) return { bad: 'simd narrow' }
+      const sub = op === 0x12 ? (U ? 'SQXTUN' : 'XTN') : U ? 'UQXTN' : 'SQXTN'
+      return V(sub, { a: size, c: Q << 2 | (U << 1) })
+    }
+    if (op === 5 && U) {
+      if (scalar || size > 1) return { bad: 'simd not' }
+      return V(size ? 'RBIT' : 'NOT', { a: 0, c })
+    }
+    const t = U ? { 0: 'REV32', 4: 'CLZ', 8: 'CMGE0', 9: 'CMLE0', 0xb: 'NEG' } : { 0: 'REV64', 1: 'REV16', 8: 'CMGT0', 9: 'CMEQ0', 0xa: 'CMLT0', 0xb: 'ABS' }
+    const sub = t[op]
+    if (!sub) return { bad: 'simd misc' }
+    if (scalar && (size !== 3 || ['REV32', 'REV64', 'REV16', 'CLZ'].includes(sub))) return { bad: 'simd misc scalar' }
+    if (!scalar && size === 3 && (!Q || sub.startsWith('REV') || sub === 'CLZ')) return { bad: 'simd misc d' }
+    if ((sub === 'REV32' && size > 1) || (sub === 'REV16' && size > 0)) return { bad: 'simd rev' }
+    return V(sub, { a: size, c })
+  }
+  // 跨元素归约
+  if (u32(w & 0x9f3e0c00) === 0x0e300800) {
+    const op = (w >>> 12) & 31
+    const c = Q | (U << 1)
+    if (U && (op === 0x0c || op === 0x0f)) {
+      if (!Q || (w >>> 22) & 1) return { bad: 'simd fmaxv' }
+      const mn = (w >>> 23) & 1
+      return V(op === 0x0f ? (mn ? 'FMINV' : 'FMAXV') : mn ? 'FMINNMV' : 'FMAXNMV', { a: 2, c })
+    }
+    const sub = { 3: 'ADDLV', 0xa: 'MAXV', 0x1a: 'MINV', 0x1b: U ? null : 'ADDV' }[op]
+    if (!sub || size === 3 || (size === 2 && !Q)) return { bad: 'simd across' }
+    return V(sub, { a: size, c })
+  }
+  // 标量成对
+  if (u32(w & 0xdf3e0c00) === 0x5e300800) {
+    const op = (w >>> 12) & 31
+    if (!U && op === 0x1b && size === 3) return V('ADDPS', { a: 3 })
+    if (U && op === 0x0d && size < 2) return V('FADDPS', { a: fes })
+    if (U && op === 0x0f) return V(size & 2 ? 'FMINPS' : 'FMAXPS', { a: fes })
+    if (U && op === 0x0c) return V(size & 2 ? 'FMINNMPS' : 'FMAXNMPS', { a: fes })
+    return { bad: 'simd pairwise' }
+  }
+  // 复制 / 插入 / 取元素
+  if (u32(w & 0x9fe08400) === 0x0e000400 || u32(w & 0xffe0fc00) === 0x5e000400) {
+    const imm5 = (w >>> 16) & 31
+    if (!(imm5 & 15)) return { bad: 'simd copy' }
+    const es = hiBit(imm5 & -imm5)
+    const idx = imm5 >>> (es + 1)
+    const imm4 = (w >>> 11) & 15
+    if ((w >>> 28) & 1) return V('DUPE', { a: es, c: 8, imm: BigInt(idx) })
+    if (U) {
+      if (!Q) return { bad: 'simd ins' }
+      return V('INSE', { a: es, c: 1, ra: imm4 >>> es, imm: BigInt(idx) })
+    }
+    if (imm4 === 0) {
+      if (es === 3 && !Q) return { bad: 'simd dup' }
+      return V('DUPE', { a: es, c: Q, imm: BigInt(idx) })
+    }
+    if (imm4 === 1) {
+      if (es === 3 && !Q) return { bad: 'simd dup' }
+      return V('DUPG', { a: es, c: Q, rn: gp(rn, false) })
+    }
+    if (imm4 === 3 && Q) return V('INSG', { a: es, c: 1, rn: gp(rn, false), imm: BigInt(idx) })
+    if (imm4 === 5 && es < (Q ? 3 : 2)) return V('SMOV', { a: es, c: Q, rd: gp(rd, false), imm: BigInt(idx) })
+    if (imm4 === 7 && (Q ? es === 3 : es < 3)) return V('UMOV', { a: es, c: Q, rd: gp(rd, false), imm: BigInt(idx) })
+    return { bad: 'simd copy' }
+  }
+  // 置换 / EXT / 查表
+  if (u32(w & 0xbf208c00) === 0x0e000800) {
+    const sub = [null, 'UZP1', 'TRN1', 'ZIP1', null, 'UZP2', 'TRN2', 'ZIP2'][(w >>> 12) & 7]
+    if (!sub || (size === 3 && !Q)) return { bad: 'simd perm' }
+    return V(sub, { a: size, c: Q })
+  }
+  if (u32(w & 0xbfe08400) === 0x2e000000) {
+    const imm4 = (w >>> 11) & 15
+    if (!Q && imm4 > 7) return { bad: 'simd ext' }
+    return V('EXT', { a: 0, c: Q, imm: BigInt(imm4) })
+  }
+  if (u32(w & 0xbfe08c00) === 0x0e000000) return V((w >>> 12) & 1 ? 'TBX' : 'TBL', { a: 0, c: Q, imm: BigInt((w >>> 13) & 3) })
+  // 三异（扩宽）
+  if (u32(w & 0x9f200c00) === 0x0e200000) {
+    const sub = { 0: 'ADDL', 1: 'ADDW', 2: 'SUBL', 3: 'SUBW', 8: 'MLAL', 0xa: 'MLSL', 0xc: 'MULL' }[(w >>> 12) & 15]
+    if (!sub || size === 3) return { bad: 'simd 3diff' }
+    return V(sub, { a: size, c: (Q << 2) | (U << 1) })
+  }
+  // 按元素
+  if (u32(w & 0x9f000400) === 0x0f000000 || u32(w & 0xdf000400) === 0x5f000000) {
+    const scalar = (w >>> 28) & 1
+    const op = (w >>> 12) & 15
+    const H = (w >>> 11) & 1
+    const L = (w >>> 21) & 1
+    const M = (w >>> 20) & 1
+    if (!U && (op === 1 || op === 5 || op === 9)) {
+      const sz = (w >>> 22) & 1
+      if (!(size & 2) || (sz && (L || (!Q && !scalar)))) return { bad: 'simd fp elem' }
+      const idx = sz ? H : (H << 1) | L
+      return V({ 1: 'FMLAE', 5: 'FMLSE', 9: 'FMULE' }[op], { a: sz ? 3 : 2, c: Q | (scalar << 3), rm: (M << 4) | (rm & 15), imm: BigInt(idx) })
+    }
+    if (scalar || (size !== 1 && size !== 2)) return { bad: 'simd elem' }
+    const idx = size === 1 ? (H << 2) | (L << 1) | M : (H << 1) | L
+    const erm = size === 1 ? rm & 15 : (M << 4) | (rm & 15)
+    const t = U ? { 0: 'MLAE', 4: 'MLSE', 2: 'MLALE', 6: 'MLSLE', 0xa: 'MULLE' } : { 8: 'MULE', 2: 'MLALE', 6: 'MLSLE', 0xa: 'MULLE' }
+    const sub = t[op]
+    if (!sub) return { bad: 'simd elem' }
+    const long = sub.endsWith('LE') && sub !== 'MLAE' && sub !== 'MLSE' && sub !== 'MULE'
+    return V(sub, { a: size, c: long ? (Q << 2) | (U << 1) : Q, rm: erm, imm: BigInt(idx) })
+  }
+  // 移位（立即数，向量 / 标量 64 位）
+  if (u32(w & 0x9f800400) === 0x0f000400 || u32(w & 0xdf800400) === 0x5f000400) {
+    const scalar = (w >>> 28) & 1
+    const immh = (w >>> 19) & 15
+    if (!immh) return { bad: 'movi' }
+    const es = hiBit(immh)
+    const immhb = (w >>> 16) & 127
+    const bits = 8 << es
+    const right = 2 * bits - immhb
+    const left = immhb - bits
+    const op = (w >>> 11) & 31
+    const c = Q | (U << 1) | (scalar << 3)
+    if (scalar && es !== 3) return { bad: 'simd shift scalar' }
+    if (!scalar && es === 3 && !Q && op !== 0x10 && op !== 0x14) return { bad: 'simd shift 1d' }
+    switch (op) {
+      case 0x00: return V('SHR', { a: es, c, imm: BigInt(right) })
+      case 0x02: return V('SRA', { a: es, c, imm: BigInt(right) })
+      case 0x0a: return V(U ? 'SLI' : 'SHL', { a: es, c, imm: BigInt(left) })
+      case 0x08: if (U) return V('SRI', { a: es, c, imm: BigInt(right) }); break
+      case 0x10: if (!U && !scalar && es < 3) return V('SHRN', { a: es, c: Q << 2, imm: BigInt(right) }); break
+      case 0x14: if (!scalar && es < 3) return V('SHLL', { a: es, c: (Q << 2) | (U << 1), imm: BigInt(left) }); break
+    }
+    return { bad: 'simd shift' }
+  }
+  return null
+}
+
+/** 向量结构读写 → V_VLDST */
+function simdLdSt(w, I, gp) {
+  const Q = (w >>> 30) & 1
+  const L = (w >>> 22) & 1
+  const post = (w >>> 23) & 1
+  const rm = (w >>> 16) & 31
+  const rt = w & 31
+  const rn = gp((w >>> 5) & 31, true)
+  const prm = !post ? 32 : rm === 31 ? 33 : rm
+  if (!post && rm) return { bad: 'ldst vec' }
+  if (!((w >>> 24) & 1)) {
+    const opc = (w >>> 12) & 15
+    const t = { 0: [4, 1], 2: [1, 4], 4: [3, 1], 6: [1, 3], 7: [1, 1], 8: [2, 1], 10: [1, 2] }[opc]
+    const es = (w >>> 10) & 3
+    if (!t || (es === 3 && !Q && t[0] > 1)) return { bad: 'ldst vec multi' }
+    return I('VLDST', { rd: rt, rn, rm: prm, a: es, b: t[0], c: Q | (L << 1), ra: t[1] })
+  }
+  const opc = (w >>> 13) & 7
+  const S = (w >>> 12) & 1
+  const sz = (w >>> 10) & 3
+  const R = (w >>> 21) & 1
+  const selem = (((opc & 1) << 1) | R) + 1
+  const scale = opc >>> 1
+  if (scale === 3) {
+    if (!L || S) return { bad: 'ldst vec rep' }
+    return I('VLDST', { rd: rt, rn, rm: prm, a: sz, b: selem, c: Q | 2 | 4 | 8 })
+  }
+  let es, idx
+  if (scale === 0) { es = 0; idx = (Q << 3) | (S << 2) | sz }
+  else if (scale === 1) { if (sz & 1) return { bad: 'ldst vec h' }; es = 1; idx = (Q << 2) | (S << 1) | (sz >>> 1) }
+  else if (sz === 0) { es = 2; idx = (Q << 1) | S }
+  else if (sz === 1 && !S) { es = 3; idx = Q }
+  else return { bad: 'ldst vec s' }
+  return I('VLDST', { rd: rt, rn, rm: prm, a: es, b: selem, c: (L << 1) | 8, imm: BigInt(idx) })
 }
 
 /** 解析符号表（.symtab 优先，再补 .dynsym）：函数名 → { vaddr, size } */
