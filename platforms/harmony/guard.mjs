@@ -1,0 +1,790 @@
+// 鸿蒙 ArkTS 运行时防护（生成到 entry 模块 src/main/ets/slbshield/SlbGuard.ets，再与业务代码一起变换）。
+// 只用 API 10 起就有的 @ohos.* 接口，兼容 compatibleSdkVersion 4.0.0(10) 的工程。
+// 遵守华为 K 类规则：只检测、不 hook 系统库、不动态加载代码。
+const ACTIONS = { ignore: 0, log: 1, report: 2, warn: 3, block: 4, exit: 5 }
+export const DETS = ['debugger', 'injection', 'root', 'emulator', 'resign', 'usbDebug', 'screenCapture', 'proxy', 'vpn', 'screenShare', 'accessibility', 'multiOpen', 'integrity', 'speed']
+
+export function harmonyGuard(policy, buildId) {
+  const H = policy.harmony || {}
+  const acts = DETS.map((d) => ACTIONS[H.detections?.[d]?.action ?? 'report'] ?? 2)
+  const m = policy.runtime.messages
+  const q = (s) => JSON.stringify(s).replace(/'/g, "\\'")
+  const interval = policy.runtime.intervalSeconds || 15
+  const protect = !!H.detections?.screenCapture?.protectWindows
+  const srv = policy.server || {}
+  const url = (srv.url || '').replace(/\/$/, '')
+  const ecPub = srv.serverEcPublicKey || ''
+  const allowA11y = (H.detections?.accessibility?.allow || []).map(String)
+  const hijack = H.hijack !== false
+  const clip = H.clipboardClear === true
+  return `/* SLB-Shield 运行时防护（自动生成，build ${buildId}） */
+import fs from '@ohos.file.fs';
+import bundleManager from '@ohos.bundle.bundleManager';
+import deviceInfo from '@ohos.deviceInfo';
+import promptAction from '@ohos.promptAction';
+import common from '@ohos.app.ability.common';
+import process from '@ohos.process';
+import i18n from '@ohos.i18n';
+import hilog from '@ohos.hilog';
+import settings from '@ohos.settings';
+import window from '@ohos.window';
+import http from '@ohos.net.http';
+import connection from '@ohos.net.connection';
+import display from '@ohos.display';
+import accessibility from '@ohos.accessibility';
+import cryptoFramework from '@ohos.security.cryptoFramework';
+import util from '@ohos.util';
+import notificationManager from '@ohos.notificationManager';
+import systemDateTime from '@ohos.systemDateTime';
+import pasteboard from '@ohos.pasteboard';
+
+class SlbEvent {
+  code: string = '';
+  name: string = '';
+  detail: string = '';
+  action: string = '';
+}
+
+class SlbMeasure {
+  fingerprint: string = '';
+}
+
+class SlbBody {
+  buildId: string = '';
+  nonce: string = '';
+  ts: number = 0;
+  device: string = '';
+  platform: string = 'harmony';
+  arch: string = '';
+  appVersion: string = '';
+  channel: string = '';
+  measure: SlbMeasure = new SlbMeasure();
+  events: SlbEvent[] = [];
+}
+
+interface SlbWire {
+  raw: string;
+  sigEc: string;
+}
+
+interface SlbDet {
+  action?: string;
+}
+
+interface SlbPolicy {
+  detections?: Record<string, SlbDet>;
+  revoked?: boolean;
+}
+
+interface SlbData {
+  nonce: string;
+  policy?: SlbPolicy;
+}
+
+export class SlbGuard {
+  private static acts: number[] = [${acts.join(', ')}];
+  private static fired: Set<string> = new Set<string>();
+  private static ctx: common.UIAbilityContext | undefined = undefined;
+  private static quitting: boolean = false;
+  private static debug: boolean = ${H.debug ? 'true' : 'false'};
+  private static names: string[] = [${DETS.map((d) => `'${d}'`).join(', ')}];
+  private static actNames: string[] = ['ignore', 'log', 'report', 'warn', 'block', 'exit'];
+  private static overrides: Record<string, SlbDet> = {};
+  private static queue: SlbEvent[] = [];
+  private static server: string = ${q(url)};
+  private static ecPub: string = ${q(ecPub)};
+  private static buildId: string = ${q(buildId)};
+  private static fp: string = '';
+  private static devId: string = '';
+  private static sending: boolean = false;
+  private static ticks: number = 0;
+
+  /** 诊断日志：只有测试构建（策略 harmony.debug = true）才输出到 hilog，标签 SLBShield */
+  private static log(m: string): void {
+    if (SlbGuard.debug) {
+      hilog.warn(0x5348, 'SLBShield', '%{public}s', m);
+    }
+  }
+
+  static start(ctx: common.UIAbilityContext): void {
+    SlbGuard.ctx = ctx;
+    // 上次从服务端拿到的处置覆盖（本地缓存），启动即生效
+    try {
+      const cached: string = SlbGuard.read(ctx.filesDir + '/.slbpol');
+      if (cached.length > 0) {
+        SlbGuard.overrides = JSON.parse(cached) as Record<string, SlbDet>;
+      }
+    } catch (e) {
+    }
+    // 冷启动优化：onCreate 里只做最便宜的调试器检测；其余检测紧接着在 onCreate 返回后执行（仍早于用户可操作），织入的检测 3 秒内不重复
+    SlbGuard.lastTick = Date.now();
+    SlbGuard.tracer();
+    setTimeout((): void => {
+      SlbGuard.check();
+      SlbGuard.resign();
+      SlbGuard.devMode();
+      SlbGuard.env();
+      SlbGuard.clone();
+      SlbGuard.speed();
+    }, 0);
+    // 运行期完整性（D-17）：启动后与之后每隔一段时间复检签名指纹与安装包文件
+    setTimeout((): void => {
+      SlbGuard.integrity();
+    }, 4000);
+    // 窗口在 onCreate 之后才创建：稍后再开隐私模式 / 监听截屏
+    setTimeout((): void => {
+      SlbGuard.screen();
+    }, 1200);
+    if (SlbGuard.server.length > 0) {
+      setTimeout((): void => {
+        SlbGuard.pullPolicy();
+        SlbGuard.flush();
+      }, 2500);
+    }
+    setInterval((): void => {
+      SlbGuard.check();
+      SlbGuard.env();
+      SlbGuard.speed();
+      SlbGuard.ticks++;
+      if (SlbGuard.ticks % ${Math.max(1, Math.round(600 / interval))} === 0) {
+        SlbGuard.resign();
+        SlbGuard.integrity();
+      }
+      if (SlbGuard.server.length > 0) {
+        SlbGuard.flush();
+        if (SlbGuard.ticks % 40 === 0) {
+          SlbGuard.pullPolicy();
+        }
+      }
+    }, ${interval * 1000});
+  }
+
+  private static lastTick: number = 0;
+  private static hashing: boolean = false;
+
+  /** 防应用分身 / 多开（D-08）：系统「应用分身」的分身实例 appIndex 不为 0 */
+  static clone(): void {
+    if (SlbGuard.act(11) === 0) {
+      return;
+    }
+    try {
+      const info: bundleManager.BundleInfo = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_APPLICATION);
+      const idx: number = info.appInfo.appIndex;
+      SlbGuard.log('appIndex=' + idx);
+      if (idx !== undefined && idx !== null && idx > 0) {
+        SlbGuard.hit(11, 'appIndex:' + idx.toString());
+      }
+    } catch (e) {
+      SlbGuard.log('clone error ' + JSON.stringify(e));
+    }
+  }
+
+  /** 安装包文件哈希（SHA-256，分块读，异步）。同一版本首次运行记为基线，之后不一致即判定被替换 */
+  static integrity(): void {
+    if (SlbGuard.act(12) === 0 || SlbGuard.ctx === undefined || SlbGuard.hashing) {
+      return;
+    }
+    SlbGuard.hashing = true;
+    const ctx: common.UIAbilityContext = SlbGuard.ctx;
+    SlbGuard.hashDir(ctx.bundleCodeDir).then((h: string): void => {
+      SlbGuard.hashing = false;
+      if (h.length === 0) {
+        SlbGuard.log('integrity: no package files');
+        return;
+      }
+      let ver: string = '';
+      try {
+        // 版本号 + 系统记录的安装 / 更新时间：正常安装、升级（含同版本重装）都会重建基线；被就地替换文件不会改变它们
+        const bi: bundleManager.BundleInfo = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
+        ver = bi.versionCode.toString() + '@' + bi.updateTime.toString();
+      } catch (e) {
+      }
+      const f: string = ctx.filesDir + '/.slbint';
+      const want: string = ver + ':' + h;
+      const had: string = SlbGuard.read(f).trim();
+      SlbGuard.log('integrity ' + want.substring(0, 24) + ' baseline ' + had.substring(0, 24));
+      if (had.length === 0 || !had.startsWith(ver + ':')) {
+        try {
+          const fh: fs.File = fs.openSync(f, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+          fs.writeSync(fh.fd, want);
+          fs.closeSync(fh);
+        } catch (e) {
+        }
+      } else if (had !== want) {
+        SlbGuard.hit(12, 'package-changed');
+      }
+    }).catch((e: Error): void => {
+      SlbGuard.log('integrity error ' + JSON.stringify(e));
+      SlbGuard.hashing = false;
+    });
+  }
+
+  private static async hashDir(dir: string): Promise<string> {
+    const md: cryptoFramework.Md = cryptoFramework.createMd('SHA256');
+    // 只列安装目录顶层（递归列子目录会被系统拒绝）：entry.hap / *.hsp 等安装包本体
+    let names: string[] = [];
+    try {
+      names = fs.listFileSync(dir).sort();
+    } catch (e) {
+      SlbGuard.log('list error ' + JSON.stringify(e));
+    }
+    SlbGuard.log('hash dir ' + dir + ' files ' + names.length + ' ' + names.slice(0, 4).join(','));
+    let n: number = 0;
+    const buf: ArrayBuffer = new ArrayBuffer(262144);
+    for (let i = 0; i < names.length; i++) {
+      const p: string = dir + '/' + names[i];
+      if (!/\.(hap|hsp)$/.test(p)) {
+        continue;
+      }
+      let file: fs.File | undefined = undefined;
+      try {
+        file = fs.openSync(p, fs.OpenMode.READ_ONLY);
+        await md.update({ data: new util.TextEncoder().encodeInto(names[i] + '|') });
+        let off: number = 0;
+        for (;;) {
+          const r: number = fs.readSync(file.fd, buf, { offset: off });
+          if (r <= 0) {
+            break;
+          }
+          await md.update({ data: new Uint8Array(buf, 0, r) });
+          off += r;
+        }
+        n++;
+      } catch (e) {
+      } finally {
+        if (file !== undefined) {
+          fs.closeSync(file);
+        }
+      }
+    }
+    if (n === 0) {
+      return '';
+    }
+    const d: Uint8Array = (await md.digest()).data;
+    let s: string = n.toString() + ':';
+    for (let i = 0; i < d.length; i++) {
+      s += (d[i] < 16 ? '0' : '') + d[i].toString(16);
+    }
+    return s;
+  }
+
+  /** 织入业务函数的检测因子：节流（3 秒内最多一次）的同步检测 */
+  static tick(): void {
+    const now: number = Date.now();
+    if (now - SlbGuard.lastTick < 3000) {
+      return;
+    }
+    SlbGuard.lastTick = now;
+    SlbGuard.check();
+  }
+
+  /** 环境检测（异步接口）：代理 / VPN / 投屏与外接显示 / 第三方无障碍服务 */
+  static env(): void {
+    if (SlbGuard.act(7) > 0) {
+      connection.getDefaultHttpProxy().then((p: connection.HttpProxy): void => {
+        if (p !== undefined && p !== null && p.host !== undefined && p.host.length > 0) {
+          SlbGuard.hit(7, p.host + ':' + p.port.toString());
+        }
+      }).catch((): void => {
+      });
+    }
+    if (SlbGuard.act(8) > 0) {
+      const dev: string = SlbGuard.read('/proc/net/dev');
+      if (/\b(tun|ppp|ipsec|wg)\d*:/.test(dev)) {
+        SlbGuard.hit(8, 'iface');
+      }
+      connection.getDefaultNet().then((net: connection.NetHandle): void => {
+        connection.getNetCapabilities(net).then((cap: connection.NetCapabilities): void => {
+          const b: number[] = cap.bearerTypes as number[];
+          // NetBearType.BEARER_VPN = 4（API 12 起才有这个枚举名，按数值比较兼容 API 10）
+          if (b.indexOf(4) >= 0) {
+            SlbGuard.hit(8, 'bearer');
+          }
+        }).catch((): void => {
+        });
+      }).catch((): void => {
+      });
+    }
+    if (SlbGuard.act(9) > 0) {
+      display.getAllDisplays().then((ds: display.Display[]): void => {
+        if (ds.length > 1) {
+          SlbGuard.hit(9, 'displays:' + ds.length.toString());
+        }
+      }).catch((): void => {
+      });
+    }
+    if (SlbGuard.act(10) > 0) {
+      const allow: string[] = [${allowA11y.map((x) => q(x)).join(', ')}];
+      accessibility.getAccessibilityExtensionList('all', 'enable').then((list: accessibility.AccessibilityAbilityInfo[]): void => {
+        for (let k: number = 0; k < list.length; k++) {
+          const bn: string = list[k].bundleName;
+          // 系统组件（华为 / OpenHarmony 包名、hdcd 等不带点的系统进程）不算
+          if (bn.indexOf('.') < 0 || bn.startsWith('com.huawei.') || bn.startsWith('com.ohos.') || allow.indexOf(bn) >= 0) {
+            continue;
+          }
+          SlbGuard.hit(10, bn);
+          break;
+        }
+      }).catch((): void => {
+      });
+    }
+  }
+
+  /** 生效的处置：服务端下发的覆盖优先 */
+  private static act(det: number): number {
+    const o: SlbDet | undefined = SlbGuard.overrides[SlbGuard.names[det]];
+    if (o !== undefined && o.action !== undefined) {
+      const i: number = SlbGuard.actNames.indexOf(o.action);
+      if (i >= 0) {
+        return i;
+      }
+    }
+    return SlbGuard.acts[det];
+  }
+
+  private static device(): string {
+    if (SlbGuard.devId.length > 0 || SlbGuard.ctx === undefined) {
+      return SlbGuard.devId;
+    }
+    const f: string = SlbGuard.ctx.filesDir + '/.slbdev';
+    let id: string = SlbGuard.read(f).trim();
+    if (id.length < 16) {
+      id = util.generateRandomUUID(true).replace(/-/g, '');
+      try {
+        const h: fs.File = fs.openSync(f, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+        fs.writeSync(h.fd, id);
+        fs.closeSync(h);
+      } catch (e) {
+      }
+    }
+    SlbGuard.devId = id;
+    return id;
+  }
+
+  /** 调用服务端：响应须带 ECDSA P-256 签名且回显本次随机数，验签通过才采信 */
+  private static async call(api: string, events: SlbEvent[]): Promise<SlbData | undefined> {
+    const b: SlbBody = new SlbBody();
+    b.buildId = SlbGuard.buildId;
+    b.nonce = util.generateRandomUUID(true).replace(/-/g, '');
+    b.ts = Date.now();
+    b.device = SlbGuard.device();
+    b.arch = deviceInfo.abiList;
+    b.measure.fingerprint = SlbGuard.fp;
+    b.events = events;
+    try {
+      b.appVersion = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT).versionName;
+    } catch (e) {
+    }
+    const req: http.HttpRequest = http.createHttp();
+    try {
+      const hd: Record<string, string> = {};
+      hd['content-type'] = 'application/json';
+      const resp: http.HttpResponse = await req.request(SlbGuard.server + api, {
+        method: http.RequestMethod.POST,
+        header: hd,
+        extraData: JSON.stringify(b),
+        connectTimeout: 8000,
+        readTimeout: 8000,
+        expectDataType: http.HttpDataType.STRING
+      });
+      req.destroy();
+      if (resp.responseCode !== 200) {
+        return undefined;
+      }
+      const w: SlbWire = JSON.parse(resp.result as string) as SlbWire;
+      const b64: util.Base64Helper = new util.Base64Helper();
+      const gen: cryptoFramework.AsyKeyGenerator = cryptoFramework.createAsyKeyGenerator('ECC256');
+      const kp: cryptoFramework.KeyPair = await gen.convertKey({ data: b64.decodeSync(SlbGuard.ecPub) }, null);
+      const v: cryptoFramework.Verify = cryptoFramework.createVerify('ECC256|SHA256');
+      await v.init(kp.pubKey);
+      const ok: boolean = await v.verify({ data: new util.TextEncoder().encodeInto(w.raw) }, { data: b64.decodeSync(w.sigEc) });
+      if (!ok) {
+        SlbGuard.log('server signature invalid');
+        return undefined;
+      }
+      const d: SlbData = JSON.parse(w.raw) as SlbData;
+      return d.nonce === b.nonce ? d : undefined;
+    } catch (e) {
+      SlbGuard.log('server error ' + JSON.stringify(e));
+      try {
+        req.destroy();
+      } catch (e2) {
+      }
+      return undefined;
+    }
+  }
+
+  static flush(): void {
+    if (SlbGuard.queue.length === 0 || SlbGuard.sending || SlbGuard.ecPub.length === 0) {
+      return;
+    }
+    SlbGuard.sending = true;
+    const batch: SlbEvent[] = SlbGuard.queue.slice(0, 100);
+    SlbGuard.call('/api/v1/risk', batch).then((d: SlbData | undefined): void => {
+      SlbGuard.sending = false;
+      if (d !== undefined) {
+        SlbGuard.queue.splice(0, batch.length);
+        SlbGuard.log('risk sent ' + batch.length.toString());
+      }
+    }).catch((): void => {
+      SlbGuard.sending = false;
+    });
+  }
+
+  static pullPolicy(): void {
+    if (SlbGuard.ecPub.length === 0) {
+      return;
+    }
+    SlbGuard.call('/api/v1/policy', []).then((d: SlbData | undefined): void => {
+      if (d === undefined || d.policy === undefined) {
+        return;
+      }
+      if (d.policy.detections !== undefined) {
+        const changed: boolean = JSON.stringify(d.policy.detections) !== JSON.stringify(SlbGuard.overrides);
+        SlbGuard.overrides = d.policy.detections;
+        if (changed && SlbGuard.ctx !== undefined) {
+          try {
+            const h: fs.File = fs.openSync(SlbGuard.ctx.filesDir + '/.slbpol', fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+            fs.writeSync(h.fd, JSON.stringify(d.policy.detections));
+            fs.closeSync(h);
+          } catch (e) {
+          }
+          // 新处置立即生效：重新检测一遍
+          SlbGuard.check();
+          SlbGuard.env();
+        }
+      }
+      SlbGuard.log('policy ' + JSON.stringify(d.policy));
+      if (d.policy.revoked === true) {
+        SlbGuard.overrides['resign'] = { action: 'block' };
+        SlbGuard.hit(4, 'revoked');
+      }
+    }).catch((): void => {
+    });
+  }
+
+  private static zh(): boolean {
+    try {
+      return i18n.System.getSystemLanguage().startsWith('zh');
+    } catch (e) {
+      return true;
+    }
+  }
+
+  private static msg(kind: string, code: number): string {
+    const z: boolean = SlbGuard.zh();
+    let t: string = z ? ${q(m.zh.warn)} : ${q(m.en.warn)};
+    if (kind === 'block') {
+      t = z ? ${q(m.zh.block)} : ${q(m.en.block)};
+    } else if (kind === 'title') {
+      t = z ? ${q(m.zh.title)} : ${q(m.en.title)};
+    }
+    const c: string = 'H' + (code < 10 ? '0' : '') + code.toString();
+    return t.replace('{code}', c).replace('{code}', c);
+  }
+
+  private static quit(): void {
+    SlbGuard.log('quit');
+    if (SlbGuard.quitting) {
+      return;
+    }
+    SlbGuard.quitting = true;
+    try {
+      if (SlbGuard.ctx !== undefined) {
+        SlbGuard.ctx.terminateSelf();
+      }
+    } catch (e) {
+    }
+    setTimeout((): void => {
+      new process.ProcessManager().exit(0);
+    }, 300);
+  }
+
+  private static hit(det: number, detail: string): void {
+    const act: number = SlbGuard.act(det);
+    SlbGuard.log('hit ' + det.toString() + ' ' + detail + ' -> ' + act.toString());
+    if (act === 0) {
+      return;
+    }
+    const key: string = det.toString() + '|' + act.toString() + '|' + detail;
+    const first: boolean = !SlbGuard.fired.has(key);
+    SlbGuard.fired.add(key);
+    // 上报（同一检测项 + 详情只报一次）：log 以外的处置都进上报队列
+    if (first && act >= 2 && SlbGuard.server.length > 0) {
+      const ev: SlbEvent = new SlbEvent();
+      ev.code = 'H' + (det < 10 ? '0' : '') + det.toString();
+      ev.name = SlbGuard.names[det];
+      ev.detail = detail.substring(0, 200);
+      ev.action = SlbGuard.actNames[act];
+      SlbGuard.queue.push(ev);
+      if (SlbGuard.queue.length > 200) {
+        SlbGuard.queue.splice(0, SlbGuard.queue.length - 200);
+      }
+    }
+    if (act === 5) {
+      SlbGuard.quit();
+      return;
+    }
+    if (act === 4 || (act === 3 && first)) {
+      const quit: boolean = act === 4;
+      // 启动阶段窗口还没创建，系统提示框挂不上去：稍后再弹（界面一般 1 秒内就绪）
+      setTimeout((): void => {
+        SlbGuard.dialog(det, quit);
+      }, 1500);
+      if (quit) {
+        setTimeout((): void => {
+          SlbGuard.quit();
+        }, 15000);
+      }
+    }
+  }
+
+  private static dialog(det: number, quit: boolean): void {
+    {
+      try {
+        promptAction.showDialog({
+          title: SlbGuard.msg('title', det),
+          message: SlbGuard.msg(quit ? 'block' : 'warn', det),
+          buttons: [{ text: 'OK', color: '#007DFF' }]
+        }).then((): void => {
+          if (quit) {
+            SlbGuard.quit();
+          }
+        }).catch((): void => {
+          if (quit) {
+            SlbGuard.quit();
+          }
+        });
+      } catch (e) {
+        SlbGuard.log('dialog error ' + JSON.stringify(e));
+        if (quit) {
+          SlbGuard.quit();
+        }
+      }
+    }
+  }
+
+  private static read(path: string): string {
+    try {
+      return fs.readTextSync(path);
+    } catch (e) {
+      return '';
+    }
+  }
+
+  private static exists(path: string): boolean {
+    try {
+      return fs.accessSync(path);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /** 调试器（TracerPid），开销最小，冷启动时同步执行 */
+  static tracer(): void {
+    const status: string = SlbGuard.read('/proc/self/status');
+    const i: number = status.indexOf('TracerPid:');
+    if (i >= 0) {
+      const v: string = status.substring(i + 10, status.indexOf('\\n', i)).trim();
+      if (v !== '0' && v !== '') {
+        SlbGuard.hit(0, 'tracer:' + v);
+      }
+    }
+  }
+
+  static check(): void {
+    SlbGuard.tracer();
+    const maps: string = SlbGuard.read('/proc/self/maps').toLowerCase();
+    const libs: string[] = ['frida', 'gum-js', 'gadget', 'xposed', 'substrate', 'libinject', 'hook', 'lspd', 'lsposed', 'riru', 'zygisk', 'dobby', 'sandhook', 'linjector'];
+    for (let k: number = 0; k < libs.length; k++) {
+      if (maps.indexOf(libs[k]) >= 0) {
+        SlbGuard.hit(1, libs[k]);
+        break;
+      }
+    }
+    // Frida 线程名（注入后会在本进程里起 gum-js-loop / gmain 等线程）
+    try {
+      const tasks: string[] = fs.listFileSync('/proc/self/task');
+      for (let k: number = 0; k < tasks.length; k++) {
+        const comm: string = SlbGuard.read('/proc/self/task/' + tasks[k] + '/comm').trim();
+        if (comm === 'gum-js-loop' || comm === 'gmain' || comm === 'pool-frida' || comm === 'linjector') {
+          SlbGuard.hit(1, 'thread:' + comm);
+          break;
+        }
+      }
+    } catch (e) {
+    }
+    // Frida 默认端口 27042（0x69A2）处于监听状态
+    const tcp: string = (SlbGuard.read('/proc/net/tcp') + SlbGuard.read('/proc/net/tcp6')).toUpperCase();
+    if (tcp.indexOf(':69A2 00000000:0000 0A') >= 0 || tcp.indexOf(':69A2 00000000000000000000000000000000:0000 0A') >= 0) {
+      SlbGuard.hit(1, 'port:27042');
+    }
+    const su: string[] = ['/system/bin/su', '/system/xbin/su', '/vendor/bin/su', '/sbin/su', '/data/local/tmp/su', '/system/xbin/daemonsu', '/data/adb/magisk', '/data/adb/ksu', '/data/adb/ap', '/data/adb/modules', '/system/app/Superuser', '/data/local/tmp/frida-server'];
+    for (let k: number = 0; k < su.length; k++) {
+      if (SlbGuard.exists(su[k])) {
+        SlbGuard.hit(2, su[k]);
+        break;
+      }
+    }
+    const mounts: string = SlbGuard.read('/proc/self/mountinfo').toLowerCase();
+    if (mounts.indexOf('magisk') >= 0 || mounts.indexOf('/data/adb') >= 0) {
+      SlbGuard.hit(2, 'mount');
+    }
+    const model: string = (deviceInfo.productModel + '|' + deviceInfo.hardwareModel + '|' + deviceInfo.brand).toLowerCase();
+    if (model.indexOf('emulator') >= 0 || model.indexOf('simulator') >= 0 || model.indexOf('qemu') >= 0) {
+      SlbGuard.hit(3, deviceInfo.productModel);
+    }
+  }
+
+  /** 开发者模式 / USB 调试（D-02）：开发者选项处于开启状态 */
+  static devMode(): void {
+    if (SlbGuard.act(5) === 0 || SlbGuard.ctx === undefined) {
+      return;
+    }
+    try {
+      const v: string = settings.getValueSync(SlbGuard.ctx, settings.general.DEVELOPMENT_SETTINGS_STATUS, '0');
+      SlbGuard.log('developer=' + v);
+      if (v === '1' || v === 'true') {
+        SlbGuard.hit(5, 'developer');
+      }
+    } catch (e) {
+      SlbGuard.log('devMode error ' + JSON.stringify(e));
+    }
+  }
+
+  /** 防截屏 / 录屏（D-09）：窗口隐私模式（截屏、录屏得到黑屏）+ 截屏事件 */
+  static screen(): void {
+    if (SlbGuard.ctx === undefined) {
+      return;
+    }
+    window.getLastWindow(SlbGuard.ctx).then((w: window.Window): void => {
+      if (${protect ? 'true' : 'false'}) {
+        w.setWindowPrivacyMode(true).then((): void => {
+          SlbGuard.log('privacy mode on');
+        }).catch((e: Error): void => {
+          SlbGuard.log('privacy mode error ' + JSON.stringify(e));
+        });
+      }
+      if (SlbGuard.act(6) > 0) {
+        w.on('screenshot', (): void => {
+          SlbGuard.hit(6, 'screenshot');
+        });
+      }
+      // 防界面劫持（D-13）：应用窗口被切到后台 / 被其他界面盖住时提示用户
+      if (${hijack ? 'true' : 'false'}) {
+${H.hijackRequestNotify ? `        // 可选：首次启动请求通知权限（提示走系统通知；用户未开启通知时只能退回 toast，后台多数系统不显示）
+        const nc: common.UIAbilityContext | undefined = SlbGuard.ctx;
+        if (nc !== undefined && SlbGuard.read(nc.filesDir + '/.slbntf').length === 0) {
+          try {
+            const h: fs.File = fs.openSync(nc.filesDir + '/.slbntf', fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY);
+            fs.writeSync(h.fd, '1');
+            fs.closeSync(h);
+          } catch (e) {
+          }
+          notificationManager.requestEnableNotification().catch((): void => {
+          });
+        }` : ''}
+        w.on('windowEvent', (t: window.WindowEventType): void => {
+          SlbGuard.log('windowEvent ' + t.toString());
+          // 窗口被切到后台 / 被其他应用盖住（隐藏）：发一条系统通知提醒用户（应用转后台后系统不再显示它的 toast）
+          if (t === window.WindowEventType.WINDOW_HIDDEN) {
+            const z: boolean = SlbGuard.zh();
+            const text: string = z ? ${q(H.hijackMessage?.zh || '应用已进入后台运行，请注意辨别当前界面，谨防仿冒界面骗取信息')} : ${q(H.hijackMessage?.en || 'The app is now in the background. Beware of fake screens asking for your information.')};
+            notificationManager.publish({
+              id: 0x5348,
+              content: {
+                notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
+                normal: { title: z ? '安全提示' : 'Security Notice', text: text }
+              }
+            }).then((): void => {
+              SlbGuard.log('hijack notice sent');
+            }).catch((e: Error): void => {
+              SlbGuard.log('hijack notice error ' + JSON.stringify(e));
+            });
+            try {
+              promptAction.showToast({ message: text, duration: 3000 });
+            } catch (e) {
+            }
+          }
+        });
+      }
+      // 防泄露（E-02，可选）：转后台时清空剪贴板
+      if (${clip ? 'true' : 'false'}) {
+        w.on('windowEvent', (t: window.WindowEventType): void => {
+          if (t === window.WindowEventType.WINDOW_HIDDEN) {
+            try {
+              pasteboard.getSystemPasteboard().clearData().catch((): void => {
+              });
+              SlbGuard.log('clipboard cleared');
+            } catch (e) {
+            }
+          }
+        });
+      }
+    }).catch((e: Error): void => {
+      SlbGuard.log('window error ' + JSON.stringify(e));
+    });
+  }
+
+  private static spdWall: number = -1;
+  private static spdKern: number = -1;
+
+  /** 防变速器（D-14）：应用看到的时间（Date.now，变速器在进程内 hook 的就是它）与内核写文件时打的修改时间比对，速率偏离超过 30% 即命中。
+   * 两者都是墙上时间：用户手动改系统时间时同时变化，不会误报 */
+  static speed(): void {
+    if (SlbGuard.act(13) === 0 || SlbGuard.ctx === undefined) {
+      return;
+    }
+    const f: string = SlbGuard.ctx.filesDir + '/.slbclk';
+    let kern: number = -1;
+    try {
+      const h: fs.File = fs.openSync(f, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+      fs.writeSync(h.fd, 'x');
+      fs.closeSync(h);
+      kern = fs.statSync(f).mtime * 1000;
+    } catch (e) {
+      SlbGuard.log('speed stat error ' + JSON.stringify(e));
+      return;
+    }
+    const wall: number = Date.now();
+    if (SlbGuard.spdWall >= 0) {
+      const dw: number = wall - SlbGuard.spdWall;
+      const dk: number = kern - SlbGuard.spdKern;
+      // 文件时间是秒级：间隔至少 20 秒再比，误差 < 10%
+      if (dk < 20000) {
+        return;
+      }
+      const ratio: number = dw / dk;
+      SlbGuard.log('speed ratio ' + ratio.toFixed(3));
+      if (ratio > 1.3 || ratio < 0.7) {
+        SlbGuard.hit(13, 'ratio:' + ratio.toFixed(2));
+      }
+    }
+    SlbGuard.spdWall = wall;
+    SlbGuard.spdKern = kern;
+  }
+
+  static resign(): void {
+    const want: string = ${q(H.fingerprint || '')};
+    SlbGuard.log('resign check, configured=' + (want.length > 0).toString());
+    try {
+      if (want.length === 0) {
+        SlbGuard.fp = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_SIGNATURE_INFO).signatureInfo.fingerprint;
+        return;
+      }
+      const info: bundleManager.BundleInfo = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_SIGNATURE_INFO);
+      SlbGuard.log('fingerprint=' + info.signatureInfo.fingerprint);
+      SlbGuard.fp = info.signatureInfo.fingerprint;
+      if (info.signatureInfo.fingerprint !== want) {
+        SlbGuard.hit(4, info.signatureInfo.fingerprint);
+      }
+    } catch (e) {
+      SlbGuard.log('resign error ' + JSON.stringify(e));
+      if (want.length > 0) {
+        SlbGuard.hit(4, 'unavailable');
+      }
+    }
+  }
+}
+`
+}

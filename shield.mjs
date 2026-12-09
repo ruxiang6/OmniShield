@@ -1,0 +1,316 @@
+#!/usr/bin/env node
+/**
+ * SLB-Shield 加固插件 —— 本地命令行入口（服务端部署见 server/）
+ *
+ *   node shield.mjs                               菜单：先选加固方向（安卓 / iOS / 鸿蒙 / H5 小程序 / 桌面 / 安全组件包），再拖入安装包或工程
+ *   node shield.mjs doctor                        环境检查：各方向需要的外部工具是否齐全（客户端界面同样会标出）
+ *   node shield.mjs directions                    查看架构：公共能力（core/）与各方向专用实现（platforms/<方向>/），见 docs/架构说明.md
+ *   node shield.mjs harden <工程目录 | 安装包...> [--target android,ios,harmony,web,desktop]
+ *                                                 按方向加固（--target 限定方向，输入不属于所选方向即报错；不给则自动识别）
+ *        安卓 APK：--ks 签名证书.jks --ks-pass 口令 --ks-alias 别名 [--key-pass 口令] [--out 输出.apk]（不给则用测试证书）
+ *                  [--channels huawei,xiaomi,oppo | --channels 渠道列表.txt]  加固后直接出多渠道包
+ *        安卓 SDK（.aar / .jar）：[--classpath 依赖1.jar,依赖2.jar]  公开 API 不变，内部改名 + 字符串加密 + 删日志
+ *        鸿蒙 HAP / HSP / APP：安全检测（不改 .abc）；[--p12 证书.p12 --p12-pass 口令 --key-alias 别名 --key-pass 口令 --cert 证书.cer --profile 描述文件.p7b] 重签名
+ *   node shield.mjs channel <已加固.apk> [--channels ...] [--out-dir 目录]  出渠道包（不重新加固）；不给 --channels 则读出包内渠道号
+ *   node shield.mjs ndk-obf <C/C++ 源码目录> [--out 目录]  安卓 NDK 源码混淆（编译前：字符串加密、平坦化、虚假控制流、指令替换）
+ *   node shield.mjs kit --out 目录 [--key 32位十六进制] [--sm4-key 32位十六进制] [--platforms android,c,harmony,ios,web]
+ *                                                安全组件包：按应用生成密钥白盒表 + 各端安全键盘 SDK（密钥只出现在 server/wb-key.hex）
+ *   node shield.mjs prepare [--root 目录]         桌面端：对编译产物 out/ 加固（build.mjs 自动调用）
+ *   node shield.mjs scan <目录 | 安装包...>       安全扫描 / 复检（.exe .dmg .AppImage .deb、解包目录、out/）
+ *   node shield.mjs verify-dist [目录]            复检目录下全部安装包（默认 dist/）
+ *   node shield.mjs restack <buildId> [堆栈文件]  把用户发来的混淆后崩溃堆栈还原成原始位置（不给文件则读标准输入）
+ *   node shield.mjs secret <set|del|list> ...     管理某次构建的在线托管密钥（服务端在线证明通过后下发）
+ *   node shield.mjs builds | stats | platforms    构建记录 / 加固统计 / 平台支持情况
+ *   node shield.mjs pin <https://服务端地址>       计算服务端 TLS 证书公钥指纹（填进 policy.server.pins）
+ *   node shield.mjs gui                           本机加固工具：打开窗口，把安装包 / 工程拖进去，产出加固包
+ *   node shield.mjs serve [--port 8790]           以服务端模式运行（网页上传 / 下载加固 + 授权/风控后端 + 控制台）
+ *
+ * 通用参数：--policy 策略.json（与默认策略深合并）
+ */
+import { readFileSync, existsSync, readdirSync } from 'fs'
+import { join, resolve } from 'path'
+import { PROJECT_ROOT, SHIELD_DIR, SHIELD_VERSION, loadPolicy, log } from './core/util.mjs'
+import { prepare } from './platforms/desktop/prepare.mjs'
+import { scanApp, scanInstaller, scanOut, publicKeyFor } from './platforms/desktop/scan.mjs'
+import { writeReport, stats } from './core/report.mjs'
+import { listBuilds, loadBuild, saveBuild } from './core/build-record.mjs'
+import { COMMON, DIRECTIONS, hardenInput, parseTargets } from './platforms/index.mjs'
+
+const argv = process.argv.slice(2)
+const cmd = argv[0]
+const opt = (k, d) => {
+  const i = argv.indexOf(`--${k}`)
+  return i === -1 ? d : argv[i + 1]
+}
+const positional = argv.slice(1).filter((a, i, all) => !a.startsWith('--') && !(i > 0 && all[i - 1].startsWith('--')))
+const policyFile = opt('policy') || (existsSync(join(SHIELD_DIR, 'policy.project.json')) ? join(SHIELD_DIR, 'policy.project.json') : undefined)
+const policy = loadPolicy(policyFile)
+
+const cli = { opt, flag: (k) => argv.includes(`--${k}`) }
+
+/** 显示架构：公共能力 + 各加固方向（目录、输入、能力） */
+function showDirections() {
+  console.log('\n【公共能力】core/（所有方向共用）')
+  for (const c of COMMON) console.log(`  · ${c.name} —— ${c.dir}\n      ${c.desc}`)
+  console.log('\n【加固方向】platforms/<方向>/（各方向专用实现）')
+  Object.entries(DIRECTIONS).forEach(([id, D], i) => {
+    console.log(`\n  ${i + 1}. ${D.name}（${id}）${D.status === 'ready' ? '' : '  [部分能力规划中]'}  → ${D.dir}`)
+    console.log(`     输入：${D.inputs.join('、')}`)
+    console.log(`     能力：${D.features.join('；')}`)
+    console.log(`     用到公共能力：${D.uses.join('、')}`)
+  })
+  console.log('\n用法：node shield.mjs（菜单选择）｜ node shield.mjs harden <输入...> [--target android,ios,...]')
+}
+
+/** 交互菜单：选加固方向 → 输入安装包 / 工程路径 → 逐个加固 */
+async function startMenu() {
+  const { createInterface } = await import('readline/promises')
+  const rl = createInterface({ input: process.stdin, output: process.stdout })
+  const ids = Object.keys(DIRECTIONS)
+  try {
+    console.log('\n══════ SLB-Shield 加固工具 ══════')
+    ids.forEach((id, i) => console.log(`  ${i + 1}. ${DIRECTIONS[id].name}　（${DIRECTIONS[id].inputs.join('、')}）`))
+    console.log(`  ${ids.length + 1}. 安全组件包（安全键盘 + 白盒 + 国密）`)
+    console.log('  0. 查看架构说明（公共能力 / 各方向目录）')
+    const pick = (await rl.question('\n选择本次加固的方向（可多选，如 1,3）：')).trim()
+    if (pick === '0') return showDirections()
+    const nums = pick.split(/[,，\s]+/).filter(Boolean).map(Number)
+    if (nums.includes(ids.length + 1)) {
+      const out = (await rl.question('安全组件包输出目录 [slb-kit]：')).trim() || 'slb-kit'
+      let t = null
+      try {
+        t = (await import('./platforms/android/apk.mjs')).androidTools()
+      } catch {}
+      ;(await import('./core/kits/kit.mjs')).buildKit({ out: resolve(out), platforms: t ? ['android', 'c', 'harmony', 'ios', 'web'] : ['c', 'harmony', 'ios', 'web'], t })
+      log.ok(`安全组件包已生成 → ${resolve(out)}`)
+    }
+    const targets = nums.filter((n) => n >= 1 && n <= ids.length).map((n) => ids[n - 1])
+    if (!targets.length) return
+    log.step(`本次方向：${targets.map((t) => DIRECTIONS[t].name).join('、')}`)
+    for (;;) {
+      const p = (await rl.question('拖入或输入安装包 / 工程路径（直接回车结束）：')).trim().replace(/^['"]|['"]$/g, '').replace(/\\ /g, ' ')
+      if (!p) break
+      try {
+        const { d, D } = await hardenInput(resolve(p), policy, cli, targets)
+        log.ok(`完成：${D.name} · ${d.mode === 'source' ? '源码工程' : '安装包'}`)
+      } catch (e) {
+        log.bad(e.message)
+      }
+    }
+  } finally {
+    rl.close()
+  }
+}
+
+function printFindings(title, F) {
+  log.step(title)
+  for (const x of F.items) log[x.level === 'error' ? 'bad' : x.level === 'warn' ? 'warn' : 'ok'](x.msg)
+}
+
+function scanTargets(targets) {
+  const pub = publicKeyFor(policy)
+  const t0 = Date.now()
+  let errors = 0
+  let warns = 0
+  const all = []
+  for (const t of targets) {
+    const p = resolve(t)
+    const results = existsSync(join(p, 'out', 'main')) && !existsSync(join(p, 'resources'))
+      ? [{ app: p, F: scanOut(p, policy, (() => { try { return loadBuild() } catch { return null } })()) }]
+      : existsSync(p) && !/\.(exe|dmg|appimage|deb)$/i.test(p)
+        ? [{ app: p, ...scanApp(p, policy, pub) }]
+        : scanInstaller(p, policy, pub)
+    for (const r of results) {
+      printFindings(`复检 ${r.app}${r.platform ? `（${r.platform}）` : ''}`, r.F)
+      errors += r.F.errors.length
+      warns += r.F.items.filter((x) => x.level === 'warn').length
+      all.push(...r.F.items.map((x) => ({ ...x, msg: `[${r.app}] ${x.msg}` })))
+    }
+  }
+  const html = writeReport({ kind: 'scan', version: SHIELD_VERSION, createdAt: new Date().toISOString(), target: targets.join(', '), ok: !errors, errors, warns, ms: Date.now() - t0, findings: all })
+  log.info(`报告：${html}`)
+  console.log(errors ? `\n✖ 复检发现 ${errors} 个错误` : `\n✔ 复检通过（${warns} 个提示）`)
+  return errors
+}
+
+async function restack(id, file) {
+  const { SourceMapConsumer } = (await import('module')).createRequire(join(PROJECT_ROOT, 'package.json'))('source-map-js')
+  const rec = loadBuild(id)
+  if (String(rec.platform || '').startsWith('harmony')) {
+    const text = file ? readFileSync(file, 'utf8') : readFileSync(0, 'utf8')
+    process.stdout.write((await import('./platforms/harmony/restack.mjs')).harmonyRestack(rec, text))
+    return
+  }
+  const mapDir = join(SHIELD_DIR, 'builds', rec.buildId, 'maps')
+  const text = file ? readFileSync(file, 'utf8') : readFileSync(0, 'utf8')
+  const cache = {}
+  const out = text.replace(/((?:out[\\/][\w\\/.-]+\.js)):(\d+):(\d+)/g, (m, f, l, c) => {
+    const key = f.replace(/\\/g, '/').replace(/^.*?(out\/)/, '$1')
+    const mf = join(mapDir, `${key}.map`)
+    if (!existsSync(mf)) return m
+    cache[mf] ??= new SourceMapConsumer(JSON.parse(readFileSync(mf, 'utf8')))
+    const p = cache[mf].originalPositionFor({ line: +l, column: +c - 1 })
+    return p.line ? `${key}:${p.line}:${p.column + 1}${p.name ? ` (${p.name})` : ''}` : m
+  })
+  process.stdout.write(out)
+}
+
+async function channelize(apk, chs, outDir) {
+  const { makeChannels, readChannel } = await import('./platforms/android/channel.mjs')
+  const { dirname, basename } = await import('path')
+  const { mkdirSync } = await import('fs')
+  const dir = resolve(outDir || dirname(apk))
+  mkdirSync(dir, { recursive: true })
+  const t0 = Date.now()
+  const r = makeChannels(apk, chs, join(dir, basename(apk).replace(/\.apk$/i, '') + '-{channel}.apk'))
+  for (const x of r) if (readChannel(readFileSync(x.file))?.channel !== x.channel) throw new Error(`渠道包 ${x.file} 回读校验失败`)
+  log.ok(`多渠道包 ${r.length} 个（${((Date.now() - t0) / 1000).toFixed(1)}s，签名与包内文件不变，Walle / VasDolly 格式）→ ${dir}`)
+  return r
+}
+
+try {
+  switch (cmd) {
+    case 'channel': {
+      const apk = resolve(positional[0] || '')
+      const chs = (await import('./platforms/android/channel.mjs')).parseChannels(opt('channels'))
+      if (!chs.length) {
+        const c = (await import('./platforms/android/channel.mjs')).readChannel(readFileSync(apk))
+        console.log(c ? JSON.stringify(c) : '（没有渠道号）')
+      } else await channelize(apk, chs, opt('out-dir'))
+      break
+    }
+    case 'ndk-obf': {
+      // 安卓 NDK C / C++ 源码混淆（编译前）
+      const src = resolve(positional[0] || '.')
+      const out = resolve(opt('out', src + '-shield'))
+      ;(await import('./platforms/android/ndk.mjs')).obfuscateNative(src, out)
+      break
+    }
+    case 'kit': {
+      const out = resolve(opt('out', 'slb-kit'))
+      const plats = (opt('platforms') || 'android,c,harmony,ios,web').split(',')
+      let t = null
+      if (plats.includes('android')) {
+        try {
+          t = (await import('./platforms/android/apk.mjs')).androidTools()
+        } catch (e) {
+          log.warn(`安卓 SDK 工具不全，跳过安卓组件：${e.message}`)
+        }
+      }
+      const r = (await import('./core/kits/kit.mjs')).buildKit({ out, key: opt('key'), sm4Key: opt('sm4-key'), platforms: plats, t })
+      log.ok(`安全组件包已生成 → ${out}（白盒表 ${r.tables}；密钥 server/wb-key.hex 只放服务端）`)
+      break
+    }
+    case 'prepare':
+      await prepare(resolve(opt('root', PROJECT_ROOT)), policy, { label: opt('label', '') })
+      break
+    case 'harden': {
+      // 统一入口：--target 限定加固方向（android / ios / harmony / web / desktop，可多选）；不给则按输入自动识别
+      const targets = parseTargets(opt('target'))
+      const inputs = positional.length ? positional : [PROJECT_ROOT]
+      for (const raw of inputs) {
+        const input = resolve(raw)
+        const { d, D, result } = await hardenInput(input, policy, cli, targets)
+        log.step(`方向：${D.name} · ${d.mode === 'source' ? '源码工程' : '安装包'} · 实现：${D.dir}`)
+        if (result?.scanOnly) process.exitCode = scanTargets([input]) ? 1 : process.exitCode
+        if (d.platform === 'android' && !d.kind && result?.output) {
+          const chs = (await import('./platforms/android/channel.mjs')).parseChannels(opt('channels') || (policy.android.channels || []).join(','))
+          if (chs.length) await channelize(result.output, chs, opt('out-dir'))
+        }
+      }
+      break
+    }
+    case 'doctor': {
+      // 环境检查：各加固方向需要的外部工具
+      const { checkEnv } = await import('./core/env.mjs')
+      const r = checkEnv()
+      console.log(`\n运行环境：${r.platform}`)
+      for (const [id, x] of Object.entries(r.directions)) {
+        console.log(`  ${x.ok ? (x.partial.length ? '◐' : '✔') : '✖'} ${DIRECTIONS[id].name}${x.missing.length ? `  缺少：${x.missing.join('、')}` : ''}${x.partial.length ? `  部分能力需要：${x.partial.join('、')}` : ''}`)
+      }
+      break
+    }
+    case 'start':
+      await startMenu()
+      break
+    case 'scan':
+      if (!positional.length) throw new Error('用法：shield scan <目录 | 安装包...>')
+      process.exit(scanTargets(positional) ? 1 : 0)
+      break
+    case 'verify-dist': {
+      const dir = resolve(positional[0] || join(PROJECT_ROOT, 'dist'))
+      const files = readdirSync(dir).filter((f) => /\.(exe|dmg|AppImage|deb)$/.test(f) && !/uninstall/i.test(f)).map((f) => join(dir, f))
+      if (!files.length) throw new Error(`${dir} 里没有安装包`)
+      process.exit(scanTargets(files) ? 1 : 0)
+      break
+    }
+    case 'restack':
+      await restack(positional[0], positional[1])
+      break
+    case 'secret': {
+      const [sub, id, name, value] = positional
+      const rec = loadBuild(id)
+      if (sub === 'set') rec.secrets[name] = Buffer.from(value, /^[0-9a-f]+$/i.test(value) && value.length % 2 === 0 ? 'hex' : 'utf8').toString('base64')
+      else if (sub === 'del') delete rec.secrets[name]
+      if (sub !== 'list') saveBuild(rec)
+      console.log(Object.keys(rec.secrets).join('\n') || '（无）')
+      break
+    }
+    case 'builds':
+      for (const b of listBuilds()) console.log(`${b.buildId}  ${b.createdAt}  ${b.app?.name} ${b.app?.version}  平台: ${Object.keys(b.platforms || {}).join(', ') || '-'}`)
+      break
+    case 'stats':
+      console.log(JSON.stringify(stats(), null, 2))
+      break
+    case 'platforms':
+    case 'directions':
+      showDirections()
+      break
+    case 'pin': {
+      const tls = await import('tls')
+      const { createHash } = await import('crypto')
+      const u = new URL(positional[0])
+      const s = tls.connect({ host: u.hostname, port: +u.port || 443, servername: u.hostname }, () => {
+        const c = s.getPeerCertificate()
+        console.log(createHash('sha256').update(c.pubkey).digest('base64'))
+        s.end()
+      })
+      break
+    }
+    case 'gui': {
+      // 本机加固工具：只监听 127.0.0.1、随机端口、一次性令牌；有 Electron 就开独立窗口，否则用浏览器
+      const { randomBytes } = await import('crypto')
+      const { spawn } = await import('child_process')
+      const tok = randomBytes(18).toString('base64url')
+      const srv = await (await import('./server/server.mjs')).start({ port: 0, local: true, token: tok, data: opt('data') || join(SHIELD_DIR, 'server-data', 'local') })
+      const url = `http://127.0.0.1:${srv.address().port}/tool#t=${tok}`
+      let electronBin = null
+      try {
+        electronBin = (await import('module')).createRequire(join(PROJECT_ROOT, 'package.json'))('electron')
+      } catch {}
+      if (typeof electronBin === 'string' && !argv.includes('--browser')) {
+        const child = spawn(electronBin, [join(SHIELD_DIR, 'deploy', 'client', 'main.cjs'), url], { stdio: 'ignore', env: { ...process.env, ELECTRON_RUN_AS_NODE: '' } })
+        child.on('exit', () => process.exit(0))
+      } else {
+        spawn(process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'cmd' : 'xdg-open', process.platform === 'win32' ? ['/c', 'start', '', url] : [url], { stdio: 'ignore', detached: true })
+        console.log(`已在浏览器打开：${url}\n（关闭本窗口即停止加固工具）`)
+      }
+      break
+    }
+    case 'serve':
+      await import('./server/server.mjs').then((m) => m.start({ port: +opt('port', process.env.PORT || 8790), data: opt('data') }))
+      break
+    case undefined:
+      if (process.stdin.isTTY) {
+        await startMenu()
+        break
+      }
+    // 非交互环境：打印用法
+    // falls through
+    default:
+      console.log(readFileSync(new URL(import.meta.url), 'utf8').split('*/')[0].replace(/^#!.*\n\/\*\*?/, '').replace(/^ \* ?/gm, ''))
+  }
+} catch (e) {
+  log.bad(e.message)
+  process.exit(1)
+}

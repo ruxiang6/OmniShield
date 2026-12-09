@@ -1,0 +1,14 @@
+node_modules/
+builds/
+reports/
+server-data/
+.cache/
+keys/
+deploy/client/dist/
+deploy/client/.stage/
+deploy/server/data/
+*.jks
+*.keystore
+*.p12
+*-shield.*
+.DS_Store

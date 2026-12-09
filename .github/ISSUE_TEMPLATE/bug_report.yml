@@ -1,0 +1,19 @@
+name: Bug 反馈
+description: 加固失败、产物运行异常、检测误报等
+labels: [bug]
+body:
+  - type: dropdown
+    id: dir
+    attributes: { label: 加固方向, options: [安卓, iOS, 鸿蒙, H5 / 小程序, 桌面 Electron, Linux ELF, Windows PE, macOS Mach-O, 服务端 / 客户端] }
+    validations: { required: true }
+  - type: textarea
+    id: what
+    attributes: { label: 问题描述与复现步骤, description: 用的命令或操作、输入文件类型（不要上传无权分享的安装包） }
+    validations: { required: true }
+  - type: textarea
+    id: log
+    attributes: { label: 日志 / 报告, description: 加固输出里的 ✖ / ! 行，或报告 HTML 里的错误项；运行崩溃请附 logcat / 崩溃日志片段, render: text }
+  - type: textarea
+    id: env
+    attributes: { label: 环境, description: 系统与架构、Node 版本、`node shield.mjs doctor` 输出、目标设备系统版本, render: text }
+    validations: { required: true }

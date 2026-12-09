@@ -1,0 +1,17 @@
+{
+  "name": "shield-sample",
+  "productName": "ShieldSample",
+  "version": "1.0.0",
+  "description": "SLB-Shield desktop package-mode test sample",
+  "author": { "name": "SLB-Shield", "email": "noreply@example.com" },
+  "main": "main.js",
+  "build": {
+    "appId": "com.slbshield.sample",
+    "electronVersion": "33.4.11",
+    "directories": { "output": "build" },
+    "publish": null,
+    "mac": { "target": "dmg", "identity": null },
+    "win": { "target": "nsis", "signAndEditExecutable": false },
+    "linux": { "target": ["AppImage", "deb"], "executableName": "shieldsample", "category": "Utility" }
+  }
+}

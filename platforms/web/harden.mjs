@@ -1,0 +1,145 @@
+// H5 与微信小程序 JS 加固（征信中心 ★：H5 / 小程序 JS 控制流混淆 + 字符串加密；BK-070 / 071：多态、禁止控制台输出、防调试、域名绑定）
+//   H5：发布目录（含 .html）里的 .js 与页面内联脚本 → 控制流平坦化 + 字符串 RC4 加密 + 伪代码 + 防格式化 + 防调试 + 禁止控制台 + 域名绑定
+//   小程序：目录里有 app.json → .js 用「不动态执行代码」的配置混淆（微信禁止 eval / new Function）；不做防格式化（上传时微信可能再压缩）
+// 第三方库（*.min.js、vendor、node_modules、miniprogram_npm 等）不处理。每次加固随机种子，产物各不相同（多态）。
+import { createRequire } from 'module'
+import { cpSync, existsSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'fs'
+import { basename, join, relative, resolve } from 'path'
+import { randomBytes } from 'crypto'
+import { PROJECT_ROOT, log, posix } from '../../core/util.mjs'
+import { writeReport } from '../../core/report.mjs'
+
+const req = createRequire(join(PROJECT_ROOT, 'package.json'))
+const THIRD = /(^|\/)(node_modules|miniprogram_npm|vendor|vendors|lib|libs|third[-_]?party)(\/|$)|\.min\.js$|(^|\/)(chunk-vendors|jquery|vue(\.runtime)?|react(-dom)?|lodash|echarts|axios|moment)[.\-]/i
+
+function walk(dir, out = []) {
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    const p = join(dir, e.name)
+    if (e.isDirectory()) walk(p, out)
+    else out.push(p)
+  }
+  return out
+}
+
+export function detectWeb(dir) {
+  if (!existsSync(dir) || !statSync(dir).isDirectory()) return null
+  if (existsSync(join(dir, 'app.json')) && (existsSync(join(dir, 'app.js')) || existsSync(join(dir, 'project.config.json')))) return 'miniprogram'
+  if (walk(dir).some((f) => /\.html?$/i.test(f) && !THIRD.test(posix(relative(dir, f))))) return 'h5'
+  return null
+}
+
+function options(kind, P, seed) {
+  const common = {
+    compact: true,
+    seed,
+    renameGlobals: false, // 多文件共享全局变量（H5 多个 <script>、小程序 getApp），不能改全局名
+    identifierNamesGenerator: 'hexadecimal',
+    controlFlowFlattening: true,
+    controlFlowFlatteningThreshold: P.cffThreshold ?? 0.75,
+    deadCodeInjection: true,
+    deadCodeInjectionThreshold: P.deadCodeThreshold ?? 0.3,
+    stringArray: true,
+    stringArrayEncoding: ['rc4'],
+    stringArrayThreshold: 1,
+    stringArrayRotate: true,
+    stringArrayShuffle: true,
+    stringArrayIndexShift: true,
+    stringArrayWrappersCount: 2,
+    stringArrayWrappersType: 'function',
+    splitStrings: true,
+    splitStringsChunkLength: 6,
+    numbersToExpressions: true,
+    transformObjectKeys: true,
+    simplify: true,
+    unicodeEscapeSequence: false,
+    disableConsoleOutput: P.disableConsole !== false,
+    reservedStrings: P.reservedStrings || []
+  }
+  if (kind === 'miniprogram')
+    return { ...common, target: 'browser-no-eval', selfDefending: false, debugProtection: P.debugProtection !== false, debugProtectionInterval: P.debugProtection !== false ? 4000 : 0 }
+  return {
+    ...common,
+    target: 'browser',
+    selfDefending: true,
+    debugProtection: P.debugProtection !== false,
+    debugProtectionInterval: P.debugProtection !== false ? 4000 : 0,
+    ...(P.domains?.length ? { domainLock: P.domains, domainLockRedirectUrl: P.domainRedirect || 'about:blank' } : {})
+  }
+}
+
+const isModule = (code) => /^\s*(import\s*[{*"'\w]|export\s)/m.test(code)
+
+export async function hardenWeb(input, policy, opts = {}) {
+  const t0 = Date.now()
+  input = resolve(input)
+  const kind = detectWeb(input)
+  if (!kind) throw new Error('不是 H5 发布目录（含 .html）或微信小程序目录（含 app.json）')
+  const out = resolve(opts.out || `${input}-shield`)
+  const P = policy.web || {}
+  const O = req('javascript-obfuscator')
+  const seed = randomBytes(4).readUInt32LE(0) || 1
+  log.step(`${kind === 'h5' ? 'H5' : '微信小程序'} JS 加固 ${basename(input)}`)
+  rmSync(out, { recursive: true, force: true })
+  cpSync(input, out, { recursive: true })
+  const opt = options(kind, P, seed)
+  const stats = { files: 0, inline: 0, skipped: 0, before: 0, after: 0 }
+  const skip = [THIRD, ...(P.exclude || []).map((x) => new RegExp(x))]
+  for (const f of walk(out)) {
+    const rel = posix(relative(out, f))
+    if (/\.js$/i.test(f)) {
+      if (skip.some((r) => r.test(rel))) {
+        stats.skipped++
+        continue
+      }
+      const src = readFileSync(f, 'utf8')
+      const code = O.obfuscate(src, { ...opt, ...(isModule(src) ? { sourceType: 'module' } : {}) }).getObfuscatedCode()
+      writeFileSync(f, code)
+      stats.files++
+      stats.before += Buffer.byteLength(src)
+      stats.after += Buffer.byteLength(code)
+    } else if (kind === 'h5' && /\.html?$/i.test(f) && !skip.some((r) => r.test(rel))) {
+      // 页面内联脚本（不含 src、类型为 JS 的 <script>）
+      const html = readFileSync(f, 'utf8')
+      const next = html.replace(/<script(\s[^>]*)?>([\s\S]*?)<\/script>/gi, (m, attrs = '', body) => {
+        if (/\bsrc\s*=/i.test(attrs) || !body.trim()) return m
+        const type = (/\btype\s*=\s*["']?([^"'\s>]+)/i.exec(attrs) || [])[1]
+        if (type && !/^(text\/javascript|application\/javascript|module)$/i.test(type)) return m
+        stats.inline++
+        const code = O.obfuscate(body, { ...opt, ...(type === 'module' ? { sourceType: 'module' } : {}) }).getObfuscatedCode()
+        return `<script${attrs}>${code.replace(/<\/script/gi, '<\\/script')}</script>`
+      })
+      if (next !== html) writeFileSync(f, next)
+    }
+  }
+  // 复检：语法、动态执行（小程序）、体积
+  const acorn = req('acorn')
+  const findings = []
+  let bad = 0
+  for (const f of walk(out).filter((x) => /\.js$/i.test(x) && !skip.some((r) => r.test(posix(relative(out, x)))))) {
+    const code = readFileSync(f, 'utf8')
+    try {
+      acorn.parse(code, { ecmaVersion: 'latest', sourceType: isModule(code) ? 'module' : 'script', allowHashBang: true })
+    } catch (e) {
+      bad++
+      findings.push({ level: 'error', id: 'syntax', msg: `${posix(relative(out, f))}：语法错误 ${e.message}` })
+    }
+  }
+  findings.unshift({ level: 'ok', id: 'js', msg: `混淆 ${stats.files} 个 JS 文件${stats.inline ? `、${stats.inline} 段页面内联脚本` : ''}（第三方库 ${stats.skipped} 个未处理）：控制流平坦化 + 字符串 RC4 加密 + 伪代码 + 表达式改写 + 禁止控制台输出 + 防调试${kind === 'h5' ? ' + 防格式化' : ''}${opt.domainLock ? ` + 域名绑定（${opt.domainLock.join('、')}）` : ''}` })
+  findings.push({ level: 'ok', id: 'poly', msg: `多态：本次随机种子 ${seed}，每次加固产物都不同` })
+  if (kind === 'miniprogram') {
+    const app = JSON.parse(readFileSync(join(out, 'app.json'), 'utf8'))
+    const subRoots = (app.subPackages || app.subpackages || []).map((s) => s.root.replace(/\/$/, ''))
+    const mainSize = walk(out)
+      .filter((f) => !subRoots.some((r) => posix(relative(out, f)).startsWith(r + '/')) && !/project\.(private\.)?config\.json$/.test(f))
+      .reduce((a, f) => a + statSync(f).size, 0)
+    findings.push({ level: mainSize > 2 * 1048576 ? 'error' : 'ok', id: 'size', msg: `主包 ${(mainSize / 1048576).toFixed(2)} MB（微信上限 2 MB）${mainSize > 2 * 1048576 ? '：超限，请把页面拆进分包或调低 web.cffThreshold / deadCodeThreshold' : ''}` })
+    findings.push({ level: 'warn', id: 'upload', msg: '上传时请保持开发者工具里的「代码压缩」「ES6 转 ES5」与加固前一致；加固产物已避开 eval / new Function' })
+    if (mainSize > 2 * 1048576) bad++
+  } else if (!opt.domainLock) findings.push({ level: 'warn', id: 'domain', msg: '没有配置域名绑定（policy.web.domains）：整站被拷到别的域名下仍能运行' })
+  findings.push({ level: 'ok', id: 'size-js', msg: `JS 体积 ${(stats.before / 1024).toFixed(0)} KB → ${(stats.after / 1024).toFixed(0)} KB` })
+  for (const x of findings) log[x.level === 'error' ? 'bad' : x.level === 'warn' ? 'warn' : 'ok'](x.msg)
+  log.info(`报告：${writeReport({ kind: `web-${kind}`, version: '1.0.0', buildId: `web-${seed}`, createdAt: new Date().toISOString(), target: basename(input), ok: !bad, errors: bad, warns: findings.filter((x) => x.level === 'warn').length, ms: Date.now() - t0, findings })}`)
+  if (bad) throw new Error(`加固产物有 ${bad} 个问题`)
+  log.ok(`输出 ${out}，用时 ${((Date.now() - t0) / 1000).toFixed(1)}s`)
+  return { kind, out, stats }
+}

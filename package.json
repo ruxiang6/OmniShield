@@ -1,0 +1,35 @@
+{
+  "name": "omnishield",
+  "version": "1.0.0",
+  "description": "Open-source all-platform app hardening: Android / iOS / HarmonyOS / H5 & mini-programs / desktop (Windows, macOS, Linux)",
+  "type": "module",
+  "bin": {
+    "omnishield": "shield.mjs"
+  },
+  "scripts": {
+    "prepare-app": "node shield.mjs prepare",
+    "serve": "node shield.mjs serve",
+    "test": "node test/web.mjs",
+    "build:client": "node deploy/client/build.mjs",
+    "doctor": "node shield.mjs doctor"
+  },
+  "dependencies": {
+    "@electron/asar": "^3.2.0",
+    "acorn": "^8.12.0",
+    "esbuild": "^0.21.5",
+    "fflate": "^0.8.2",
+    "javascript-obfuscator": "^4.2.2",
+    "magic-string": "^0.30.10",
+    "resedit": "^2.0.0",
+    "source-map-js": "^1.2.0"
+  },
+  "license": "AGPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ruxiang6/OmniShield.git"
+  },
+  "devDependencies": {
+    "electron": "33.4.11",
+    "electron-builder": "^26.0.0"
+  }
+}

@@ -1,0 +1,16 @@
+# HTTPS 反向代理示例（nginx）：把 shield.example.com 换成你的域名，证书路径换成你的证书
+server {
+    listen 443 ssl http2;
+    server_name shield.example.com;
+    ssl_certificate     /etc/ssl/shield/fullchain.pem;
+    ssl_certificate_key /etc/ssl/shield/privkey.pem;
+    client_max_body_size 2g;          # 允许上传大安装包
+    proxy_read_timeout 900s;          # 大包加固可能需要几分钟
+    location / {
+        proxy_pass http://127.0.0.1:8790;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+    }
+}
+server { listen 80; server_name shield.example.com; return 301 https://$host$request_uri; }

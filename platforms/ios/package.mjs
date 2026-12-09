@@ -1,0 +1,117 @@
+// iOS 安装包加固（IPA / .app，免源码）：
+//   解包 → 把运行时防护（字符串加密 + 平坦化后的 Objective-C）编成动态库 → 在主程序 Mach-O 头部空隙里加一条 LC_LOAD_DYLIB
+//   → 动态库放进 Frameworks → 重新签名（指定证书或 ad-hoc）→ 打回 IPA。
+// App Store 下载的（FairPlay 加密）IPA 无法处理：需要开发 / 企业 / Ad Hoc 导出的未加密包。
+import { execFileSync } from 'child_process'
+import { closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, writeFileSync } from 'fs'
+import { tmpdir } from 'os'
+import { basename, dirname, join, resolve } from 'path'
+import { createHash, randomBytes } from 'crypto'
+import { log } from '../../core/util.mjs'
+import { writeReport } from '../../core/report.mjs'
+import { saveBuild } from '../../core/build-record.mjs'
+import { objcGuard } from './guard.mjs'
+import { transformFile } from '../../core/c-obfuscate/transform.mjs'
+
+import { slices, textHash, isMachO, integrityManifest, addLoadDylib } from '../../core/macho.mjs'
+
+const plist = (f) => JSON.parse(execFileSync('plutil', ['-convert', 'json', '-o', '-', f], { encoding: 'utf8' }))
+
+export async function hardenIosPackage(input, policy, opts = {}) {
+  const t0 = Date.now()
+  input = resolve(input)
+  const isIpa = /\.ipa$/i.test(input)
+  const out = resolve(opts.out || input.replace(/(\.ipa|\.app)$/i, '-shield$1'))
+  const work = mkdtempSync(join(tmpdir(), 'shield-ipa-'))
+  const buildId = `${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${randomBytes(4).toString('hex')}`
+  const findings = []
+  try {
+    log.step(`iOS 安装包加固 ${basename(input)}  build=${buildId}`)
+    let app
+    if (isIpa) {
+      execFileSync('ditto', ['-x', '-k', input, work])
+      const payload = join(work, 'Payload')
+      const name = existsSync(payload) && readdirSync(payload).find((f) => f.endsWith('.app'))
+      if (!name) throw new Error('IPA 里没有 Payload/*.app')
+      app = join(payload, name)
+    } else {
+      app = join(work, basename(input))
+      cpSync(input, app, { recursive: true, verbatimSymlinks: true })
+    }
+    const info = plist(join(app, 'Info.plist'))
+    const exe = join(app, info.CFBundleExecutable)
+    const bin = readFileSync(exe)
+    const sls = slices(bin)
+    if (sls.some((s) => s.encrypted)) throw new Error('这是 App Store 加密过的 IPA（FairPlay），无法加固：请提供开发 / 企业 / Ad Hoc 导出的未加密包')
+    log.ok(`${info.CFBundleIdentifier}  ${info.CFBundleShortVersionString || ''}  切片：${sls.map((s) => `${s.arch}/${s.platform}`).join('、')}`)
+
+    // 1. 运行时防护 → 字符串加密 + 平坦化 → 按切片编译动态库
+    const libName = `lib${randomBytes(4).toString('hex')}.dylib`
+    const integrity = policy.ios?.detections?.integrity?.action !== 'ignore' ? integrityManifest(app, info.CFBundleExecutable, bin, sls) : null
+    if (integrity) integrity.skip.push(`Frameworks/${libName}`)
+    const src = transformFile(objcGuard(policy, buildId, { integrity }), 'objc', { strings: new Set(), noCff: new Set(), noAll: new Set() }, {})
+    const srcFile = join(work, 'guard.m')
+    writeFileSync(srcFile, src.code)
+    const parts = []
+    for (const s of sls) {
+      const sim = s.platform === 'ios-simulator'
+      const sdk = s.platform === 'macos' ? 'macosx' : sim ? 'iphonesimulator' : 'iphoneos'
+      const target = s.platform === 'macos' ? `${s.arch}-apple-macos${s.minos}` : `${s.arch}-apple-ios${s.minos}${sim ? '-simulator' : ''}`
+      const o = join(work, `${libName}.${s.arch}`)
+      execFileSync('xcrun', ['--sdk', sdk, 'clang', '-target', target, '-fobjc-arc', '-O2', '-w', '-dynamiclib', '-fvisibility=hidden', '-framework', 'Foundation', s.platform === 'macos' ? '-framework' : '-framework', s.platform === 'macos' ? 'AppKit' : 'UIKit', '-install_name', `@executable_path/Frameworks/${libName}`, srcFile, '-o', o], { stdio: ['ignore', 'pipe', 'pipe'] })
+      execFileSync('xcrun', ['strip', '-x', o])
+      parts.push(o)
+    }
+    mkdirSync(join(app, 'Frameworks'), { recursive: true })
+    const lib = join(app, 'Frameworks', libName)
+    if (parts.length > 1) execFileSync('xcrun', ['lipo', '-create', ...parts, '-output', lib])
+    else writeFileSync(lib, readFileSync(parts[0]))
+    if (integrity) findings.push({ level: 'ok', id: 'integrity', msg: `完整性清单：主程序代码段 ${Object.keys(integrity.text).length} 个架构 + 资源文件 ${Object.keys(integrity.files).length} 个（清单随防护库一起加密）；代码被打补丁、资源被替换 / 删除 / 加入即按 integrity 处置` })
+    findings.push({ level: 'ok', id: 'guard', msg: `运行时防护动态库 ${libName}：字符串加密 ${src.stats.strings} 处，平坦化 ${src.stats.cff} 段，虚假控制流 ${src.stats.op} 处` })
+
+    // 2. 主程序注入 LC_LOAD_DYLIB
+    for (const s of sls) addLoadDylib(bin, s, `@executable_path/Frameworks/${libName}`)
+    writeFileSync(exe, bin)
+    findings.push({ level: 'ok', id: 'inject', msg: `主程序 ${info.CFBundleExecutable} 已加载防护库（${sls.length} 个切片）` })
+
+    // 3. 重新签名：先签嵌套代码，再签整个 App（保留原有 entitlements）
+    const identity = opts.identity || '-'
+    let ent = null
+    try {
+      const e = execFileSync('codesign', ['-d', '--entitlements', ':-', app], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+      if (e.trim().startsWith('<?xml')) {
+        ent = join(work, 'ent.plist')
+        writeFileSync(ent, e)
+      }
+    } catch {}
+    const fw = join(app, 'Frameworks')
+    for (const f of readdirSync(fw)) execFileSync('codesign', ['-f', '-s', identity, join(fw, f)], { stdio: 'pipe' })
+    execFileSync('codesign', ['-f', '-s', identity, ...(ent && identity !== '-' ? ['--entitlements', ent] : []), app], { stdio: 'pipe' })
+    execFileSync('codesign', ['--verify', '--deep', app], { stdio: 'pipe' })
+    findings.push({ level: identity === '-' ? 'warn' : 'ok', id: 'sign', msg: identity === '-' ? 'ad-hoc 签名（只能装模拟器 / 自测；正式分发请在 --identity 指定证书，描述文件沿用包内原有的）' : `已用「${identity}」重新签名` })
+
+    // 4. 扫描：主程序里的明文敏感信息、编译安全选项
+    const strs = execFileSync('strings', ['-', exe], { encoding: 'utf8', maxBuffer: 64 << 20 })
+    const secretRe = (policy.scan.secretPatterns || []).map((p) => new RegExp(p))
+    const risky = strs.split('\n').filter((l) => secretRe.some((r) => r.test(l)) || /^http:\/\/(?!localhost|127\.)/.test(l)).slice(0, 10)
+    for (const r of risky) findings.push({ level: 'warn', id: 'strings', msg: `主程序明文：${r.slice(0, 80)}（安装包模式无法改写业务代码字符串，建议用源码模式加固）` })
+    const hv = execFileSync('otool', ['-hv', exe], { encoding: 'utf8' })
+    findings.push({ level: /PIE/.test(hv) ? 'ok' : 'warn', id: 'pie', msg: /PIE/.test(hv) ? 'PIE（地址随机化）已开启' : '主程序未开启 PIE' })
+
+    // 5. 输出
+    rmSync(out, { recursive: true, force: true })
+    if (isIpa) {
+      execFileSync('zip', ['-qry', out, 'Payload'], { cwd: work })
+    } else cpSync(app, out, { recursive: true, verbatimSymlinks: true })
+    const rec = { buildId, platform: 'ios-package', createdAt: new Date().toISOString(), app: { name: info.CFBundleIdentifier, version: info.CFBundleShortVersionString }, output: out, guardLib: libName, expect: {}, secrets: {}, platforms: {} }
+    saveBuild(rec)
+    for (const x of findings) log[x.level === 'warn' ? 'warn' : 'ok'](x.msg)
+    log.info(`报告：${writeReport({ kind: 'ios-package', version: '1.0.0', buildId, createdAt: rec.createdAt, target: info.CFBundleIdentifier, ok: true, errors: 0, warns: findings.filter((x) => x.level === 'warn').length, ms: Date.now() - t0, findings })}`)
+    log.ok(`输出 ${out}，用时 ${((Date.now() - t0) / 1000).toFixed(1)}s`)
+    return rec
+  } finally {
+    rmSync(work, { recursive: true, force: true })
+  }
+}
+
+export const _test = { slices, addLoadDylib, statSync, dirname }

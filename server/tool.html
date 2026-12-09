@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SLB-Shield 加固工具</title>
+<style>
+:root{--bg:#f5f6f8;--panel:#fff;--fg:#1c2230;--mut:#6b7280;--line:#e3e6eb;--acc:#2563eb;--accbg:#eef3ff;--ok:#16803c;--warn:#b45309;--err:#c0262d;--drop:#f9fbff}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1115;--panel:#171b22;--fg:#e6e8ec;--mut:#9aa1ad;--line:#2a303b;--acc:#6ea0ff;--accbg:#1a2438;--ok:#4ade80;--warn:#fbbf24;--err:#f87171;--drop:#141a24}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
+header{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:12px 16px;background:var(--panel);border-bottom:1px solid var(--line)}
+header b{font-size:16px}
+.badge{font-size:12px;padding:1px 8px;border-radius:10px;border:1px solid var(--line);color:var(--mut)}
+main{max-width:860px;margin:0 auto;padding:16px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:14px}
+#drop{border:2px dashed var(--line);border-radius:12px;background:var(--drop);padding:36px 16px;text-align:center;cursor:pointer;transition:.15s}
+#drop.over{border-color:var(--acc);background:var(--accbg)}
+#drop .big{font-size:18px;font-weight:600;margin-bottom:6px}
+.mut{color:var(--mut)}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:8px 0}
+label{display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--mut);min-width:180px;flex:1}
+input,select{font:inherit;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:7px 9px;max-width:100%}
+button{font:inherit;border:0;border-radius:8px;padding:9px 18px;cursor:pointer}
+.primary{background:var(--acc);color:#fff}
+.primary:disabled{opacity:.5;cursor:default}
+.ghost{background:none;border:1px solid var(--line);color:var(--fg)}
+.kind{display:inline-flex;align-items:center;gap:6px;font-weight:600}
+.bar{height:6px;background:var(--line);border-radius:3px;overflow:hidden;margin:8px 0}
+.bar i{display:block;height:100%;width:0;background:var(--acc);transition:width .2s}
+pre{white-space:pre-wrap;word-break:break-all;font:12px/1.5 ui-monospace,Menlo,Consolas,monospace;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px;max-height:340px;overflow:auto;margin:0}
+.ok{color:var(--ok)}.err{color:var(--err)}.warn{color:var(--warn)}
+table{width:100%;border-collapse:collapse;font-size:13px}td,th{text-align:left;padding:6px;border-bottom:1px solid var(--line);vertical-align:top;word-break:break-all}
+.hide{display:none}
+.dirs{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px;margin-top:8px}
+.dir{border:1px solid var(--line);border-radius:10px;padding:8px 10px;cursor:pointer;user-select:none;background:var(--bg)}
+.dir.on{border-color:var(--acc);background:var(--accbg)}
+.dir.off{opacity:.55;cursor:not-allowed}
+.dir b{display:block;font-size:14px}.dir span{font-size:12px;color:var(--mut)}
+details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
+a{color:var(--acc)}
+</style>
+</head>
+<body>
+<header>
+  <b>SLB-Shield 加固工具</b><span class="badge" id="mode">…</span>
+  <span style="flex:1"></span>
+  <span id="auth" class="hide row" style="margin:0"><input id="tok" type="password" placeholder="管理员令牌" style="width:200px"><button class="ghost" id="login">连接</button></span>
+  <a href="/console" target="_blank" class="mut" style="font-size:13px">控制台</a>
+</header>
+<main>
+  <div class="card">
+    <div class="row" style="margin:0"><b>第一步：选择本次加固的方向</b><span class="mut" style="font-size:12px">（可多选；拖进来的文件必须属于所选方向）</span></div>
+    <div class="dirs" id="dirs"></div>
+    <details><summary>查看架构：公共能力与各方向的实现目录</summary><div id="arch" class="mut" style="font-size:12px;margin-top:6px"></div></details>
+  </div>
+  <div class="card">
+    <div class="row" style="margin:0 0 8px"><b>第二步：拖入安装包或工程</b></div>
+    <div id="drop">
+      <div class="big">把安装包或工程拖到这里</div>
+      <div class="mut">安装包：.apk　.aab　.ipa　.hap　SDK：.aar　.jar　　工程 zip：Xcode / 鸿蒙 / Electron（含 out/）/ H5 发布目录 / 微信小程序</div>
+      <div class="mut" style="margin-top:6px">也可以点击选择文件</div>
+      <input type="file" id="file" class="hide">
+    </div>
+  </div>
+
+  <div class="card hide" id="opts">
+    <div class="row"><span class="kind" id="kind"></span><span class="mut" id="fname"></span></div>
+    <div class="row">
+      <label>加固强度
+        <select id="preset">
+          <option value="standard">标准（Root / 模拟器 / 虚拟机 / 代理只上报，正常用户零误报）</option>
+          <option value="strict">金融严格（Root / 越狱 / 模拟器 / 虚拟机 / 多开 / 代理一律阻断）</option>
+        </select>
+      </label>
+    </div>
+    <div id="opt-android" class="hide">
+      <div class="mut">签名证书（不填用测试证书，只能自测，正式发布请用自己的证书）</div>
+      <div class="row">
+        <label>证书文件（.jks / .keystore）<input type="file" id="ks"></label>
+        <label>证书口令<input id="ksPass" type="password"></label>
+      </div>
+      <div class="row">
+        <label>别名<input id="ksAlias"></label>
+        <label>密钥口令（与证书口令相同可不填）<input id="keyPass" type="password"></label>
+      </div>
+      <div class="row"><label>代码虚拟化（可选，核心算法所在的类或方法：类全名、类全名#方法名、包名.*；虚拟化后执行变慢，不要选高频方法）<input id="vmp" placeholder="com.bank.app.crypto.*, com.bank.app.Sign#calc"></label></div>
+      <div class="row"><label>多渠道（可选，逗号或空格分隔；写入签名块，兼容 Walle / VasDolly，结果打包成 zip）<input id="channels" placeholder="huawei, xiaomi, oppo, vivo, 应用宝"></label></div>
+    </div>
+    <div id="opt-ios" class="hide">
+      <div class="row"><label>签名身份（钥匙串里的证书名，不填为 ad-hoc 签名，仅模拟器 / 自测）<input id="identity" placeholder="Apple Distribution: XXX (TEAMID)"></label></div>
+    </div>
+    <div id="note" class="mut" style="font-size:13px"></div>
+    <div class="row" style="margin-top:12px"><button class="primary" id="go">开始加固</button><button class="ghost" id="reset">换一个文件</button></div>
+  </div>
+
+  <div class="card hide" id="run">
+    <div class="row" style="margin:0"><b id="status">上传中…</b><span style="flex:1"></span><span class="mut" id="elapsed"></span></div>
+    <div class="bar"><i id="prog"></i></div>
+    <pre id="log"></pre>
+    <div class="row hide" id="done" style="margin-top:12px">
+      <a class="primary" id="dl" style="text-decoration:none;padding:9px 18px;border-radius:8px;color:#fff;background:var(--acc)" download>下载加固包</a>
+      <button class="ghost hide" id="reveal">在文件夹中显示</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="margin:0"><b>最近任务</b><span style="flex:1"></span><button class="ghost" id="refresh" style="padding:4px 12px">刷新</button></div>
+    <div id="hist" class="mut">—</div>
+  </div>
+</main>
+<script>
+const $ = (s) => document.querySelector(s)
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c])
+let token = ''
+let local = false
+let file = null
+try { token = new URLSearchParams(location.hash.slice(1)).get('t') || sessionStorage.getItem('shield-token') || '' } catch {}
+if (token) try { sessionStorage.setItem('shield-token', token); history.replaceState(null, '', location.pathname) } catch {}
+const H = () => ({ authorization: 'Bearer ' + token })
+
+// 加固方向（来自服务端 platforms/index.mjs）
+let DIRS = []
+const sel = new Set()
+function renderDirs() {
+  $('#dirs').innerHTML = DIRS.map((d) => {
+    const off = d.env && !d.env.ok
+    const tip = off ? `本机缺少：${d.env.missing.join('、')}` : d.env && d.env.partial.length ? `部分能力需要：${d.env.partial.join('、')}` : ''
+    return `<div class="dir${sel.has(d.id) ? ' on' : ''}${off ? ' off' : ''}" data-id="${d.id}" title="${esc(tip)}"><b>${esc(d.name)}</b><span>${esc(d.inputs.join('、'))}</span>${tip ? `<span class="${off ? 'err' : 'warn'}" style="display:block">${esc(tip)}</span>` : ''}</div>`
+  }).join('')
+  $('#dirs').querySelectorAll('.dir:not(.off)').forEach((el) => (el.onclick = () => { sel.has(el.dataset.id) ? sel.delete(el.dataset.id) : sel.add(el.dataset.id); try { localStorage.setItem('shield-dirs', [...sel].join(',')) } catch {} renderDirs(); if (file) choose(file) }))
+}
+async function loadDirs() {
+  try {
+    const r = await api('/api/admin/directions')
+    DIRS = r.directions
+    try { for (const x of (localStorage.getItem('shield-dirs') || '').split(',').filter(Boolean)) sel.add(x) } catch {}
+    renderDirs()
+    $('#arch').innerHTML = `<div><b>公共能力（core/，所有方向共用）</b></div>${r.common.map((c) => `<div>· ${esc(c.name)} — <code>${esc(c.dir)}</code>：${esc(c.desc)}</div>`).join('')}<div style="margin-top:6px"><b>各方向专用实现（platforms/）</b></div>${DIRS.map((d) => `<div>· ${esc(d.name)} — <code>${esc(d.dir)}</code>：${esc(d.features.join('；'))}</div>`).join('')}`
+  } catch (e) { $('#dirs').textContent = e.message }
+}
+const KINDS = [
+  [/\.apk$/i, 'android', '安卓 APK', 'DEX 字符串加密 → DEX 整体加壳（密钥绑定签名证书）→ SO 加壳 → 运行时防护 → 重签名'],
+  [/\.aab$/i, 'android', '安卓 AAB', 'bundletool 转 universal APK 按 APK 流程加固 → 壳 DEX / 加密载荷 / 原生核心搬回 AAB → 改写 proto 清单 → jarsigner 签名 → validate + build-apks 复检'],
+  [/\.(aar|jar)$/i, 'sdk', '安卓 SDK', '公开 API 原样保留 → 内部类 / 成员改名 → 字符串加密 → 删除日志 → API 逐条比对 + 转 DEX 复检，宿主 App 不用改代码'],
+  [/\.ipa$/i, 'ios', 'iOS IPA', '注入运行时防护（调试 / 注入 / 越狱 / fishhook / 方法交换 / 代理）→ 重签名'],
+  [/\.(exe|dmg|appimage|deb)$/i, 'desktop', '桌面安装包', 'Electron 应用：解包 → 加壳 + 原生核心 → 封装签名清单 → 重新打成同格式安装包'],
+  [/\.(hap|hsp)$/i, 'harmony', '鸿蒙 HAP / HSP', '华为规则禁止改写已编译的 .abc：安装包模式做安全检测（调试开关 / 签名 / 明文字符串与密钥 / 敏感权限 / 原生库编译选项）出报告；要加固请上传鸿蒙工程 zip 走源码模式'],
+  [/\.zip$/i, 'project', '工程 zip', '自动识别 Xcode / 鸿蒙 / Electron 工程、H5 发布目录、微信小程序，做源码级加固，输出加固后的工程']
+]
+function detect(n) { return KINDS.find(([re]) => re.test(n)) }
+const kindDir = (k) => (k === 'sdk' ? 'android' : k)
+
+async function api(p, opt = {}) {
+  const r = await fetch(p, { ...opt, headers: { ...H(), ...(opt.headers || {}) } })
+  if (r.status === 401) { $('#auth').classList.remove('hide'); throw new Error('需要管理员令牌') }
+  const t = r.headers.get('content-type') || ''
+  return t.includes('json') ? r.json() : r.text()
+}
+function upload(url, blob, onp) {
+  return new Promise((resolve, reject) => {
+    const x = new XMLHttpRequest()
+    x.open('POST', url)
+    x.setRequestHeader('authorization', 'Bearer ' + token)
+    x.setRequestHeader('content-type', 'application/octet-stream')
+    x.upload.onprogress = (e) => e.lengthComputable && onp && onp(e.loaded / e.total)
+    x.onload = () => (x.status === 200 ? resolve(JSON.parse(x.responseText)) : reject(new Error(x.status === 401 ? '需要管理员令牌' : x.responseText)))
+    x.onerror = () => reject(new Error('上传失败'))
+    x.send(blob)
+  })
+}
+
+function choose(f) {
+  file = f
+  const k = detect(f.name)
+  $('#opts').classList.remove('hide')
+  $('#run').classList.add('hide')
+  $('#fname').textContent = `${f.name}（${(f.size / 1048576).toFixed(1)} MB）`
+  $('#kind').textContent = k ? k[2] : '不支持的文件'
+  $('#note').textContent = k ? k[3] : '支持 .apk .ipa .aar .jar .exe .dmg .AppImage .deb 或工程 zip'
+  $('#opt-android').classList.toggle('hide', !k || k[1] !== 'android')
+  $('#opt-ios').classList.toggle('hide', !k || k[1] !== 'ios')
+  const wrong = k && sel.size && k[1] !== 'project' && !sel.has(kindDir(k[1]))
+  if (wrong) $('#note').innerHTML = `<span class="err">这个文件属于「${esc((DIRS.find((d) => d.id === kindDir(k[1])) || {}).name || k[2])}」，不在本次选择的加固方向里。请先在第一步勾选该方向。</span>`
+  $('#go').disabled = !k || !sel.size || wrong || /\.(aab|hap)$/i.test(f.name)
+  if (k && !sel.size) $('#note').innerHTML = '<span class="warn">请先在第一步选择加固方向</span>'
+}
+const drop = $('#drop')
+drop.onclick = () => $('#file').click()
+$('#file').onchange = (e) => e.target.files[0] && choose(e.target.files[0])
+drop.ondragover = (e) => (e.preventDefault(), drop.classList.add('over'))
+drop.ondragleave = () => drop.classList.remove('over')
+drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove('over'); e.dataTransfer.files[0] && choose(e.dataTransfer.files[0]) }
+$('#reset').onclick = () => { file = null; $('#opts').classList.add('hide'); $('#file').value = '' }
+
+let timer = null
+$('#go').onclick = async () => {
+  if (!file) return
+  $('#go').disabled = true
+  $('#run').classList.remove('hide')
+  $('#done').classList.add('hide')
+  $('#log').textContent = ''
+  $('#status').textContent = '上传中…'
+  $('#status').className = ''
+  const t0 = Date.now()
+  try {
+    const q = new URLSearchParams({ name: file.name, preset: $('#preset').value, target: [...sel].join(',') })
+    const ks = $('#ks').files[0]
+    if (ks && !$('#opt-android').classList.contains('hide')) {
+      const r = await upload(`/api/admin/uploads?name=${encodeURIComponent(ks.name)}`, ks)
+      q.set('ks', r.ref); q.set('ksPass', $('#ksPass').value); q.set('ksAlias', $('#ksAlias').value); q.set('keyPass', $('#keyPass').value)
+    }
+    if ($('#identity').value.trim() && !$('#opt-ios').classList.contains('hide')) q.set('identity', $('#identity').value.trim())
+    if ($('#channels').value.trim() && !$('#opt-android').classList.contains('hide')) q.set('channels', $('#channels').value.trim())
+    if ($('#vmp').value.trim() && !$('#opt-android').classList.contains('hide')) q.set('vmp', $('#vmp').value.trim())
+    const { id } = await upload(`/api/admin/jobs/auto?${q}`, file, (p) => ($('#prog').style.width = (p * 30).toFixed(0) + '%'))
+    $('#status').textContent = '加固中…'
+    let pct = 30
+    clearInterval(timer)
+    timer = setInterval(async () => {
+      $('#elapsed').textContent = `${((Date.now() - t0) / 1000).toFixed(0)} 秒`
+      pct = Math.min(95, pct + 1)
+      $('#prog').style.width = pct + '%'
+      const [j, log] = await Promise.all([api(`/api/admin/jobs/${id}`), api(`/api/admin/jobs/${id}/log`)])
+      const pre = $('#log')
+      const atEnd = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 8
+      pre.textContent = log
+      if (atEnd) pre.scrollTop = pre.scrollHeight
+      if (j.state === 'running') return
+      clearInterval(timer)
+      $('#prog').style.width = '100%'
+      $('#go').disabled = false
+      if (j.state === 'done') {
+        $('#status').textContent = '✔ 加固完成'
+        $('#status').className = 'ok'
+        $('#done').classList.remove('hide')
+        $('#dl').textContent = `下载 ${j.result || '结果'}`
+        $('#dl').onclick = (e) => { e.preventDefault(); download(id, j.result) }
+        $('#reveal').classList.toggle('hide', !local)
+        $('#reveal').onclick = () => api(`/api/admin/jobs/${id}/reveal`)
+      } else {
+        $('#status').textContent = '✖ 加固失败（见日志）'
+        $('#status').className = 'err'
+      }
+      hist()
+    }, 1000)
+  } catch (e) {
+    $('#status').textContent = '✖ ' + e.message
+    $('#status').className = 'err'
+    $('#go').disabled = false
+  }
+}
+async function download(id, name) {
+  const r = await fetch(`/api/admin/jobs/${id}/result`, { headers: H() })
+  const a = document.createElement('a')
+  a.href = URL.createObjectURL(await r.blob())
+  a.download = name || `hardened-${id}`
+  a.click()
+}
+async function hist() {
+  try {
+    const list = (await api('/api/admin/jobs')).filter((j) => j.kind === 'auto').slice(0, 12)
+    $('#hist').innerHTML = list.length
+      ? `<table><tr><th>时间</th><th>文件</th><th>强度</th><th>状态</th><th></th></tr>${list.map((j) => `<tr><td>${esc(j.createdAt.replace('T', ' ').slice(0, 19))}</td><td>${esc(j.name)}</td><td>${j.preset === 'strict' ? '金融严格' : '标准'}</td><td class="${j.state === 'done' ? 'ok' : j.state === 'failed' ? 'err' : 'warn'}">${{ done: '完成', failed: '失败', running: '进行中' }[j.state]}</td><td>${j.state === 'done' && j.result ? `<a href="#" data-id="${j.id}" data-n="${esc(j.result)}">下载</a>` : ''}</td></tr>`).join('')}</table>`
+      : '还没有任务'
+    $('#hist').querySelectorAll('a[data-id]').forEach((a) => (a.onclick = (e) => { e.preventDefault(); download(a.dataset.id, a.dataset.n) }))
+  } catch (e) { $('#hist').textContent = e.message }
+}
+$('#refresh').onclick = hist
+$('#login').onclick = () => { token = $('#tok').value.trim(); try { sessionStorage.setItem('shield-token', token) } catch {} $('#auth').classList.add('hide'); hist(); loadDirs() }
+fetch('/api/mode').then((r) => r.json()).then((m) => { local = m.local; $('#mode').textContent = m.local ? '本机' : '服务器'; if (!token && !m.local) $('#auth').classList.remove('hide'); hist(); loadDirs() })
+</script>
+</body>
+</html>

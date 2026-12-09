@@ -1,0 +1,536 @@
+// 安卓 APK 加固（安装包模式）：
+//   apktool 解包（保留 DEX 原样）→ 扫描原 DEX 敏感字符串 → 生成随机包名的壳（字符串加密 + R8 混淆）
+//   → 业务 DEX 整体 AES-256-GCM 加密（密钥绑定签名证书）→ 改清单（壳 Application / 组件工厂 / 关调试 / 关备份）
+//   → 回包 → zipalign → apksigner 用客户证书签名 → 校验 → 构建记录 + 报告
+import { execFileSync } from 'child_process'
+import zlib from 'zlib'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, copyFileSync, statSync } from 'fs'
+import { tmpdir } from 'os'
+import { basename, dirname, join } from 'path'
+import { fileURLToPath } from 'url'
+import { SHIELD_DIR, aesGcmEncrypt, hkdf, log, rand, sha256, sha256Buf, ensureDir } from '../../core/util.mjs'
+import { buildDir, saveBuild } from '../../core/build-record.mjs'
+import { writeReport } from '../../core/report.mjs'
+import { Findings } from '../desktop/scan.mjs'
+import { dexStrings } from './dex.mjs'
+import { encryptDexStrings } from './strings.mjs'
+import { ABIS, buildAndroidNative, nativeAvailable } from './native.mjs'
+import { makePerm } from './vmp.mjs'
+import { extractAll } from './extract.mjs'
+import { zipAdd, zipList, which as whichCmd } from '../../core/cli.mjs'
+
+const HERE = dirname(fileURLToPath(import.meta.url))
+const SDK_CANDIDATES = [process.env.ANDROID_HOME, process.env.ANDROID_SDK_ROOT, '/opt/homebrew/share/android-commandlinetools', join(process.env.HOME || '', 'Library/Android/sdk')].filter(Boolean)
+
+export function androidTools() {
+  const sdk = SDK_CANDIDATES.find((d) => existsSync(join(d, 'build-tools')))
+  if (!sdk) throw new Error('找不到 Android SDK（设置 ANDROID_HOME）')
+  const ver = (d) => d.split('.').map((x) => x.padStart(4, '0')).join('.')
+  const bt = join(sdk, 'build-tools', readdirSync(join(sdk, 'build-tools')).sort((a, b) => ver(b).localeCompare(ver(a)))[0])
+  const plats = readdirSync(join(sdk, 'platforms')).filter((p) => existsSync(join(sdk, 'platforms', p, 'android.jar')))
+  const plat = plats.sort((a, b) => +b.replace(/\D/g, '') - +a.replace(/\D/g, ''))[0]
+  const which = (c) => {
+    try {
+      return whichCmd(c)
+    } catch {
+      return null
+    }
+  }
+  const t = {
+    sdk,
+    androidJar: join(sdk, 'platforms', plat, 'android.jar'),
+    d8jar: join(bt, 'lib', 'd8.jar'),
+    apksigner: join(bt, 'apksigner'),
+    zipalign: join(bt, 'zipalign'),
+    apktool: which('apktool'),
+    javac: which('javac'),
+    keytool: which('keytool'),
+    java: which('java')
+  }
+  for (const [k, v] of Object.entries(t)) if (!v || !existsSync(v)) throw new Error(`缺少工具：${k}（${v || '未找到'}）`)
+  return t
+}
+
+const run = (cmd, args, opts = {}) => execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 << 20, ...opts })
+
+// ── 签名证书 ─────────────────────────────────────
+export function testKeystore(t) {
+  const ks = join(SHIELD_DIR, 'keys', 'android-test.jks')
+  if (!existsSync(ks)) {
+    ensureDir(dirname(ks))
+    run(t.keytool, ['-genkeypair', '-keystore', ks, '-storepass', 'shield-test', '-keypass', 'shield-test', '-alias', 'shield', '-keyalg', 'RSA', '-keysize', '2048', '-validity', '10000', '-dname', 'CN=SLB-Shield Test'])
+  }
+  return { ks, storePass: 'shield-test', alias: 'shield', keyPass: 'shield-test', test: true }
+}
+
+function certDer(t, k) {
+  return execFileSync(t.keytool, ['-exportcert', '-keystore', k.ks, '-storepass', k.storePass, '-alias', k.alias])
+}
+
+// ── 清单 ─────────────────────────────────────────
+function attr(tag, name) {
+  const m = new RegExp(`\\s${name.replace(':', '\\:')}="([^"]*)"`).exec(tag)
+  return m ? m[1] : null
+}
+function setAttr(tag, name, value) {
+  const re = new RegExp(`\\s${name.replace(':', '\\:')}="[^"]*"`)
+  if (value === null) return tag.replace(re, '')
+  if (re.test(tag)) return tag.replace(re, ` ${name}="${value}"`)
+  return tag.replace(/^<application/, `<application ${name}="${value}"`)
+}
+const fqcn = (pkg, n) => (!n ? '' : n.startsWith('.') ? pkg + n : n.includes('.') ? n : `${pkg}.${n}`)
+
+// ── 壳源码生成：随机包名、随机种子、字符串加密 ─────────────────────
+function javaUnescape(s) {
+  return s.replace(/\\(u[0-9a-fA-F]{4}|.)/g, (m, c) => (c[0] === 'u' ? String.fromCharCode(parseInt(c.slice(1), 16)) : { n: '\n', t: '\t', r: '\r', '"': '"', "'": "'", '\\': '\\', 0: '\0' }[c] ?? c))
+}
+function encodeStr(s, seed) {
+  const b = Buffer.from(s, 'utf8')
+  for (let i = 0; i < b.length; i++) b[i] ^= seed[(i * 7 + 3) % seed.length]
+  return b.toString('base64')
+}
+function genStub(dir, ctx) {
+  for (const f of readdirSync(join(HERE, 'stub')).filter((x) => x.endsWith('.java'))) {
+    let src = readFileSync(join(HERE, 'stub', f), 'utf8')
+      .replaceAll('__PKG__', ctx.pkg)
+      .replace('__SEED__', [...ctx.seed].map((b) => (b > 127 ? b - 256 : b)).join(','))
+      .replace('"__CFG__"', JSON.stringify(ctx.cfgName))
+      .replace('"__PAY__"', JSON.stringify(ctx.payName))
+      .replace('"__IDX__"', JSON.stringify(ctx.idxName))
+    if (f !== 'S.java') {
+      // 字符串加密（A-04）：除注解参数外的字符串字面量 → S.d("…")
+      src = src.replace(/(@\w+\()?"((?:[^"\\\n]|\\.)*)"/g, (m, ann, body) => (ann ? m : `S.d("${encodeStr(javaUnescape(body), ctx.seed)}")`))
+    }
+    const out = join(dir, 'src', ...ctx.pkg.split('.'), f)
+    ensureDir(dirname(out))
+    writeFileSync(out, src)
+  }
+}
+function buildStub(t, work, ctx) {
+  const dir = ensureDir(join(work, 'stub'))
+  genStub(dir, ctx)
+  const srcs = execFileSync('/usr/bin/find', [join(dir, 'src'), '-name', '*.java'], { encoding: 'utf8' }).trim().split('\n')
+  ensureDir(join(dir, 'classes'))
+  run(t.javac, ['-nowarn', '-Xlint:-options', '-source', '8', '-target', '8', '-encoding', 'UTF-8', '-bootclasspath', t.androidJar, '-d', join(dir, 'classes'), ...srcs])
+  const classes = execFileSync('/usr/bin/find', [join(dir, 'classes'), '-name', '*.class'], { encoding: 'utf8' }).trim().split('\n')
+  ensureDir(join(dir, 'dex'))
+  // R8：除清单引用的两个入口类外全部改名、压缩；每次加固包名随机（A-13 多样性）
+  const rules = join(dir, 'rules.pro')
+  writeFileSync(
+    rules,
+    [`-keep class ${ctx.pkg}.A { *; }`, `-keep class ${ctx.pkg}.F { *; }`, `-keep class ${ctx.pkg}.B { *; }`, `-keep class ${ctx.pkg}.N { native <methods>; static boolean ok; static byte[] dk(); }`, `-keep class ${ctx.pkg}.B$* { *; }`, '-allowaccessmodification', '-overloadaggressively', `-repackageclasses '${ctx.pkg}'`, '-dontwarn **', '-dontnote **'].join('\n')
+  )
+  try {
+    run(t.java, ['-cp', t.d8jar, 'com.android.tools.r8.R8', '--release', '--min-api', '21', '--lib', t.androidJar, '--pg-conf', rules, '--output', join(dir, 'dex'), ...classes])
+  } catch (e) {
+    log.warn(`R8 不可用，退回 d8（壳不做名称混淆）：${String(e.stderr || e.message).slice(0, 120)}`)
+    run(t.java, ['-cp', t.d8jar, 'com.android.tools.r8.D8', '--release', '--min-api', '21', '--lib', t.androidJar, '--output', join(dir, 'dex'), ...classes])
+  }
+  return readFileSync(join(dir, 'dex', 'classes.dex'))
+}
+
+
+// ── 全文件完整性清单：读 APK 中央目录（CRC32、大小），关键文件再算 SHA-256 ──
+function zipEntries(buf) {
+  let e = buf.length - 22
+  while (e >= 0 && buf.readUInt32LE(e) !== 0x06054b50) e--
+  if (e < 0) throw new Error('不是 ZIP 文件')
+  const n = buf.readUInt16LE(e + 10)
+  let p = buf.readUInt32LE(e + 16)
+  const out = []
+  for (let i = 0; i < n; i++) {
+    if (buf.readUInt32LE(p) !== 0x02014b50) throw new Error('ZIP 中央目录损坏')
+    const method = buf.readUInt16LE(p + 10)
+    const crc = buf.readUInt32LE(p + 16)
+    const csize = buf.readUInt32LE(p + 20)
+    const size = buf.readUInt32LE(p + 24)
+    const nl = buf.readUInt16LE(p + 28)
+    const xl = buf.readUInt16LE(p + 30)
+    const cl = buf.readUInt16LE(p + 32)
+    const lho = buf.readUInt32LE(p + 42)
+    const name = buf.toString('utf8', p + 46, p + 46 + nl)
+    out.push({ name, method, crc, csize, size, lho })
+    p += 46 + nl + xl + cl
+  }
+  const data = (x) => {
+    const s = x.lho + 30 + buf.readUInt16LE(x.lho + 26) + buf.readUInt16LE(x.lho + 28)
+    const raw = buf.subarray(s, s + x.csize)
+    return x.method === 0 ? raw : zlib.inflateRawSync(raw)
+  }
+  return { entries: out, data }
+}
+const DEEP = /^(AndroidManifest\.xml|classes\d*\.dex|resources\.arsc)$|^assets\/|^lib\/|\.(html?|js|json|xml|properties)$/i
+export function integrityIndex(apkBuf, skip) {
+  const { entries, data } = zipEntries(apkBuf)
+  const idx = {}
+  let deep = 0
+  for (const x of entries) {
+    if (x.name.startsWith('META-INF/') || x.name.endsWith('/') || skip.has(x.name)) continue
+    const r = [x.crc, x.size]
+    // 已经 GCM 认证过的密文（业务 DEX / SO 包）不再重复哈希，只比 CRC + 大小
+    if (DEEP.test(x.name) && !skip.has('#gcm:' + x.name)) {
+      r.push(sha256Buf(data(x)).toString('hex'))
+      deep++
+    }
+    idx[x.name] = r
+  }
+  return { idx, files: Object.keys(idx).length, deep }
+}
+
+// ── 主流程 ───────────────────────────────────────
+export async function hardenApk(input, policy, opts = {}) {
+  const t0 = Date.now()
+  const t = androidTools()
+  const P = policy.android
+  const F = new Findings()
+  const key = opts.keystore || testKeystore(t)
+  if (key.test) F.add('warn', 'codesign', '使用的是测试签名证书：正式发布请用 --ks 指定客户自己的签名证书（C-07）')
+  const work = mkdtempSync(join(tmpdir(), 'shield-apk-'))
+  const buildId = `${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${rand(4).toString('hex')}`
+  try {
+    log.step(`安卓加固 ${basename(input)}  build=${buildId}`)
+    const dec = join(work, 'dec')
+    if (!zipEntries(readFileSync(input)).entries.some((x) => x.name === 'resources.arsc'))
+      throw new Error('这个 APK 没有资源表（resources.arsc），apktool 无法回包。请在工程里加至少一个资源（如 res/values/strings.xml 的应用名）后重新打包')
+    run(t.apktool, ['d', '-s', '-f', '-o', dec, input])
+    log.ok('apktool 解包（DEX 保持原样）')
+
+    // 清单
+    const mfFile = join(dec, 'AndroidManifest.xml')
+    let mf = readFileSync(mfFile, 'utf8')
+    const pkg = /<manifest[^>]*\spackage="([^"]+)"/.exec(mf)?.[1]
+    const appTag = /<application\b[^>]*>/.exec(mf)?.[0] || (mf = mf.replace('</manifest>', '<application></application></manifest>'), '<application>')
+    const origApp = fqcn(pkg, attr(appTag, 'android:name'))
+    const origFactory = fqcn(pkg, attr(appTag, 'android:appComponentFactory'))
+    if (attr(appTag, 'android:debuggable') === 'true') F.add('warn', 'debuggable', '原包为可调试版本（android:debuggable=true），已在加固包中关闭（C-11）')
+    const yml = readFileSync(join(dec, 'apktool.yml'), 'utf8')
+    const minSdk = +(/minSdkVersion:\s*'?(\d+)/.exec(yml)?.[1] || 21)
+    log.ok(`包名 ${pkg}  Application=${origApp || '（默认）'}  组件工厂=${origFactory || '（无）'}  minSdk=${minSdk}`)
+
+    // 原 DEX：扫描敏感字符串（H-13），再整体加密
+    const dexNames = readdirSync(dec).filter((f) => /^classes\d*\.dex$/.test(f)).sort((a, b) => (+a.replace(/\D/g, '') || 1) - (+b.replace(/\D/g, '') || 1))
+    if (!dexNames.length) throw new Error('APK 里没有 classes.dex')
+    const dexes = dexNames.map((f) => readFileSync(join(dec, f)))
+    const secretRe = (policy.scan.secretPatterns || []).map((p) => new RegExp(p))
+    const risky = new Set()
+    for (const d of dexes)
+      for (const s of dexStrings(d)) {
+        if (secretRe.some((r) => r.test(s))) risky.add(`疑似密钥：${s.slice(0, 40)}`)
+        else if (/^http:\/\/(?!localhost|127\.|schemas\.|www\.w3\.org|ns\.adobe|xml\.org|java\.sun|apache\.org)/i.test(s)) risky.add(`明文 HTTP 地址：${s.slice(0, 60)}`)
+        else if (/(password|secret|aes_?key|private_?key)\s*[:=]\s*\S{6,}/i.test(s)) risky.add(`疑似硬编码口令：${s.slice(0, 40)}`)
+      }
+    for (const r of [...risky].slice(0, 30)) F.add('warn', 'dex-strings', `原 DEX ${r}（加固后已加密，但建议从源码中移除）`)
+    if (risky.size > 30) F.add('warn', 'dex-strings', `……共 ${risky.size} 条`)
+
+    // DEX 字符串加密：业务代码的字符串常量改为「密文 + 解密调用」（dump 出 DEX 也看不到原文）
+    let dexStats = null
+    const ctx = {
+      pkg: `${String.fromCharCode(97 + (rand(1)[0] % 26))}${rand(3).toString('hex')}.${String.fromCharCode(97 + (rand(1)[0] % 26))}${rand(2).toString('hex')}`,
+      seed: rand(32),
+      cfgName: `${rand(6).toString('hex')}.dat`,
+      payName: `${rand(6).toString('hex')}.bin`,
+      idxName: `${rand(6).toString('hex')}.idx`
+    }
+    const spEncrypt = P.dataEncrypt?.sharedPreferences !== false && !!P.dataEncrypt
+    // 原生核心能否启用要提前知道：代码虚拟化依赖它（解释器在原生核心里）
+    const libAbis = existsSync(join(dec, 'lib')) ? readdirSync(join(dec, 'lib')).filter((a) => statSync(join(dec, 'lib', a)).isDirectory()) : []
+    const unknownAbis = libAbis.filter((a) => !ABIS[a])
+    const nativeOk = P.native !== false && !unknownAbis.length && nativeAvailable()
+    const j2cOn = !!P.java2c && P.java2c.enabled !== false && ((P.java2c.include || []).length > 0 || P.java2c.auto)
+    const vmpOn = (!!P.vmp && P.vmp.enabled !== false && ((P.vmp.include || []).length > 0 || P.vmp.auto)) || j2cOn
+    if (vmpOn && !nativeOk) F.add('warn', 'vmp', '代码虚拟化需要原生核心（本机 clang / lld 且应用 ABI 受支持），本次未启用')
+    const perm = makePerm()
+    let vmOut = null
+    const cffOn = !!P.cff && P.cff.enabled !== false
+    if (P.stringEncrypt !== false || P.stripLogs || spEncrypt || P.detections.mockLocation || (vmpOn && nativeOk) || cffOn) {
+      const r = encryptDexStrings(t, input, work, { exclude: P.stringExclude || [], encrypt: P.stringEncrypt !== false, stripLogs: P.stripLogs, spEncrypt, spSkip: P.dataEncrypt?.skip || [], mockLocation: (P.detections.mockLocation?.action || 'ignore') !== 'ignore', stub: `${ctx.pkg}.A`, cff: cffOn ? P.cff : null, vmp: vmpOn && nativeOk ? { include: P.vmp?.include || [], auto: !!P.vmp?.auto, maxMethods: P.vmp?.maxMethods, perm, java2c: j2cOn ? { include: P.java2c.include || [], auto: !!P.java2c.auto } : null } : null })
+      dexes.splice(0, dexes.length, ...r.dexes)
+      dexStats = r.stats
+      vmOut = r.vm
+      if (r.stats.cff) F.add('ok', 'cff', `控制流平坦化（BK-007）：${r.stats.cff} 个方法切成 ${r.stats.cffBlocks} 个代码块打乱顺序，块间经状态寄存器 + sparse-switch 分发跳转（寄存器活跃性 + 流敏感类型推导，只在各存活寄存器类型可确定且一致处切块，保证通过 ART 校验）`)
+      if (vmOut && r.stats.java2c) F.add('ok', 'java2c', `Java2C（BK-005）：${r.stats.java2c} 个方法转成 C 代码编进原生核心（每个 ABI 编译为机器码），安装包里不再有这些方法的字节码，DEX 中只剩调用桩`)
+      if (vmOut && r.stats.vmp - (r.stats.java2c || 0) > 0) F.add('ok', 'vmp', `代码虚拟化（BK-004）：${r.stats.vmp - (r.stats.java2c || 0)} 个方法的 DEX 指令转成本次加固随机编码的虚拟指令，DEX 中只剩调用解释器的桩；字节码在内存中加密，执行时才解密${vmOut.reasons.length ? `；${vmOut.reasons.length} 个指定方法含不支持的结构未虚拟化` : ''}`)
+      else if (vmpOn && nativeOk) F.add('warn', 'vmp', `代码虚拟化：没有可虚拟化的方法${r.stats.vmp === 0 && (P.vmp.include || []).length ? '（指定的方法不存在或含 try/catch、构造函数等不支持的结构）' : ''}`)
+    }
+
+    const cert = certDer(t, key)
+    const certHash = sha256Buf(cert)
+    // 密文格式：[个数][各 DEX 长度…][分块数] + 分块 [长度][iv|tag|密文]。先压缩再加密（密文无法再被 zip 压缩，
+    // 不先压缩包体会明显变大）；每块 1MB 独立 GCM，运行时流式解密，内存峰值低
+    const u32 = (n) => {
+      const b = Buffer.alloc(4)
+      b.writeUInt32LE(n)
+      return b
+    }
+    // 原生核心（默认开启）：业务 DEX 密钥 DK 随机生成，按 ABI 包装：W = DK ⊕ HKDF(sha256(种子) ⊕ 内嵌秘密 ⊕ 原生库代码段哈希, 证书, v2)
+    let nat = null
+    if (P.native !== false) {
+      const unknown = unknownAbis
+      if (unknown.length) F.add('warn', 'native', `应用含原生核心不支持的 ABI（${unknown.join('、')}），原生核心不启用，密钥退回 Java 层派生`)
+      else if (!nativeAvailable()) F.add('warn', 'native', '本机没有 clang / lld，原生核心不启用，密钥退回 Java 层派生')
+      else {
+        const abis = libAbis.length ? libAbis : ['arm64-v8a', 'armeabi-v7a', 'x86_64', 'x86']
+        const libName = `lib${rand(4).toString('hex')}.so`
+        const b = buildAndroidNative({ abis, cls: `${ctx.pkg.replace(/\./g, '/')}/N`, work, libName, perm, j2c: vmOut?.j2c?.length ? (await import('./vmp.mjs')).java2cSource(readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'native', 'vm.inc'), 'utf8'), vmOut.j2c) : '' })
+        const act = (n) => ['block', 'exit'].includes(P.detections[n]?.action)
+        const mode = (act('debugger') ? 1 : 0) | (act('injection') ? 6 : 0) | (act('hook') ? 8 : 0)
+        const DK = rand(32)
+        const nk = {}
+        for (const [abi, l] of Object.entries(b.libs)) {
+          const sh = sha256Buf(ctx.seed)
+          const ikm = Buffer.alloc(32)
+          for (let i = 0; i < 32; i++) ikm[i] = sh[i] ^ b.ns[i] ^ l.text[i]
+          const d = hkdf(ikm, certHash, 'slb-android/v2')
+          nk[abi] = Buffer.from(DK.map((x, i) => x ^ d[i])).toString('hex')
+        }
+        nat = { DK, nk, libName, mode, libs: b.libs, abis, cff: b.cff }
+      }
+    }
+    if (vmOut && !nat) throw new Error('代码虚拟化需要原生核心，但原生核心构建失败')
+    const dk = nat ? nat.DK : hkdf(sha256Buf(ctx.seed), certHash, 'slb-android/v1')
+    // DEX 函数抽取（BK-003）：方法指令抽出另存（压缩 + 加密），DEX 里清零；需要原生核心在运行时回填
+    let fx = null
+    if (nat && P.extract !== false) {
+      const r = extractAll(dexes)
+      dexes.splice(0, dexes.length, ...r.dexes)
+      const name = `${rand(6).toString('hex')}.bin`
+      fx = { name, data: aesGcmEncrypt(dk, zlib.deflateRawSync(r.table, { level: 9 }), name), methods: r.methods, bytes: r.bytes }
+      F.add('ok', 'extract', `函数抽取：${r.methods} 个方法的指令（${(r.bytes / 1024).toFixed(0)} KB）从 DEX 中抽出另存，内存中的 DEX 只有空方法；Android 10+ arm64 在类加载时才回填（hook ART LoadMethod），其他情况加载前一次回填`)
+    }
+    // 代码虚拟化数据：压缩 + 加密（与业务 DEX 同一把密钥）
+    const vmBlob = vmOut && nat ? { name: `${rand(6).toString('hex')}.bin` } : null
+    if (vmBlob) vmBlob.data = aesGcmEncrypt(dk, zlib.deflateRawSync(vmOut.blob, { level: 9 }), vmBlob.name)
+    const packed = zlib.deflateRawSync(Buffer.concat(dexes), { level: 9 })
+    const CH = 1 << 20
+    const chunks = []
+    for (let i = 0, c = 0; i < packed.length; i += CH, c++) {
+      const blob = aesGcmEncrypt(dk, packed.subarray(i, i + CH), `${ctx.payName}|${c}`)
+      chunks.push(u32(blob.length), blob)
+    }
+    const payload = Buffer.concat([u32(dexes.length), ...dexes.map((d) => u32(d.length)), u32(chunks.length / 2), ...chunks])
+
+    // SO 代码加壳（BK-008 / 010 / 011 / 013）：应用自带 SO 的 .text / .rodata 加密，注入加载桩（核对包名、按包名派生密钥、经 /proc/self/mem 解密）；
+    // 记录解密后代码哈希，运行时由原生核心比对（防 inline hook / 补丁）
+    const soPacked = []
+    if (P.soPack !== false && existsSync(join(dec, 'lib'))) {
+      const { packSo } = await import('../../core/elf/sopack.mjs')
+      const skipSo = new Set([...(P.soExclude || []), ...(P.soPackExclude || [])])
+      // SO 虚拟化（BK-012，arm64）：android.soVmp.include = ['libxx.so#函数名通配', '函数名通配']
+      const vmPats = (P.soVmp && P.soVmp.enabled !== false ? P.soVmp.include || [] : []).map((x) => {
+        const [lib, fn] = String(x).includes('#') ? String(x).split('#') : ['*', String(x)]
+        const g = (p) => new RegExp('^' + p.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$')
+        return [g(lib), g(fn)]
+      })
+      const vmFor = (so) => {
+        const ps = vmPats.filter(([l]) => l.test(so))
+        return ps.length ? (fn) => ps.some(([, f]) => f.test(fn)) : null
+      }
+      const soVm = { funcs: 0, insns: 0, libs: new Set(), skipped: [] }
+      for (const abi of readdirSync(join(dec, 'lib'))) {
+        const dir = join(dec, 'lib', abi)
+        if (!statSync(dir).isDirectory()) continue
+        for (const f of readdirSync(dir).filter((x) => x.endsWith('.so') && !skipSo.has(x))) {
+          try {
+            const r = packSo(readFileSync(join(dir, f)), pkg, { vmp: vmFor(f), vmpMax: P.soVmp?.maxFunctions })
+            if (r.vm) {
+              soVm.funcs += r.vm.funcs.length
+              soVm.insns += r.vm.insns
+              if (r.vm.funcs.length) soVm.libs.add(f)
+              soVm.skipped.push(...r.vm.skipped.map((x) => `${abi}/${f} ${x}`))
+            }
+            if (r.skip) {
+              F.add('warn', 'sopack', `${abi}/${f} 未加壳：${r.skip}`)
+              continue
+            }
+            writeFileSync(join(dir, f), r.buf)
+            soPacked.push({ abi, name: f, hash: r.hash, ranges: r.ranges.filter((x) => x.n === '.text') })
+          } catch (e) {
+            F.add('warn', 'sopack', `${abi}/${f} 未加壳：${e.message}`)
+          }
+        }
+      }
+      if (soVm.funcs) F.add('ok', 'sovmp', `SO 虚拟化（BK-012）：${[...soVm.libs].join('、')} 中 ${soVm.funcs} 个函数（${soVm.insns} 条 arm64 指令）翻译成本次加固随机编码的虚拟指令，原机器码已抹掉，由注入段里的解释器执行（arm64-v8a）`)
+      if (vmPats.length && !soVm.funcs) F.add('warn', 'sovmp', 'SO 虚拟化：没有选中可虚拟化的 arm64 函数（需要符号表里有函数名与大小）')
+      for (const x of soVm.skipped.slice(0, 8)) F.add('warn', 'sovmp', `SO 虚拟化跳过 ${x}`)
+      if (soPacked.length) F.add('ok', 'sopack', `SO 代码加壳：${soPacked.length} 个（${[...new Set(soPacked.map((x) => x.name))].join('、')}）的 .text / .rodata 已加密，加载时才在本应用进程内解密（密钥与包名绑定，拷到别的应用里加载即终止）；解密后代码哈希已记录，运行时比对防 inline hook`)
+    }
+
+    // SO 加壳（第一级）：lib/<ABI>/*.so 移出 APK，按 ABI 压缩加密进 assets（密钥同样绑定签名证书）。
+    // 运行时只解密本机 ABI 那份到私有目录，并加入业务加载器的原生库搜索路径；System.loadLibrary 无需改动
+    const soBlobs = {}
+    const soSkip = P.soExclude || []
+    if (P.encryptSo && existsSync(join(dec, 'lib'))) {
+      for (const abi of readdirSync(join(dec, 'lib'))) {
+        const dir = join(dec, 'lib', abi)
+        const libs = readdirSync(dir).filter((f) => f.endsWith('.so') && !soSkip.includes(f))
+        if (!libs.length) continue
+        const bufs = libs.map((f) => readFileSync(join(dir, f)))
+        const head = [u32(libs.length)]
+        libs.forEach((f, i) => head.push(u32(Buffer.byteLength(f)), Buffer.from(f), u32(bufs[i].length)))
+        const name = `${rand(6).toString('hex')}.bin`
+        const packedSo = zlib.deflateRawSync(Buffer.concat(bufs), { level: 9 })
+        const ch = []
+        for (let i = 0, c = 0; i < packedSo.length; i += CH, c++) {
+          const blob = aesGcmEncrypt(dk, packedSo.subarray(i, i + CH), `${name}|${c}`)
+          ch.push(u32(blob.length), blob)
+        }
+        soBlobs[abi] = { name, data: Buffer.concat([...head, u32(ch.length / 2), ...ch]), libs }
+        for (const f of libs) rmSync(join(dir, f))
+        // 每个 ABI 留一个随机内容的占位库：系统按 lib/<ABI>/ 决定进程位数（32 / 64 位），整个目录移走会导致只带 32 位库的应用被按 64 位启动
+        writeFileSync(join(dir, `lib${rand(4).toString('hex')}.so`), rand(64))
+      }
+      const abis = Object.keys(soBlobs)
+      if (abis.length) log.ok(`SO 已加密：${abis.map((a) => `${a}(${soBlobs[a].libs.length})`).join('  ')}，原 lib/ 目录已移出 APK`)
+    }
+    const cfg = {
+      buildId,
+      cert: certHash.toString('hex'),
+      app: origApp,
+      factory: origFactory,
+      so: Object.fromEntries(Object.entries(soBlobs).map(([abi, b]) => [abi, b.name])),
+      soEph: P.soEphemeral !== false,
+      ...(fx ? { fx: fx.name, fxHook: P.extractHook !== false } : {}),
+      ...(soPacked.length ? { soHash: soPacked.map((x) => ({ abi: x.abi, name: x.name, hash: x.hash, off: x.ranges[0]?.vaddr || 0, size: x.ranges[0]?.size || 0 })) } : {}),
+      ...(vmBlob ? { vm: vmBlob.name, vmc: vmOut.cls } : {}),
+      ...(nat ? { nk: nat.nk, nlib: nat.libName.replace(/^lib|\.so$/g, ''), nmode: nat.mode, wipe: P.antiDump !== false, db: !!P.dataEncrypt && P.dataEncrypt.sqlite !== false } : {}),
+      intervalSeconds: policy.runtime.intervalSeconds,
+      detections: P.detections,
+      hijack: P.hijack || null,
+      messages: policy.runtime.messages,
+      server: { url: policy.server.url || '', ecPub: policy.server.serverEcPublicKey || '' },
+      // 仅测试构建：检测结果与失败原因写进 logcat（标签 SLBShield），方便排查误报
+      debug: !!opts.debug,
+      // AAB 模式：最终 APK 由 Play / bundletool 拆分生成，文件组成不确定，不做全文件清单（签名证书绑定照常）
+      fi: !opts.aab && P.fileIntegrity !== false
+    }
+    const cfgBlob = aesGcmEncrypt(hkdf(sha256Buf(ctx.seed), sha256Buf(Buffer.from(ctx.cfgName)), 'slb-android/cfg'), Buffer.from(JSON.stringify(cfg)), ctx.cfgName)
+    log.ok(`业务 DEX ${dexes.length} 个（${(dexes.reduce((a, d) => a + d.length, 0) / 1048576).toFixed(2)} MB）已加密，密钥绑定签名证书 ${certHash.toString('hex').slice(0, 16)}…`)
+
+    const stub = buildStub(t, work, ctx)
+    log.ok(`壳 DEX 已生成（包名 ${ctx.pkg}，${(stub.length / 1024).toFixed(0)} KB，字符串加密 + R8 混淆）`)
+    for (const f of dexNames) rmSync(join(dec, f))
+    writeFileSync(join(dec, 'classes.dex'), stub)
+    ensureDir(join(dec, 'assets'))
+    writeFileSync(join(dec, 'assets', ctx.payName), payload)
+    writeFileSync(join(dec, 'assets', ctx.cfgName), cfgBlob)
+    for (const b of Object.values(soBlobs)) writeFileSync(join(dec, 'assets', b.name), b.data)
+    if (fx) writeFileSync(join(dec, 'assets', fx.name), fx.data)
+    if (vmBlob) writeFileSync(join(dec, 'assets', vmBlob.name), vmBlob.data)
+    if (nat) {
+      for (const abi of nat.abis) {
+        ensureDir(join(dec, 'lib', abi))
+        writeFileSync(join(dec, 'lib', abi, nat.libName), readFileSync(nat.libs[abi].file))
+      }
+      F.add('ok', 'native', `原生核心 ${nat.libName}（${nat.abis.join(' / ')}，不依赖任何系统库，系统调用直接发起）：业务 DEX 密钥在原生层派生，绑定原生库代码段哈希${nat.mode ? ' + 调试 / 注入 / hook 环境' : ''}；原生层检测调试器、Frida 映射与线程、libc 关键函数 inline hook；自身平坦化 ${nat.cff.cff} 段、虚假控制流 ${nat.cff.op} 处`)
+    }
+
+    // 改清单
+    let tag = appTag
+    tag = setAttr(tag, 'android:name', `${ctx.pkg}.A`)
+    tag = setAttr(tag, 'android:appComponentFactory', `${ctx.pkg}.F`)
+    tag = setAttr(tag, 'android:debuggable', null)
+    tag = setAttr(tag, 'android:testOnly', null)
+    if (P.disableBackup) tag = setAttr(tag, 'android:allowBackup', 'false')
+    mf = mf.replace(appTag, tag)
+    // 防悬浮窗劫持（Android 12+ setHideOverlayWindows 需要的普通权限，安装时自动授予）
+    if (P.hijack?.overlay !== false && !mf.includes('android.permission.HIDE_OVERLAY_WINDOWS')) mf = mf.replace(/(<manifest\b[^>]*>)/, '$1\n    <uses-permission android:name="android.permission.HIDE_OVERLAY_WINDOWS"/>')
+    // 远控软件检测（Android 11+ 包可见性）：按包名声明 queries，只能看到这些包是否安装
+    // 内存修改 / 破解工具检测（BK-020）同理
+    {
+      const REMOTE = ['com.teamviewer.quicksupport.market', 'com.teamviewer.host.market', 'com.anydesk.anydeskandroid', 'com.oray.sunlogin', 'com.oray.sunlogin.control', 'youqu.android.todesk', 'com.rustdesk.rustdesk', 'com.splashtop.streamer.csrs', 'com.splashtop.sos', 'com.awesun.control', 'com.aweray.remotecontrol']
+      const MEMTOOL = ['catch_.me_.if_.you_.can_', 'cn.maocai.gamekiller', 'cn.maocai.gameki11er', 'com.cih.game_cih', 'com.cih.gamecih', 'com.cih.gamecih2', 'org.sbtools.gamehack', 'com.huluxia.gametools', 'com.chelpus.lackypatch', 'com.dimonvideo.luckypatcher', 'com.android.vending.billing.InAppBillingService.LACK', 'com.android.vending.billing.InAppBillingService.LOCK', 'com.android.vending.billing.InAppBillingService.CLON', 'com.xmodgame', 'com.zhangkongapp.joke.bamenshenqi']
+      const q = [...((P.detections.remoteControl?.action || 'ignore') !== 'ignore' ? REMOTE : []), ...((P.detections.memoryTool?.action || 'ignore') !== 'ignore' ? MEMTOOL : [])].filter((p) => !mf.includes(`"${p}"`))
+      if (q.length) mf = mf.replace(/(<application\b)/, `<queries>\n${q.map((p) => `        <package android:name="${p}"/>`).join('\n')}\n    </queries>\n    $1`)
+    }
+    if (/android:appComponentFactory/.test(tag) && !/xmlns:tools=/.test(mf)) void 0
+    writeFileSync(mfFile, mf)
+    // apktool 回包时 minSdk < 28 也能保留 appComponentFactory 属性（低版本系统会忽略它，走壳 Application）
+    log.ok('清单已改写：壳 Application / 组件工厂；关闭调试' + (P.disableBackup ? '、关闭备份' : ''))
+
+    // 回包 + 对齐 + 签名
+    const unsigned = join(work, 'unsigned.apk')
+    const aligned = join(work, 'aligned.apk')
+    run(t.apktool, ['b', dec, '-o', unsigned])
+    // 全文件完整性清单（BK-014）：以回包后的内容为准，加密后作为一个 assets 文件追加（追加不改变其他条目）
+    if (P.fileIntegrity !== false && !opts.aab) {
+      const skip = new Set([`assets/${ctx.idxName}`, `#gcm:assets/${ctx.payName}`, ...Object.values(soBlobs).map((b) => `#gcm:assets/${b.name}`)])
+      const ix = integrityIndex(readFileSync(unsigned), skip)
+      const ik = hkdf(sha256Buf(ctx.seed), sha256Buf(Buffer.from(ctx.idxName)), 'slb-android/idx')
+      const ia = join(work, 'idx')
+      ensureDir(join(ia, 'assets'))
+      writeFileSync(join(ia, 'assets', ctx.idxName), aesGcmEncrypt(ik, zlib.deflateRawSync(Buffer.from(JSON.stringify(ix.idx)), { level: 9 }), ctx.idxName))
+      zipAdd(unsigned, ia, [`assets/${ctx.idxName}`], { store: true })
+      F.add('ok', 'file-integrity', `全文件完整性清单：${ix.files} 个文件（其中清单 / DEX / 资源表 / assets / SO / H5 等 ${ix.deep} 个做 SHA-256），运行时被改、被删、被加入文件都会触发 integrity 处置`)
+    }
+    run(t.zipalign, ['-p', '-f', '4', unsigned, aligned])
+    const out = opts.out || input.replace(/\.apk$/i, '') + '-shield.apk'
+    run(t.apksigner, ['sign', '--ks', key.ks, '--ks-pass', `pass:${key.storePass}`, '--ks-key-alias', key.alias, '--key-pass', `pass:${key.keyPass}`, '--out', out, aligned])
+    const v = run(t.apksigner, ['verify', '--print-certs', '-v', out])
+    const okV = /Verified using v2 scheme \(APK Signature Scheme v2\): true|Verified using v3 scheme \(APK Signature Scheme v3\): true/.test(v)
+    const certOk = v.includes(certHash.toString('hex'))
+    F.add(okV && certOk ? 'ok' : 'error', 'sign', okV && certOk ? `签名校验通过（v2/v3），证书 SHA-256 与加壳密钥绑定一致` : `签名校验失败：${v.slice(0, 200)}`)
+    rmSync(out + '.idsig', { force: true })
+
+    // 复检：输出包里只能有壳 DEX，业务类名不能出现
+    const outDex = zipList(out).filter((l) => /classes\d*\.dex$/.test(l))
+    F.add(outDex.length === 1 ? 'ok' : 'error', 'shell', `输出包 DEX 数量 ${outDex.length}（应为 1 个壳 DEX）`)
+    const probe = origApp || (dexStrings(dexes[0]).find((s) => s.startsWith(`L${pkg.replace(/\./g, '/')}/`)) || '').slice(1, -1).replace(/\//g, '.')
+    if (probe) {
+      const stubStrings = dexStrings(stub)
+      F.add(stubStrings.some((s) => s.includes(probe.replace(/\./g, '/'))) ? 'error' : 'ok', 'plaintext', `业务类名（${probe}）在输出包中不可见`)
+    }
+    const sizeIn = statSync(input).size
+    const sizeOut = statSync(out).size
+    // 包体增量（BK-032：银行要求 ≤5%）
+    const pct = ((sizeOut - sizeIn) / sizeIn) * 100
+    const limit = P.maxSizeIncreasePct ?? 5
+    if (sizeIn > 1048576) F.add(pct > limit ? 'warn' : 'ok', 'size', `包体 ${(sizeIn / 1048576).toFixed(2)} MB → ${(sizeOut / 1048576).toFixed(2)} MB（${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%，要求 ≤${limit}%）${pct > limit ? '：超出，可关闭 DEX 字符串加密或把大型第三方库加入 stringExclude' : ''}`)
+    else F.add('ok', 'size', `包体 ${(sizeIn / 1024).toFixed(0)} KB → ${(sizeOut / 1024).toFixed(0)} KB（小于 1 MB 的包按固定开销计，不做比例考核）`)
+    const rec = {
+      buildId,
+      platform: 'android',
+      createdAt: new Date().toISOString(),
+      app: { name: pkg, version: /versionName:\s*'?([^'\n]+)/.exec(yml)?.[1] || '' },
+      input: basename(input),
+      output: out,
+      stub: { pkg: ctx.pkg, cfg: ctx.cfgName, payload: ctx.payName },
+      seed: ctx.seed.toString('base64'),
+      expect: { cert: certHash.toString('hex') },
+      secrets: {},
+      platforms: { android: { cert: certHash.toString('hex') } }
+    }
+    saveBuild(rec)
+    if (opts.aab) Object.assign(rec, { work, dec, stubPkg: ctx.pkg }) // 临时目录信息不写进构建记录
+    const rep = {
+      kind: 'android',
+      version: '1.0.0',
+      buildId,
+      createdAt: rec.createdAt,
+      target: `${pkg} ${rec.app.version}`,
+      ok: !F.errors.length,
+      errors: F.errors.length,
+      warns: F.items.filter((x) => x.level === 'warn').length,
+      ms: Date.now() - t0,
+      sizeDelta: sizeOut - sizeIn,
+      findings: F.items,
+      policySummary: {
+        壳: `DEX 整体加密（${dexes.length} 个）+ 内存加载（Android 10+）；密钥绑定签名证书`,
+        DEX字符串加密: dexStats ? `${dexStats.strings} 处（${dexStats.files} 个类，第三方库 ${dexStats.skippedFiles} 个类未处理）` : '关闭',
+        壳包名: ctx.pkg,
+        签名: key.test ? '测试证书' : key.ks,
+        运行时处置: Object.entries(P.detections).map(([k, v]) => `${k}=${v.action}`).join('  '),
+        服务端: policy.server.url || '离线'
+      }
+    }
+    for (const x of F.items) log[x.level === 'error' ? 'bad' : x.level === 'warn' ? 'warn' : 'ok'](x.msg)
+    log.info(`报告：${writeReport(rep)}`)
+    log.ok(`输出 ${out}（${(sizeIn / 1048576).toFixed(2)} MB → ${(sizeOut / 1048576).toFixed(2)} MB），用时 ${((Date.now() - t0) / 1000).toFixed(1)}s`)
+    if (F.errors.length) throw new Error(`安卓加固复检发现 ${F.errors.length} 个错误`)
+    return rec
+  } finally {
+    if (!opts.keepWork && !opts.aab) rmSync(work, { recursive: true, force: true })
+    else log.info(`工作目录保留：${work}`)
+  }
+}
+
+export { copyFileSync, mkdirSync, buildDir }

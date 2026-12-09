@@ -1,0 +1,21 @@
+# 裸机部署（不用 Docker）的 systemd 服务示例：复制到 /etc/systemd/system/omnishield.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now omnishield
+[Unit]
+Description=OmniShield hardening server
+After=network.target
+
+[Service]
+Type=simple
+User=omnishield
+WorkingDirectory=/opt/omnishield
+Environment=PORT=8790 SHIELD_HOST=127.0.0.1
+Environment=SHIELD_DATA=/var/lib/omnishield SHIELD_BUILDS_DIR=/var/lib/omnishield/builds SHIELD_REPORTS_DIR=/var/lib/omnishield/reports SHIELD_CACHE_DIR=/var/lib/omnishield/cache
+Environment=ANDROID_HOME=/opt/android-sdk JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
+ExecStart=/usr/bin/node /opt/omnishield/shield.mjs serve
+Restart=on-failure
+NoNewPrivileges=true
+ProtectSystem=full
+ReadWritePaths=/var/lib/omnishield
+
+[Install]
+WantedBy=multi-user.target

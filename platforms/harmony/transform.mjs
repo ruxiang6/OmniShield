@@ -1,0 +1,635 @@
+// ArkTS（.ets / .ts）源到源加固：字符串加密、控制流平坦化、虚假控制流（不透明谓词）。
+// 用 DevEco SDK 自带的 ArkTS 版 TypeScript 编译器解析（支持 struct / 装饰器 / UI 声明式语法），按语法树精确定位。
+// 生成的代码遵守 ArkTS 严格模式：显式类型、无 any、无解构、无索引签名。
+import { createRequire } from 'module'
+import { existsSync } from 'fs'
+import { randomBytes } from 'crypto'
+
+const SDK_TS = [
+  process.env.DEVECO_SDK_HOME && `${process.env.DEVECO_SDK_HOME}/default/openharmony/ets/build-tools/ets-loader/node_modules/typescript/lib/typescript.js`,
+  '/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/ets/build-tools/ets-loader/node_modules/typescript/lib/typescript.js'
+].filter(Boolean)
+let tsMod = null
+export function arkts() {
+  if (tsMod) return tsMod
+  const f = SDK_TS.find((p) => existsSync(p))
+  if (!f) throw new Error('找不到 DevEco SDK 里的 ArkTS 编译器（设置 DEVECO_SDK_HOME）')
+  tsMod = createRequire(import.meta.url)(f)
+  return tsMod
+}
+
+const r31 = () => randomBytes(4).readUInt32LE(0) & 0x7fffffff
+const rid = () => randomBytes(4).toString('hex')
+const UI_DECORATORS = new Set(['Builder', 'Styles', 'Extend', 'AnimatableExtend', 'LocalBuilder', 'Computed', 'Monitor', 'Watch'])
+
+function decoratorNames(ts, node) {
+  const ds = (ts.getDecorators ? ts.getDecorators(node) : node.decorators) || []
+  return ds.map((d) => {
+    const e = d.expression
+    return ts.isCallExpression(e) ? e.expression.getText() : e.getText()
+  })
+}
+
+/** 字符串能否替换：排除装饰器、类型位置、import、枚举值、属性名、资源引用等必须是字面量的位置 */
+function replaceable(ts, node) {
+  const p = node.parent
+  if (!p) return false
+  if ((ts.isImportDeclaration(p) || ts.isExportDeclaration(p)) && p.moduleSpecifier === node) return false
+  if (ts.isExternalModuleReference?.(p)) return false
+  if (ts.isEnumMember(p)) return false
+  if ((ts.isPropertyAssignment(p) || ts.isPropertyDeclaration(p) || ts.isPropertySignature(p) || ts.isMethodDeclaration(p) || ts.isEnumMember(p) || ts.isGetAccessor(p) || ts.isSetAccessor(p)) && p.name === node) return false
+  if (ts.isCallExpression(p) && ts.isIdentifier(p.expression) && /^\$(r|rawfile)$/.test(p.expression.text)) return false
+  if (ts.isCallExpression(p) && p.expression.kind === ts.SyntaxKind.ImportKeyword) return false
+  if (ts.isLiteralTypeNode(p)) return false
+  // 系统接口的字面量类型参数：事件名（xxx.on('windowEvent', …) / off / once / emit）与已知要求字面量联合类型的接口参数，改成解密调用会编译失败
+  if (ts.isCallExpression(p) && ts.isPropertyAccessExpression(p.expression)) {
+    const m = p.expression.name.text
+    if (/^(on|off|once|emit)$/.test(m) && p.arguments[0] === node) return false
+    if (/^(getAccessibilityExtensionList|createAsyKeyGenerator|createVerify|createSign|createCipher|createMac|createMd|createSymKeyGenerator|getValueSync|requestPermissionsFromUser)$/.test(m)) return false
+  }
+  for (let a = p; a; a = a.parent) {
+    if (ts.isDecorator(a)) return false
+    if (ts.isTypeNode(a) && !ts.isExpressionWithTypeArguments(a)) return false
+    if (ts.isImportDeclaration(a) || ts.isExportDeclaration(a)) return false
+    if (ts.isEnumDeclaration(a)) return false
+    if (ts.isModuleDeclaration(a)) return false
+  }
+  return true
+}
+
+/** 语句里是否有会跳出到外层的 break / continue（被语句内部的循环 / switch 吃掉的不算） */
+function escapesLoop(ts, stmt) {
+  let bad = false
+  const visit = (n, inner) => {
+    if (bad) return
+    if (ts.isFunctionLike(n) || ts.isClassLike(n)) return
+    if ((ts.isBreakStatement(n) || ts.isContinueStatement(n)) && (!inner || n.label)) bad = true
+    const loop = ts.isIterationStatement(n, false) || ts.isSwitchStatement(n)
+    ts.forEachChild(n, (c) => visit(c, inner || loop))
+  }
+  visit(stmt, ts.isIterationStatement(stmt, false) || ts.isSwitchStatement(stmt))
+  return bad
+}
+
+function flattenable(ts, s) {
+  const K = ts.SyntaxKind
+  if (![K.ExpressionStatement, K.IfStatement, K.ForStatement, K.ForOfStatement, K.ForInStatement, K.WhileStatement, K.DoStatement, K.SwitchStatement, K.TryStatement, K.Block].includes(s.kind)) return false
+  if (ts.isExpressionStatement(s) && ts.isCallExpression(s.expression) && s.expression.expression.kind === K.SuperKeyword) return false
+  if (escapesLoop(ts, s)) return false
+  let yields = false
+  const v = (n) => {
+    if (yields || ts.isFunctionLike(n)) return
+    if (ts.isYieldExpression(n)) yields = true
+    ts.forEachChild(n, v)
+  }
+  v(s)
+  return !yields
+}
+
+/** 可加固的函数体：普通函数 / 方法（含 struct 里的非 UI 方法），跳过 build()、UI 构建装饰器、构造函数、生成器 */
+function bodies(ts, sf) {
+  const out = []
+  const visit = (n) => {
+    if ((ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n) || ts.isFunctionExpression(n)) && n.body && ts.isBlock(n.body) && !n.asteriskToken) {
+      const name = n.name ? n.name.getText() : ''
+      const decos = decoratorNames(ts, n)
+      const inStruct = n.parent && (n.parent.kind === ts.SyntaxKind.StructDeclaration)
+      const ui = decos.some((d) => UI_DECORATORS.has(d)) || (inStruct && name === 'build')
+      if (!ui) out.push({ node: n, body: n.body, key: `${name}@${n.parent?.name?.getText?.() || ''}:${n.parameters.map((p) => p.name.getText()).join(',')}` })
+    }
+    ts.forEachChild(n, visit)
+  }
+  visit(sf)
+  return out
+}
+
+/**
+ * 单文件变换。ex = { strings:Set<原始偏移>, noCff:Set<函数key>, noAll:Set<函数key> }
+ * 返回 { code, table, stats }
+ */
+export function transformArkTS(src, fileName, ex, opts = {}) {
+  const ts = arkts()
+  const kind = ts.ScriptKind.ETS ?? ts.ScriptKind.TS
+  const sf = ts.createSourceFile(fileName, src, ts.ScriptTarget.Latest, true, fileName.endsWith('.ets') ? kind : ts.ScriptKind.TS)
+  const tag = `SLB_${rid()}`
+  const stats = { strings: 0, cff: 0, cffStmts: 0, op: 0, renamed: 0, numbers: 0, mba: 0 }
+  const fns = bodies(ts, sf)
+  const fnOf = (pos) => fns.filter((f) => pos > f.body.getStart() && pos < f.body.end).sort((a, b) => a.body.end - a.body.getStart() - (b.body.end - b.body.getStart()))[0]
+
+  // 1. 字符串
+  const table = []
+  const strEdits = []
+  if (opts.strings !== false) {
+    const visit = (n) => {
+      if (ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) {
+        const start = n.getStart()
+        const fn = fnOf(start)
+        const excluded = (opts.stringExclude || []).some((re) => re.test(n.text))
+        if (!excluded && !ex.strings.has(start) && !(fn && ex.noAll.has(fn.key)) && replaceable(ts, n)) {
+          const idx = table.length
+          table.push({ val: n.text, off: start })
+          strEdits.push({ start, end: n.end, text: `${tag}.s(${idx})` })
+          stats.strings++
+        }
+      }
+      ts.forEachChild(n, visit)
+    }
+    visit(sf)
+  }
+
+  // 1a. 关系型数据库透明加密（E-01）：getRdbStore(ctx, cfg) → getRdbStore(ctx, TAG.rdb(ctx, cfg))；新建库自动 encrypt（系统 HUKS 管理密钥），已存在的旧库保持原样
+  let rdbUsed = false
+  if (opts.rdbEncrypt !== false) {
+    const pure = (e) => ts.isIdentifier(e) || (ts.isPropertyAccessExpression(e) && (pure(e.expression) || e.expression.kind === ts.SyntaxKind.ThisKeyword))
+    const v = (n) => {
+      if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === 'getRdbStore' && n.arguments.length >= 2 && pure(n.arguments[0])) {
+        const fn = fnOf(n.getStart())
+        if (!(fn && ex.noAll.has(fn.key)) && !ex.strings.has(-n.getStart())) {
+          const a0 = n.arguments[0].getText()
+          const a1 = n.arguments[1]
+          strEdits.push({ start: a1.getStart(), end: a1.getStart(), text: `${tag}.rdb(${a0}, `, rdbArg: n.arguments[0] })
+          strEdits.push({ start: a1.end, end: a1.end, text: ')' })
+          rdbUsed = true
+          stats.rdb = (stats.rdb || 0) + 1
+        }
+      }
+      ts.forEachChild(n, v)
+    }
+    v(sf)
+  }
+
+  // 1a'. 首选项透明加密（E-01）：preferences.getPreferences(...) / getPreferencesSync(...) → SlbPrefs.wrap(...)（键名 HMAC、值加密，接口不变）
+  let prefsUsed = false
+  if (opts.prefsImport) {
+    const ns = new Set()
+    for (const st of sf.statements) {
+      if (!ts.isImportDeclaration(st) || !st.importClause) continue
+      const m = st.moduleSpecifier.text
+      const cl = st.importClause
+      if (m === '@ohos.data.preferences' && cl.name) ns.add(cl.name.text)
+      if (m === '@kit.ArkData' && cl.namedBindings && ts.isNamedImports(cl.namedBindings)) for (const e of cl.namedBindings.elements) if ((e.propertyName || e.name).text === 'preferences') ns.add(e.name.text)
+    }
+    const v = (n) => {
+      if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && ts.isIdentifier(n.expression.expression) && ns.has(n.expression.expression.text) && /^getPreferences(Sync)?$/.test(n.expression.name.text)) {
+        const last = n.arguments[n.arguments.length - 1]
+        const cb = last && (ts.isArrowFunction(last) || ts.isFunctionExpression(last))
+        const fn = fnOf(n.getStart())
+        if (!cb && !(fn && ex.noAll.has(fn.key)) && !ex.strings.has(-n.getStart())) {
+          strEdits.push({ start: n.getStart(), end: n.getStart(), text: 'SlbPrefs.wrap(' })
+          strEdits.push({ start: n.end, end: n.end, text: ')' })
+          prefsUsed = true
+          stats.prefs = (stats.prefs || 0) + 1
+        }
+      }
+      ts.forEachChild(n, v)
+    }
+    v(sf)
+  }
+
+  // 1a''. 证书 / 密钥文件解密（C-08）：xxx.getRawFileContent(…) / getRawFileContentSync(…) → SlbRaw.dec(…)（不是加密文件则原样返回）
+  let rawUsed = false
+  if (opts.rawImport) {
+    const v = (n) => {
+      if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && /^getRawFileContent(Sync)?$/.test(n.expression.name.text)) {
+        const last = n.arguments[n.arguments.length - 1]
+        const cb = last && (ts.isArrowFunction(last) || ts.isFunctionExpression(last))
+        const fn = fnOf(n.getStart())
+        if (!cb && !(fn && ex.noAll.has(fn.key)) && !ex.strings.has(-n.getStart())) {
+          strEdits.push({ start: n.getStart(), end: n.getStart(), text: 'SlbRaw.dec(' })
+          strEdits.push({ start: n.end, end: n.end, text: ')' })
+          rawUsed = true
+          stats.raw = (stats.raw || 0) + 1
+        }
+      }
+      ts.forEachChild(n, v)
+    }
+    v(sf)
+  }
+
+  // 1a'''. 检测因子织入（A-15）：随机挑几个业务函数，入口插入 SlbGuard.tick()（节流的环境检测），检测不只在启动时做一次
+  let woven = 0
+  if (opts.guardImport && opts.weave > 0) {
+    const cands = fns.filter((f) => (ts.isFunctionDeclaration(f.node) || ts.isMethodDeclaration(f.node)) && f.body.statements.length >= 2 && !ex.noAll.has(f.key) && /\s/.test(src[f.body.getStart() + 1] || ''))
+    for (let i = cands.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1))
+      ;[cands[i], cands[j]] = [cands[j], cands[i]]
+    }
+    for (const f of cands.slice(0, opts.weave)) {
+      const at = f.body.getStart() + 1
+      strEdits.push({ start: at, end: at, text: ' SlbGuard.tick();' })
+      woven++
+    }
+    stats.woven = woven
+  }
+
+  // 1b. 深度混淆：局部名称 / 整数常量 / 位运算表达式（与字符串编辑一样是互不重叠的细粒度编辑）
+  const deep = deepEdits(ts, sf, src, fns, ex, opts, stats, (pos) => fnOf(pos))
+  for (const e of deep.fine) strEdits.push(e)
+  // getRdbStore 包装里复制的第一个参数：若其中的局部名称被改名，复制的文本也要用新名字
+  for (const e of strEdits.filter((x) => x.rdbArg)) {
+    const a = e.rdbArg
+    const inner = deep.fine.filter((x) => x.start >= a.getStart() && x.end <= a.end).sort((p, q) => p.start - q.start)
+    let t = ''
+    let pos = a.getStart()
+    for (const x of inner) {
+      t += src.slice(pos, x.start) + x.text
+      pos = x.end
+    }
+    e.text = `${tag}.rdb(${t + src.slice(pos, a.end)}, `
+  }
+  const composite = deep.composite // 位运算 MBA：覆盖整个二元表达式，内部的细粒度编辑已并入其文本
+
+  // 2. 平坦化 + 不透明谓词
+  const blocks = []
+  for (const f of fns) {
+    if (ex.noAll.has(f.key)) continue
+    if (opts.op !== false) {
+      const k = r31()
+      blocks.push({ start: f.body.getStart() + 1, end: f.body.getStart() + 1, text: `\n    if (${tag}.op(${k})) { ${tag}.junk(${k}); }` })
+      stats.op++
+    }
+    if (opts.cff === false || ex.noCff.has(f.key)) continue
+    let run = []
+    const flush = () => {
+      if (run.length >= (opts.minRun || 3)) {
+        blocks.push({ start: run[0].getStart(), end: run.at(-1).end, run: run.slice() })
+        stats.cff++
+        stats.cffStmts += run.length
+      }
+      run = []
+    }
+    for (const s of f.body.statements) {
+      if (flattenable(ts, s)) run.push(s)
+      else flush()
+    }
+    flush()
+  }
+
+  // 应用编辑并记录锚点 [输出偏移, 原文偏移, 是否逐字对应]（用于生成行号映射，还原崩溃堆栈）
+  const apply = (text, base, list) => {
+    let out = ''
+    let pos = base
+    const anchors = []
+    for (const e of list.sort((x, y) => x.start - y.start)) {
+      anchors.push([out.length, pos, 1])
+      out += text.slice(pos - base, e.start - base)
+      if (e.anchors) for (const [o, g, x] of e.anchors) anchors.push([out.length + o, g, x])
+      else anchors.push([out.length, e.start, 0])
+      out += e.text
+      pos = e.end
+    }
+    anchors.push([out.length, pos, 1])
+    out += text.slice(pos - base)
+    return { out, anchors }
+  }
+  const final = []
+  const used = new Set()
+  for (const b of blocks) {
+    if (!b.run) {
+      final.push(b)
+      continue
+    }
+    const piece = (s) => {
+      const inner = [...composite, ...strEdits.filter((e) => !e.inComposite)].filter((e) => e.start >= s.getStart() && e.end <= s.end)
+      inner.forEach((e) => used.add(e))
+      return { ...apply(src.slice(s.getStart(), s.end), s.getStart(), inner), orig: s.getStart() }
+    }
+    const cf = emitCff(b.run.map(piece))
+    b.text = cf.text
+    b.anchors = cf.anchors
+    final.push(b)
+  }
+  for (const e of [...composite, ...strEdits.filter((x) => !x.inComposite)]) if (!used.has(e) && !blocks.some((b) => b.run && e.start >= b.start && e.end <= b.end)) final.push(e)
+  const ap = apply(src, 0, final)
+  let code = ap.out
+  let anchors = ap.anchors
+  const step = (next) => {
+    anchors = shiftAnchors(anchors, code, next)
+    code = next
+  }
+  if (table.length || stats.op || rdbUsed) step(injectHelper(ts, code, fileName, tag, table, rdbUsed))
+  if (woven && !/import\s*\{[^}]*\bSlbGuard\b/.test(src)) step(`import { SlbGuard } from '${opts.guardImport}';\n` + code)
+  if (prefsUsed || rawUsed) {
+    const names = [prefsUsed ? 'SlbPrefs' : '', rawUsed ? 'SlbRaw' : ''].filter(Boolean).join(', ')
+    step(`import { ${names} } from '${opts.prefsImport || opts.rawImport}';\n` + code)
+  }
+  const funcs = {}
+  for (const f of fns) {
+    const nm = f.node.name ? f.node.name.getText() : ''
+    if (nm && !(nm in funcs)) funcs[nm] = sf.getLineAndCharacterOfPosition(f.node.getStart()).line + 1
+  }
+  return { code, table, stats, tag, lines: lineMap(src, code, anchors), renames: deep.renames, funcs }
+}
+
+/**
+ * 深度混淆（A-05 / A-07 / A-08 / A-09 / A-10）：
+ *   局部名称：函数顶层作用域声明的参数 / 局部变量 / 局部函数改成随机名（闭包里的引用一并改）；
+ *     保守规则：嵌套块里有同名声明、嵌套函数遮蔽、用到 arguments、struct（ArkUI 组件）里的函数、带装饰器的函数，都不改
+ *   整数常量：n → (a ^ b)；装饰器参数、枚举、case、类型位置、属性名不动
+ *   位运算：a ^ b → (a | b) - (a & b)，a | b → (a ^ b) + (a & b)，a & b → (a | b) - (a ^ b)；只对无副作用的操作数
+ */
+function deepEdits(ts, sf, src, fns, ex, opts, stats, fnOf) {
+  const renames = {}
+  const fine = []
+  const composite = []
+  const allNames = new Set()
+  const collect = (n) => {
+    if (ts.isIdentifier(n)) allNames.add(n.text)
+    ts.forEachChild(n, collect)
+  }
+  collect(sf)
+  const fresh = () => {
+    let x
+    do x = `l${randomBytes(4).toString('hex')}`
+    while (allNames.has(x))
+    allNames.add(x)
+    return x
+  }
+  const inStruct = (n) => {
+    for (let a = n.parent; a; a = a.parent) if (a.kind === ts.SyntaxKind.StructDeclaration || ts.isDecorator(a)) return true
+    return false
+  }
+  const isFn = (n) => ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isArrowFunction(n) || ts.isMethodDeclaration(n) || ts.isConstructorDeclaration(n) || ts.isGetAccessor(n) || ts.isSetAccessor(n)
+  /** 名称 X 是否在节点 n 的子树里（不进入嵌套函数时 nested=false）被声明 */
+  const declares = (n, name, intoFns) => {
+    let hit = false
+    const v = (c) => {
+      if (hit) return
+      if (c !== n && isFn(c) && !intoFns) return
+      if ((ts.isVariableDeclaration(c) || ts.isParameter(c) || ts.isFunctionDeclaration(c) || ts.isClassDeclaration(c) || ts.isBindingElement(c)) && c.name && ts.isIdentifier(c.name) && c.name.text === name) hit = true
+      if (ts.isCatchClause(c) && c.variableDeclaration && ts.isIdentifier(c.variableDeclaration.name) && c.variableDeclaration.name.text === name) hit = true
+      ts.forEachChild(c, v)
+    }
+    v(n)
+    return hit
+  }
+  const isValueRef = (id) => {
+    const p = id.parent
+    if (!p) return false
+    if (ts.isPropertyAccessExpression(p) && p.name === id) return false
+    if ((ts.isPropertyAssignment(p) || ts.isPropertyDeclaration(p) || ts.isMethodDeclaration(p) || ts.isPropertySignature(p) || ts.isEnumMember(p) || ts.isGetAccessor(p) || ts.isSetAccessor(p)) && p.name === id) return false
+    if (ts.isQualifiedName(p) || ts.isLabeledStatement(p) || ts.isBreakOrContinueStatement?.(p) || ts.isBreakStatement(p) || ts.isContinueStatement(p)) return false
+    if (ts.isImportSpecifier(p) || ts.isExportSpecifier(p) || ts.isImportClause(p) || ts.isNamespaceImport(p)) return false
+    for (let a = p; a; a = a.parent) if (ts.isTypeNode(a) && !ts.isExpressionWithTypeArguments(a)) return false
+    return true
+  }
+  // 局部名称
+  if (opts.rename !== false) {
+    for (const f of fns) {
+      const fn = f.node
+      if (ex.noAll.has(f.key) || ex.noCff.has(`rename:${f.key}`) || inStruct(fn) || (ts.getDecorators?.(fn) || []).length) continue
+      if (/\barguments\b/.test(fn.getText())) continue
+      const names = new Set()
+      for (const p of fn.parameters) if (ts.isIdentifier(p.name) && p.name.text !== 'this') names.add(p.name.text)
+      for (const st of f.body.statements) {
+        if (ts.isVariableStatement(st)) for (const d of st.declarationList.declarations) if (ts.isIdentifier(d.name)) names.add(d.name.text)
+        if (ts.isFunctionDeclaration(st) && st.name) names.add(st.name.text)
+      }
+      for (const name of names) {
+        // 嵌套块（非函数）里再次声明同名 → 跳过
+        let dup = false
+        for (const st of f.body.statements) {
+          const own = (ts.isVariableStatement(st) && st.declarationList.declarations.some((d) => ts.isIdentifier(d.name) && d.name.text === name)) || (ts.isFunctionDeclaration(st) && st.name?.text === name)
+          if (!own && declares(st, name, false)) dup = true
+          if (own && ts.isVariableStatement(st) && st.declarationList.declarations.some((d) => d.initializer && declares(d.initializer, name, false))) dup = true
+        }
+        if (dup) continue
+        const nn = fresh()
+        renames[nn] = name
+        const edits = []
+        const visit = (c, shadowed) => {
+          if (c !== fn && isFn(c)) {
+            // 嵌套函数：若它自己（参数或体内任意处）声明了同名，内部引用属于它，不改
+            const own = c.parameters?.some((p) => ts.isIdentifier(p.name) && p.name.text === name) || (c.body && declares(c.body, name, true))
+            if (own) return
+          }
+          if (ts.isIdentifier(c) && c.text === name) {
+            const p = c.parent
+            if (ts.isShorthandPropertyAssignment(p) && p.name === c) edits.push({ start: c.getStart(), end: c.end, text: `${name}: ${nn}` })
+            else if ((ts.isParameter(p) || ts.isVariableDeclaration(p) || ts.isFunctionDeclaration(p)) && p.name === c) edits.push({ start: c.getStart(), end: c.end, text: nn })
+            else if (isValueRef(c)) edits.push({ start: c.getStart(), end: c.end, text: nn })
+          }
+          ts.forEachChild(c, (x) => visit(x, shadowed))
+        }
+        for (const p of fn.parameters) visit(p, false)
+        visit(f.body, false)
+        if (edits.length) {
+          stats.renamed++
+          for (const e of edits) fine.push({ ...e, rename: f.key })
+        }
+      }
+    }
+  }
+  // 整数常量
+  const constOk = (n) => {
+    for (let a = n.parent; a; a = a.parent) {
+      if (ts.isDecorator(a) || ts.isEnumDeclaration(a) || ts.isCaseClause(a) || ts.isTypeNode(a) || ts.isImportDeclaration(a) || ts.isExportDeclaration(a)) return false
+      if (ts.isPropertyAssignment(a) && a.name === n) return false
+      if (a.kind === ts.SyntaxKind.StructDeclaration && false) return false
+    }
+    if (ts.isPropertyDeclaration(n.parent) && n.parent.name === n) return false
+    if (ts.isElementAccessExpression(n.parent) && n.parent.argumentExpression === n && false) return false
+    return true
+  }
+  const taken = (st, en) => fine.some((e) => e.start < en && st < e.end)
+  if (opts.numbers !== false) {
+    const v = (n) => {
+      if (ts.isNumericLiteral(n) && /^(0x[0-9a-f]+|\d+)$/i.test(n.getText())) {
+        const val = Number(n.getText())
+        const fn = fnOf(n.getStart())
+        if (val >= 2 && val < 0x7fffffff && constOk(n) && !(fn && (ex.noAll.has(fn.key) || ex.noCff.has(`num:${fn.key}`))) && !taken(n.getStart(), n.end)) {
+          const b = randomBytes(3).readUIntBE(0, 3) | 1
+          fine.push({ start: n.getStart(), end: n.end, text: `(${(val ^ b) >>> 0} ^ ${b})`, num: fn?.key || '' })
+          stats.numbers++
+        }
+      }
+      ts.forEachChild(n, v)
+    }
+    v(sf)
+  }
+  // 位运算 MBA
+  if (opts.expressions !== false) {
+    const pure = (e) => ts.isIdentifier(e) || ts.isNumericLiteral(e) || (ts.isPropertyAccessExpression(e) && (pure(e.expression) || e.expression.kind === ts.SyntaxKind.ThisKeyword)) || (ts.isParenthesizedExpression(e) && pure(e.expression))
+    const v = (n) => {
+      if (ts.isBinaryExpression(n) && [ts.SyntaxKind.CaretToken, ts.SyntaxKind.BarToken, ts.SyntaxKind.AmpersandToken].includes(n.operatorToken.kind) && pure(n.left) && pure(n.right)) {
+        const fn = fnOf(n.getStart())
+        if (!(fn && (ex.noAll.has(fn.key) || ex.noCff.has(`mba:${fn.key}`)))) {
+          const sub = (x) => {
+            const inner = fine.filter((e) => e.start >= x.getStart() && e.end <= x.end)
+            inner.forEach((e) => (e.inComposite = true))
+            let out = ''
+            let pos = x.getStart()
+            for (const e of inner.sort((p, q) => p.start - q.start)) {
+              out += src.slice(pos, e.start) + e.text
+              pos = e.end
+            }
+            return `(${out + src.slice(pos, x.end)})`
+          }
+          const A = sub(n.left)
+          const B = sub(n.right)
+          const k = n.operatorToken.kind
+          const text = k === ts.SyntaxKind.CaretToken ? `((${A} | ${B}) - (${A} & ${B}))` : k === ts.SyntaxKind.BarToken ? `((${A} ^ ${B}) + (${A} & ${B}))` : `((${A} | ${B}) - (${A} ^ ${B}))`
+          composite.push({ start: n.getStart(), end: n.end, text, mba: fn?.key || '' })
+          stats.mba++
+          return
+        }
+      }
+      ts.forEachChild(n, v)
+    }
+    v(sf)
+  }
+  return { fine, composite, renames }
+}
+
+/** 插入一段文本后平移锚点（前后公共部分不变，中间插入的部分归到插入点） */
+function shiftAnchors(anchors, before, after) {
+  let p = 0
+  const max = Math.min(before.length, after.length)
+  while (p < max && before[p] === after[p]) p++
+  let q = 0
+  while (q < max - p && before[before.length - 1 - q] === after[after.length - 1 - q]) q++
+  const d = after.length - before.length
+  const cut = before.length - q
+  return anchors.map(([o, g, x]) => (o >= cut ? [o + d, g, x] : o > p ? [p, g, 0] : [o, g, x]))
+}
+
+/** 输出每一行对应的原文行号（1 起） */
+function lineMap(src, code, anchors) {
+  const lineOf = (() => {
+    const starts = [0]
+    for (let i = 0; i < src.length; i++) if (src[i] === '\n') starts.push(i + 1)
+    return (off) => {
+      let lo = 0
+      let hi = starts.length - 1
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1
+        if (starts[mid] <= off) lo = mid
+        else hi = mid - 1
+      }
+      return lo + 1
+    }
+  })()
+  const a = anchors.slice().sort((x, y) => x[0] - y[0])
+  const out = []
+  let k = 0
+  let off = 0
+  for (const line of code.split('\n')) {
+    // 取本行第一个非空字符位置的锚点
+    const ws = line.length - line.trimStart().length
+    const at = off + ws
+    while (k + 1 < a.length && a[k + 1][0] <= at) k++
+    const [o, g, x] = a[k] || [0, 0, 0]
+    out.push(lineOf(x ? g + (at - o) : g))
+    off += line.length + 1
+  }
+  return out
+}
+
+function emitCff(pieces) {
+  const stmts = pieces.map((p) => p.out)
+  const K = r31()
+  const st = stmts.map(() => r31())
+  let END = r31()
+  while (st.includes(END)) END = r31()
+  const v = `slbS${rid()}`
+  const cases = stmts.map((s, i) => ({ v: (st[i] ^ K) >>> 0, s, next: i + 1 < stmts.length ? st[i + 1] : END }))
+  for (let i = cases.length - 1; i > 0; i--) {
+    const j = randomBytes(1)[0] % (i + 1)
+    ;[cases[i], cases[j]] = [cases[j], cases[i]]
+  }
+  // 逐段拼接并记录锚点：调度代码归到第一条语句，每个 case 的语句保留自身锚点
+  let text = ''
+  const anchors = []
+  const add = (t, orig) => {
+    anchors.push([text.length, orig, 0])
+    text += t
+  }
+  add(`let ${v}: number = ${st[0]};\n    while (${v} !== ${END}) {\n      switch (${v} ^ ${K}) {\n`, pieces[0].orig)
+  cases.forEach((c, i) => {
+    const pc = pieces[stmts.indexOf(c.s)]
+    add(`${i ? '\n' : ''}        case ${c.v}: {\n          `, pc.orig)
+    for (const [o, g, x] of pc.anchors) anchors.push([text.length + o, g, x])
+    text += c.s
+    add(`\n          ${v} = ${c.next};\n          break;\n        }`, pc.orig)
+  })
+  add(`\n        default: {\n          ${v} = ${END};\n          break;\n        }\n      }\n    }`, pieces[pieces.length - 1].orig)
+  return { text, anchors }
+}
+
+/** 辅助类放在最后一个 import 之后（class 不提升，必须在模块顶层代码使用之前定义） */
+function injectHelper(ts, code, fileName, tag, table, rdb = false) {
+  const key = [...randomBytes(17)]
+  const data = []
+  const off = []
+  const len = []
+  table.forEach((t, i) => {
+    off.push(data.length)
+    len.push(t.val.length)
+    for (let j = 0; j < t.val.length; j++) data.push(t.val.charCodeAt(j) ^ key[(j * 13 + i) % key.length])
+  })
+  const helper = `
+/* SLB-Shield：字符串加密 + 不透明谓词（自动生成） */
+class ${tag} {
+  private static d: number[] = [${data.join(', ')}];
+  private static o: number[] = [${off.join(', ')}];
+  private static l: number[] = [${len.join(', ')}];
+  private static k: number[] = [${key.join(', ')}];
+  private static m: Map<number, string> = new Map<number, string>();
+  private static seed: number = (Date.now() ^ 0x5bd1e995) & 0x7fffffff;
+  static s(i: number): string {
+    const c: string | undefined = ${tag}.m.get(i);
+    if (c !== undefined) {
+      return c;
+    }
+    let r: string = '';
+    const o: number = ${tag}.o[i];
+    const n: number = ${tag}.l[i];
+    for (let j: number = 0; j < n; j++) {
+      r += String.fromCharCode(${tag}.d[o + j] ^ ${tag}.k[(j * 13 + i) % ${tag}.k.length]);
+    }
+    ${tag}.m.set(i, r);
+    return r;
+  }
+  static op(k: number): boolean {
+    const x: number = (${tag}.seed ^ k) & 0xffff;
+    return ((x * (x + 1)) & 1) === 1;
+  }
+${rdb ? `  static rdb(ctx: slbCm${tag}.Context, cfg: slbRs${tag}.StoreConfig): slbRs${tag}.StoreConfig {
+    if (cfg.encrypt === undefined) {
+      let exists: boolean = false;
+      try {
+        exists = slbFs${tag}.accessSync(ctx.databaseDir + '/rdb/' + cfg.name);
+      } catch (e) {
+        exists = false;
+      }
+      if (!exists) {
+        cfg.encrypt = true;
+      }
+    }
+    return cfg;
+  }
+` : ''}  static junk(k: number): void {
+    let a: number = k;
+    for (let i: number = 0; i < (a & 7); i++) {
+      a = (a * 31 + i) & 0x7fffffff;
+    }
+    if (a === 0x5a5a5a5a) {
+      throw new Error();
+    }
+  }
+}
+`
+  const sf = ts.createSourceFile(fileName, code, ts.ScriptTarget.Latest, true)
+  let at = 0
+  for (const s of sf.statements) if (ts.isImportDeclaration(s) || ts.isImportEqualsDeclaration(s)) at = s.end
+  const imports = rdb ? `import slbFs${tag} from '@ohos.file.fs';\nimport slbRs${tag} from '@ohos.data.relationalStore';\nimport slbCm${tag} from '@ohos.app.ability.common';\n` : ''
+  return imports + code.slice(0, at) + '\n' + helper + code.slice(at)
+}
+
+export function functionAt(src, fileName, offset) {
+  const ts = arkts()
+  const sf = ts.createSourceFile(fileName, src, ts.ScriptTarget.Latest, true, fileName.endsWith('.ets') ? (ts.ScriptKind.ETS ?? ts.ScriptKind.TS) : ts.ScriptKind.TS)
+  return bodies(ts, sf)
+    .filter((f) => offset > f.body.getStart() && offset < f.body.end)
+    .sort((a, b) => a.body.end - a.body.getStart() - (b.body.end - b.body.getStart()))[0]
+}

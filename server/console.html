@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SLB-Shield 控制台</title>
+<style>
+:root{--bg:#f6f7f9;--panel:#fff;--fg:#1d2433;--mut:#6b7280;--line:#e5e7eb;--acc:#2563eb;--ok:#15803d;--warn:#b45309;--err:#b91c1c}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1115;--panel:#161a21;--fg:#e5e7eb;--mut:#9ca3af;--line:#262b35;--acc:#60a5fa;--ok:#4ade80;--warn:#fbbf24;--err:#f87171}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
+header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:12px 16px;border-bottom:1px solid var(--line);background:var(--panel)}
+header b{font-size:16px}nav{display:flex;gap:4px;flex-wrap:wrap}nav button{background:none;border:0;color:var(--mut);padding:6px 10px;border-radius:6px;cursor:pointer;font:inherit}
+nav button.on{color:var(--fg);background:var(--bg)}main{max-width:1200px;margin:0 auto;padding:16px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:14px}
+.kpi{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}.kpi div{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 14px}
+.kpi b{display:block;font-size:22px}.mut{color:var(--mut)}table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top;word-break:break-all}
+.wrap{overflow-x:auto}input,textarea,select{font:inherit;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:6px 8px;max-width:100%}
+textarea{width:100%;min-height:280px;font-family:ui-monospace,Menlo,monospace;font-size:12px}button.b{background:var(--acc);color:#fff;border:0;border-radius:6px;padding:6px 12px;cursor:pointer;font:inherit}
+button.g{background:none;border:1px solid var(--line);color:var(--fg);border-radius:6px;padding:4px 10px;cursor:pointer;font:inherit}
+.tag{display:inline-block;padding:0 6px;border-radius:4px;font-size:12px;border:1px solid var(--line)}.err{color:var(--err)}.ok{color:var(--ok)}.warn{color:var(--warn)}
+pre{white-space:pre-wrap;word-break:break-all;font-size:12px;background:var(--bg);padding:10px;border-radius:6px;max-height:420px;overflow:auto}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.hide{display:none}
+</style>
+</head>
+<body>
+<header>
+  <b>SLB-Shield 控制台</b>
+  <nav id="nav"></nav>
+  <span style="flex:1"></span>
+  <input id="tok" type="password" placeholder="管理员令牌" style="width:220px">
+  <button class="g" id="login">连接</button>
+</header>
+<main id="main"><div class="card mut">请输入管理员令牌（服务端启动时打印，或环境变量 SHIELD_ADMIN_TOKEN）。</div></main>
+<script>
+const TABS = { overview: '概览', events: '风险事件', devices: '设备', builds: '构建', policy: '策略下发', jobs: '加固任务', history: '加固记录' }
+let token = ''
+try { token = sessionStorage.getItem('shield-token') || '' } catch {}
+const $ = (s) => document.querySelector(s)
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c])
+const api = async (p, opt = {}) => {
+  const r = await fetch(p, { ...opt, headers: { authorization: 'Bearer ' + token, ...(opt.headers || {}) } })
+  if (r.status === 401) throw new Error('令牌无效')
+  const t = r.headers.get('content-type') || ''
+  return t.includes('json') ? r.json() : r.text()
+}
+let tab = 'overview'
+function nav() {
+  $('#nav').innerHTML = Object.entries(TABS).map(([k, v]) => `<button data-t="${k}" class="${k === tab ? 'on' : ''}">${v}</button>`).join('')
+  $('#nav').querySelectorAll('button').forEach((b) => (b.onclick = () => { tab = b.dataset.t; render() }))
+}
+const table = (head, rows) => `<div class="wrap"><table><tr>${head.map((h) => `<th>${h}</th>`).join('')}</tr>${rows.join('') || `<tr><td colspan="${head.length}" class="mut">暂无</td></tr>`}</table></div>`
+const VIEWS = {
+  async overview() {
+    const o = await api('/api/admin/overview')
+    const codes = Object.entries(o.byCode).sort((a, b) => b[1] - a[1]).map(([k, v]) => `<tr><td>${esc(k)}</td><td>${v}</td></tr>`)
+    return `<div class="kpi">
+      <div><span class="mut">设备总数</span><b>${o.devices}</b></div><div><span class="mut">今日活跃</span><b>${o.activeToday}</b></div>
+      <div><span class="mut">被改客户端</span><b class="${o.tamperedDevices ? 'err' : ''}">${o.tamperedDevices}</b></div><div><span class="mut">风险事件</span><b>${o.riskEvents}</b></div>
+      <div><span class="mut">加固次数</span><b>${o.harden.prepare}</b></div><div><span class="mut">复检次数</span><b>${o.harden.scans}</b></div>
+      <div><span class="mut">平均加固耗时</span><b>${o.harden.avgPrepareSec}s</b></div><div><span class="mut">进行中任务</span><b>${o.jobs}</b></div></div>
+      <div class="card" style="margin-top:14px"><b>风险类型分布</b>${table(['类型', '次数'], codes)}</div>
+      <div class="card"><b>服务端公钥</b><p class="mut">填进加固策略 policy.server.serverPublicKey，客户端用它验证服务端响应（防中间人）。</p><pre>${esc(o.serverPublicKey)}</pre></div>`
+  },
+  async events() {
+    const e = await api('/api/admin/events?limit=500')
+    return `<div class="card">${table(['时间', '类型', '代码', '设备', '构建', '详情'], e.map((x) => `<tr><td>${esc(x.at)}</td><td>${esc(x.type)}</td><td>${esc((x.code || '') + ' ' + (x.name || ''))}</td><td>${esc((x.device || '').slice(0, 12))}</td><td>${esc(x.buildId || '')}</td><td>${esc(x.detail || x.reason || (x.problems || []).join(',') || x.action || '')}</td></tr>`))}</div>`
+  },
+  async devices() {
+    const d = await api('/api/admin/devices')
+    const rv = await api('/api/admin/revoked')
+    const rows = Object.entries(d).sort((a, b) => String(b[1].last).localeCompare(a[1].last)).map(([id, x]) => {
+      const r = rv.devices.includes(id)
+      return `<tr><td>${esc(id.slice(0, 16))}</td><td>${esc(x.platform || '')} ${esc(x.arch || '')}</td><td>${esc(x.appVersion || '')}${x.channel ? ' · ' + esc(x.channel) : ''}</td><td>${esc(x.buildId || '')}</td><td>${esc(x.last)}</td><td>${x.risks || 0}</td><td class="${x.tampered?.length ? 'err' : 'ok'}">${x.tampered?.length ? '被改：' + esc(x.tampered.join(',')) : '正常'}</td><td>${esc(x.licenseId || '')}</td><td><button class="g" data-rv="${esc(id)}" data-undo="${r ? 1 : ''}">${r ? '解除吊销' : '吊销'}</button></td></tr>`
+    })
+    setTimeout(() => document.querySelectorAll('[data-rv]').forEach((b) => (b.onclick = async () => { await api('/api/admin/revoke', { method: 'POST', body: JSON.stringify({ kind: 'device', id: b.dataset.rv, undo: !!b.dataset.undo }) }); render() })))
+    return `<div class="card">${table(['设备', '平台', '版本', '构建', '最近', '风险', '完整性', '授权', ''], rows)}</div>`
+  },
+  async builds() {
+    const b = await api('/api/admin/builds')
+    return `<div class="card"><p class="mut">本地加固后用「推送构建」把记录同步到服务端：curl -X POST -H "authorization: Bearer 令牌" --data-binary @builds/&lt;buildId&gt;/build.json 服务端/api/admin/builds</p>${table(['构建', '时间', '应用', '加载器哈希', '已封装平台', '托管密钥'], b.map((x) => `<tr><td>${esc(x.buildId)}</td><td>${esc(x.createdAt)}</td><td>${esc((x.app?.name || '') + ' ' + (x.app?.version || ''))}</td><td>${esc((x.shell?.loaderHash || '').slice(0, 16))}</td><td>${esc(Object.keys(x.platforms || {}).join(', '))}</td><td>${esc((x.secrets || []).join(', '))}</td></tr>`))}</div>`
+  },
+  async policy() {
+    const p = await api('/api/admin/policy')
+    setTimeout(() => ($('#savePol').onclick = async () => {
+      try { await api('/api/admin/policy', { method: 'PUT', body: JSON.stringify(JSON.parse($('#pol').value)) }); $('#polMsg').textContent = '已保存，客户端下次拉取策略时生效' } catch (e) { $('#polMsg').textContent = '保存失败：' + e.message }
+    }))
+    return `<div class="card"><p class="mut">只能覆盖各检测项的处置动作（ignore / log / report / warn / block / exit），不能下发代码。global 对全部构建生效，builds.&lt;buildId&gt; 对单个构建生效。<br>检测项：debugger debugTools analysisTools injection fridaPort hook integrity devtools vm proxy remoteControl elevated speedHack</p>
+      <textarea id="pol">${esc(JSON.stringify(p, null, 2))}</textarea><div class="row" style="margin-top:8px"><button class="b" id="savePol">保存并下发</button><span id="polMsg" class="mut"></span></div></div>`
+  },
+  async jobs() {
+    const j = await api('/api/admin/jobs')
+    setTimeout(() => {
+      $('#upH').onclick = () => upload('harden', $('#fH').files[0])
+      $('#upS').onclick = () => upload('scan', $('#fS').files[0])
+      document.querySelectorAll('[data-log]').forEach((b) => (b.onclick = async () => ($('#log').textContent = await api(`/api/admin/jobs/${b.dataset.log}/log`))))
+    })
+    return `<div class="card"><b>加固工程</b><p class="mut">上传 zip（内含编译产物 out/ 与 package.json），完成后下载加固后的 out/。</p><div class="row"><input type="file" id="fH" accept=".zip"><button class="b" id="upH">开始加固</button></div></div>
+      <div class="card"><b>复检安装包</b><p class="mut">支持 .exe / .dmg / .AppImage / .deb</p><div class="row"><input type="file" id="fS"><button class="b" id="upS">开始复检</button></div></div>
+      <div class="card">${table(['任务', '类型', '文件', '状态', '开始', '结束', ''], j.map((x) => `<tr><td>${esc(x.id)}</td><td>${x.kind === 'harden' ? '加固' : '复检'}</td><td>${esc(x.name || x.path || '')}</td><td class="${x.state === 'done' ? 'ok' : x.state === 'failed' ? 'err' : 'warn'}">${{ done: '完成', failed: '失败', running: '进行中' }[x.state]}</td><td>${esc(x.createdAt)}</td><td>${esc(x.finishedAt || '')}</td><td><button class="g" data-log="${x.id}">日志</button> ${x.kind === 'harden' && x.state === 'done' && !x.path ? `<a href="#" onclick="dl('${x.id}');return false">下载</a>` : ''}</td></tr>`))}<pre id="log" class="mut">点「日志」查看</pre></div>`
+  },
+  async history() {
+    const h = await api('/api/admin/history')
+    return `<div class="card">${table(['时间', '类型', '构建', '目标', '结果', '错误', '提示', '耗时'], h.map((x) => `<tr><td>${esc(x.createdAt)}</td><td>${esc(x.kind)}</td><td>${esc(x.buildId || '')}</td><td>${esc(x.target || '')}</td><td class="${x.ok ? 'ok' : 'err'}">${x.ok ? '通过' : '未通过'}</td><td>${x.errors}</td><td>${x.warns}</td><td>${((x.ms || 0) / 1000).toFixed(1)}s</td></tr>`))}</div>`
+  }
+}
+async function upload(kind, file) {
+  if (!file) return alert('请选择文件')
+  await api(`/api/admin/jobs/${kind}?name=${encodeURIComponent(file.name)}`, { method: 'POST', body: file, headers: { 'content-type': 'application/octet-stream' } })
+  render()
+}
+async function dl(id) {
+  const r = await fetch(`/api/admin/jobs/${id}/result`, { headers: { authorization: 'Bearer ' + token } })
+  const a = document.createElement('a')
+  a.href = URL.createObjectURL(await r.blob())
+  a.download = `hardened-${id}.zip`
+  a.click()
+}
+async function render() {
+  nav()
+  if (!token) return
+  try { $('#main').innerHTML = await VIEWS[tab]() } catch (e) { $('#main').innerHTML = `<div class="card err">${esc(e.message)}</div>` }
+}
+$('#tok').value = token
+$('#login').onclick = () => { token = $('#tok').value.trim(); try { sessionStorage.setItem('shield-token', token) } catch {} render() }
+render()
+</script>
+</body>
+</html>

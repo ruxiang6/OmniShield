@@ -1,0 +1,15 @@
+# 服务器部署：在仓库根目录执行  docker compose -f deploy/server/docker-compose.yml up -d
+# 生产环境请在前面加 HTTPS 反向代理（见 nginx.conf.example），并把证书公钥指纹（node shield.mjs pin https://域名）填进加固策略 server.pins
+services:
+  omnishield:
+    build: { context: ../.., dockerfile: deploy/server/Dockerfile }
+    restart: unless-stopped
+    ports: ["127.0.0.1:8790:8790"]   # 只给本机反向代理访问；直接对外请改成 "8790:8790"
+    volumes: ["./data:/data"]
+    environment:
+      # 管理员令牌（不设则首次启动自动生成，写在 /data/config.json，并打印在日志里）
+      SHIELD_ADMIN_TOKEN: ${SHIELD_ADMIN_TOKEN:-}
+      # 授权公钥 PEM（校验客户端授权码，可选），也可放 /data/license-public.pem
+      SHIELD_LICENSE_PUBKEY: ${SHIELD_LICENSE_PUBKEY:-}
+      # 签名私钥 PEM（桌面 Electron 加固的签名清单需要；只做其他方向可不设）
+      SLBAGENT_SIGN_KEY: ${SLBAGENT_SIGN_KEY:-}

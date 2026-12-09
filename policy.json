@@ -1,0 +1,570 @@
+{
+  "_说明": "SLB-Shield 默认加固策略。项目或客户可用 --policy 自己的.json 覆盖任意字段（深合并）。各字段含义见 README.md「策略配置」。",
+  "app": {
+    "outDir": "out",
+    "mainEntry": "out/main/index.js"
+  },
+  "obfuscate": {
+    "enabled": true,
+    "_说明": "A 类：源码级混淆。targets 为重度（主进程），light 为轻度（渲染层），hot 为计算密集文件（只改名+字符串加密）",
+    "targets": [
+      "out/main/*.js",
+      "out/preload/*.js"
+    ],
+    "light": [
+      "out/renderer/assets/*.js"
+    ],
+    "hot": [
+      "out/main/integrity-worker.js"
+    ],
+    "skipMarked": "/* demoapp-hardened */",
+    "reservedStrings": [],
+    "reservedNames": [],
+    "sourceMap": true,
+    "stripLogs": [
+      "console.log",
+      "console.info",
+      "console.debug",
+      "console.trace"
+    ],
+    "stripLogsIn": [
+      "out/main/*.js",
+      "out/preload/*.js"
+    ],
+    "heavy": {
+      "controlFlowFlattening": true,
+      "controlFlowFlatteningThreshold": 0.5,
+      "deadCodeInjection": true,
+      "deadCodeInjectionThreshold": 0.2,
+      "stringArray": true,
+      "stringArrayEncoding": [
+        "rc4"
+      ],
+      "stringArrayThreshold": 1,
+      "stringArrayRotate": true,
+      "stringArrayShuffle": true,
+      "stringArrayIndexShift": true,
+      "stringArrayWrappersCount": 3,
+      "stringArrayWrappersType": "function",
+      "stringArrayWrappersChainedCalls": true,
+      "stringArrayCallsTransform": true,
+      "splitStrings": true,
+      "splitStringsChunkLength": 6,
+      "numbersToExpressions": true,
+      "transformObjectKeys": true,
+      "identifierNamesGenerator": "mangled-shuffled",
+      "selfDefending": true,
+      "simplify": true
+    },
+    "lightOptions": {
+      "stringArray": true,
+      "stringArrayEncoding": [
+        "base64"
+      ],
+      "stringArrayThreshold": 1,
+      "splitStrings": true,
+      "splitStringsChunkLength": 10,
+      "identifierNamesGenerator": "mangled",
+      "simplify": true
+    }
+  },
+  "weave": {
+    "enabled": true,
+    "_说明": "A-15：在主进程函数入口随机织入防调试/防注入检测因子（与业务代码混在一起再整体混淆）。ratio=被织入的函数比例；minBodyChars 过滤掉小的热点函数",
+    "targets": [
+      "out/main/index.js"
+    ],
+    "ratio": 0.04,
+    "minBodyChars": 400,
+    "everyNCalls": 2048
+  },
+  "shell": {
+    "enabled": true,
+    "_说明": "C-01：代码加壳。主进程代码整体 AES-256-GCM 加密，运行时由加固加载器在内存中解密执行；密钥与加载器自身哈希 + exe 内 Fuse 开关绑定，任何一个被改都解不出代码",
+    "encrypt": [
+      "out/main/*.js"
+    ],
+    "exclude": [
+      "out/main/integrity-worker.js"
+    ],
+    "fusePrefix": "010011",
+    "native": "auto",
+    "_原生说明": "native: auto = 能编译的平台用原生核心（Windows / Linux 需要 zig），其余平台退回 JS；required = 缺任何平台就失败；off = 不用原生核心",
+    "nativeDenyProcessAccess": true,
+    "_原生进程保护说明": "nativeDenyProcessAccess：Windows 上拒绝其他进程读写本进程内存 / 远程建线程 / 挂起（防普通权限的 dump、注入、修改器）；代价是崩溃时 Crashpad 抓不到转储"
+  },
+  "seal": {
+    "_说明": "C-05/C-06/D-12/D-17：打包后对资源目录全部文件生成签名清单，运行时启动校验 + 定时复检",
+    "exclude": [
+      "app.sig",
+      "shield.manifest",
+      "app-update.yml"
+    ],
+    "recheckMinutes": 30
+  },
+  "runtime": {
+    "_说明": "D 类运行时防护。action 可选：ignore（不处理）/ log（仅记录）/ report（记录并上报服务端）/ warn（弹窗提醒后继续）/ block（弹窗后退出）/ exit（直接退出）。D-16 要求正常设备零误报，所以对普通用户也常见的环境（虚拟机、代理、远程控制、管理员）默认只上报不阻断",
+    "intervalSeconds": 15,
+    "detections": {
+      "debugger": {
+        "action": "exit"
+      },
+      "debugTools": {
+        "_说明": "明确的破解/外挂工具，运行即阻断",
+        "action": "block",
+        "names": [
+          "x64dbg",
+          "x32dbg",
+          "ollydbg",
+          "cheatengine",
+          "cheatengine-x86_64",
+          "frida",
+          "frida-server",
+          "httpdebugger",
+          "httpdebuggerui",
+          "scylla",
+          "scylla_x64",
+          "dnspy",
+          "de4dot",
+          "speedhack"
+        ]
+      },
+      "analysisTools": {
+        "_说明": "通用开发/分析工具，开发者用户机器上也常见，默认只上报",
+        "action": "report",
+        "names": [
+          "windbg",
+          "ida",
+          "ida64",
+          "idaq",
+          "ghidra",
+          "ghidrarun",
+          "processhacker",
+          "systeminformer",
+          "lldb",
+          "gdb",
+          "hopper",
+          "radare2",
+          "r2",
+          "procmon",
+          "procmon64",
+          "wireshark",
+          "fiddler",
+          "charles"
+        ]
+      },
+      "injection": {
+        "action": "block",
+        "libs": [
+          "frida",
+          "gum-js",
+          "gadget",
+          "substrate",
+          "xposed",
+          "inject",
+          "hook",
+          "dobby"
+        ]
+      },
+      "fridaPort": {
+        "action": "report",
+        "ports": [
+          27042,
+          27043
+        ]
+      },
+      "hook": {
+        "action": "block"
+      },
+      "integrity": {
+        "action": "block"
+      },
+      "devtools": {
+        "action": "exit"
+      },
+      "vm": {
+        "action": "report"
+      },
+      "proxy": {
+        "action": "report"
+      },
+      "remoteControl": {
+        "action": "report",
+        "names": [
+          "teamviewer",
+          "anydesk",
+          "todesk",
+          "sunloginclient",
+          "向日葵",
+          "rustdesk",
+          "vncserver",
+          "screenconnect",
+          "parsec"
+        ]
+      },
+      "elevated": {
+        "action": "report"
+      },
+      "speedHack": {
+        "action": "report",
+        "toleranceRatio": 0.25
+      },
+      "screenCapture": {
+        "action": "ignore",
+        "protectWindows": false
+      }
+    },
+    "messages": {
+      "zh": {
+        "title": "安全提示",
+        "block": "检测到运行环境存在安全风险（{code}），为保护您的数据，程序将退出。\n如果这是误报，请联系客服并提供代码 {code}。",
+        "warn": "检测到运行环境存在安全风险（{code}），请注意保护您的数据。"
+      },
+      "en": {
+        "title": "Security Notice",
+        "block": "A security risk was detected in the runtime environment ({code}). The application will exit to protect your data.\nIf you believe this is a mistake, please contact support with code {code}.",
+        "warn": "A security risk was detected in the runtime environment ({code}). Please take care of your data."
+      }
+    }
+  },
+  "server": {
+    "_说明": "D-06/D-15/D-19/E-08：服务端。url 为空 = 纯离线（只本地检测/处置）；填了则风险事件上报、策略下发、在线校验都走这里。服务端响应必须用 serverPublicKey 验签通过才采信；pins 为 TLS 证书公钥 SHA-256（base64）固定，留空则只靠响应签名防中间人",
+    "url": "",
+    "serverPublicKey": "",
+    "pins": [],
+    "timeoutMs": 8000
+  },
+  "scan": {
+    "_说明": "H-13：每次加固后自动安全扫描。命中 error 级会让加固失败",
+    "forbiddenWords": [
+      "ruxiang6",
+      "ruxiang"
+    ],
+    "plaintextKeywords": [
+      "isLicensed",
+      "licenseStatus",
+      "integrityPassed",
+      "license.dat",
+      "app.sig",
+      "IOPlatformUUID",
+      "MachineGuid",
+      "BUILTIN_CONTENT_KEY"
+    ],
+    "secretPatterns": [
+      "-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----",
+      "sk-[A-Za-z0-9]{32,}",
+      "AKIA[0-9A-Z]{16}",
+      "ghp_[A-Za-z0-9]{36}",
+      "xox[bp]-[A-Za-z0-9-]{20,}"
+    ]
+  },
+  "signing": {
+    "privateKeyFile": "keys/sign-private.pem"
+  },
+  "android": {
+    "_说明": "安卓 APK 加固策略。检测项与桌面端同名；root / emulator / multiOpen / proxy 在正常用户里也常见，默认只上报（银行项目通常要求阻断，可在项目策略里改成 block）",
+    "disableBackup": true,
+    "encryptSo": true,
+    "soExclude": [],
+    "stringEncrypt": true,
+    "stringExclude": [],
+    "_fileIntegrity": "全文件完整性（BK-014）：记录 APK 内每个文件指纹，运行时被改 / 被删 / 被加入文件即按 detections.integrity 处置",
+    "fileIntegrity": true,
+    "_hijack": "防界面劫持（免集成 SDK）：notice = 应用退到后台时提示用户（{app} 为应用名）；overlay = 被悬浮窗遮挡时不接收触摸 + Android 12 起隐藏其他应用悬浮窗",
+    "hijack": {
+      "notice": true,
+      "overlay": true,
+      "zh": "「{app}」已进入后台运行，请注意账号安全",
+      "en": "{app} is now running in the background"
+    },
+    "_dataEncrypt": "本地数据透明加密（BK-030，免集成 SDK）：业务代码通过 getSharedPreferences 打开的配置文件，键名 HMAC、值 AES-GCM，数据密钥由 Android Keystore 保护；旧版本明文数据照常读出、写入时自动转密文。skip 填不加密的配置文件名（例如需要与第三方库共享的文件）；默认配置文件（包名_preferences）始终不加密；sqlite = 原生核心接管系统 SQLite 的默认 VFS，本应用数据目录下的数据库 / WAL / 日志落盘即加密（ChaCha20，按页偏移），旧版本明文库首次启动自动转换；需要原生核心",
+    "dataEncrypt": {
+      "sharedPreferences": true,
+      "skip": [],
+      "sqlite": true
+    },
+    "_stripLogs": "日志删除（BK-028）：true = 删除业务代码的 Log.v/d/i/w/e/wtf、System.out/err 打印、printStackTrace；也可写成级别数组，如 [\"v\",\"d\",\"i\"]；false 不删",
+    "stripLogs": true,
+    "detections": {
+      "debugger": {
+        "action": "exit"
+      },
+      "injection": {
+        "action": "exit"
+      },
+      "hook": {
+        "action": "exit"
+      },
+      "integrity": {
+        "action": "exit"
+      },
+      "fridaPort": {
+        "action": "report"
+      },
+      "root": {
+        "action": "report"
+      },
+      "emulator": {
+        "action": "report"
+      },
+      "multiOpen": {
+        "action": "report"
+      },
+      "proxy": {
+        "action": "report"
+      },
+      "speedHack": {
+        "action": "report"
+      },
+      "screenCapture": {
+        "action": "ignore",
+        "protectWindows": false
+      },
+      "_mockLocation": "虚拟定位（免改源码：业务代码读经纬度时检查是否模拟位置）",
+      "mockLocation": {
+        "action": "report"
+      },
+      "_accessibility": "无障碍服务滥用：开启了非系统应用的无障碍服务（远控 / 自动点击 / 读屏窃密常用）；allow 填允许的包名（如读屏软件）",
+      "accessibility": {
+        "action": "report",
+        "allow": []
+      },
+      "screenShare": {
+        "action": "report"
+      },
+      "usbDebug": {
+        "action": "report"
+      },
+      "_remoteControl": "远程控制软件（TeamViewer QuickSupport、AnyDesk、向日葵、ToDesk、RustDesk 等被控端）已安装即上报；加固时在清单里按包名声明 queries（Android 11+ 包可见性）",
+      "remoteControl": {
+        "action": "report"
+      },
+      "_cloudPhone": "云手机 / 容器化 Android（docker / lxc / kubepods cgroup，redroid / vphone / armcloud 等硬件标识，或无传感器 + 无摄像头 + 恒满电充电）",
+      "cloudPhone": {
+        "action": "report"
+      },
+      "_memoryTool": "内存修改 / 破解工具（BK-020）：GameGuardian、GameKiller、烧饼修改器、八门神器、葫芦侠修改器、Lucky Patcher 等已安装即命中 D21；默认只上报",
+      "memoryTool": {
+        "action": "report"
+      }
+    },
+    "_antiDump": "防内存 dump：业务 DEX 加载后，原生层抹掉 ART 内存副本的魔数 / 校验和 / 签名（按特征搜索的一键脱壳工具找不到），并清零壳手里的明文缓冲区",
+    "antiDump": true,
+    "_soEphemeral": "SO 防盗用（落地即删）：应用 SO 每次启动解密到新的随机目录，被系统加载后立即删除磁盘文件；关闭则解密一次后缓存（启动更快，但磁盘上一直有明文 SO）",
+    "soEphemeral": true,
+    "_extract": "DEX 函数抽取：方法指令抽出另存（压缩 + 加密），DEX 里清零；extractHook = Android 10+ arm64 上 hook ART 的 LoadMethod，类加载时才回填（关闭则加载前一次回填）。需要原生核心",
+    "extract": true,
+    "extractHook": true,
+    "_java2c": "Java2C：选中方法的指令生成 C 代码编进原生核心（机器码，安装包里不再有这些方法的字节码）。include / auto 同 vmp；执行比原 Java 慢，只用于核心算法。需要原生核心",
+    "java2c": {
+      "include": [],
+      "auto": false
+    },
+    "_soPack": "SO 代码加壳：应用自带 .so 的 .text / .rodata 加密 + 加载桩（核对包名、按包名派生密钥）+ 运行期代码哈希比对防 hook；soPackExclude 排除个别库",
+    "soPack": true,
+    "soPackExclude": [],
+    "_vmp": "DEX 代码虚拟化（VMP）：选中方法的指令转成每次加固随机编码的虚拟指令，由原生核心里的解释器执行，DEX 里只剩调用解释器的桩。include 填「类全名」「类全名#方法名」「包名.*」（可用 * 通配）；auto = 自动选名称含 encrypt / sign / token / key 等的方法；maxMethods 上限。虚拟化方法执行比原生慢很多，只用于核心算法，不要选高频热点（如绘制、列表滚动）。构造函数自动跳过；支持 try/catch/finally、synchronized（异常表 + monitor 指令）。需要原生核心",
+    "vmp": {
+      "include": [],
+      "auto": false,
+      "maxMethods": 300
+    },
+    "_cff": "控制流平坦化（BK-007）：业务方法切块、打乱顺序、经状态变量分发；寄存器类型推导保证 ART 校验通过。include 为空 = 全部业务方法（构造函数、含 try/monitor 的方法自动跳过）；maxMethods 上限",
+    "cff": {
+      "enabled": false,
+      "include": [],
+      "maxMethods": 5000
+    },
+    "_soVmp": "SO 虚拟化（BK-012，arm64，不需要源码）：include 写「库名#函数名通配」或「函数名通配」，按符号表选函数（导出的 JNI 函数一定在）；翻译成随机编码的虚拟指令，原机器码抹掉。含向量运算 / LSE 原子指令的函数自动跳过。注意：会抛出 C++ 异常且需要跨该函数展开的函数不要选",
+    "soVmp": {
+      "include": [],
+      "maxFunctions": 500
+    },
+    "_sdk": "SDK（AAR / JAR）加固：rename 名称混淆、stripLogs 删日志、allowedPackages/allowedCerts 防第三方调用、soPack AAR 内 SO 加壳；vmp / java2c（BK-035，只对 AAR）：include 写原始「类名#方法名」，名称混淆后自动换算；soVmp 同 android.soVmp",
+    "sdk": {
+      "rename": true,
+      "stripLogs": true,
+      "allowedPackages": [],
+      "allowedCerts": [],
+      "soPack": true,
+      "vmp": {
+        "include": [],
+        "auto": false
+      },
+      "java2c": {
+        "include": [],
+        "auto": false
+      },
+      "soVmp": {
+        "include": []
+      }
+    }
+  },
+  "ios": {
+    "_说明": "iOS / macOS 源码加固策略。strings 字符串加密、cff 控制流平坦化、opaque 虚假控制流、guard 注入运行时防护；teamId 填正式签名的 Team ID 后启用重签名检测（I04）",
+    "strings": true,
+    "cff": true,
+    "opaque": true,
+    "guard": true,
+    "teamId": "",
+    "detections": {
+      "debugger": {
+        "action": "exit"
+      },
+      "injection": {
+        "action": "exit"
+      },
+      "jailbreak": {
+        "action": "report"
+      },
+      "fridaPort": {
+        "action": "report"
+      },
+      "resign": {
+        "action": "block"
+      },
+      "screenCapture": {
+        "action": "ignore"
+      },
+      "hook": {
+        "action": "block"
+      },
+      "swizzle": {
+        "action": "report"
+      },
+      "proxy": {
+        "action": "report"
+      },
+      "screenshot": {
+        "action": "report"
+      },
+      "mirror": {
+        "action": "report"
+      },
+      "_mockLocation": "虚拟定位：iOS 15+ 位置来源为软件模拟（isSimulatedBySoftware），或加载了虚拟定位插件",
+      "mockLocation": {
+        "action": "report"
+      },
+      "_integrity": "完整性（IPA 模式）：主程序代码段与包内资源被改 / 删 / 加",
+      "integrity": {
+        "action": "block"
+      },
+      "speed": {
+        "action": "report"
+      }
+    },
+    "_propertyObfuscation": "属性名混淆（ArkGuard -enable-property-obfuscation）+ 自动白名单（JSON 类型字段、路由参数键、字符串下标、原生模块用到的名字）；keepProperties 追加白名单。会改动对象属性名，需按应用回归后再开，默认关",
+    "propertyObfuscation": false,
+    "keepProperties": [],
+    "_rawEncrypt": "rawfile 加密：证书 / 密钥文件始终加密（certEncrypt）；rawEncrypt = 业务代码用 getRawFileContent('名字') 读取的其他文件也加密（界面 $rawfile 与按文件描述符读取的除外）",
+    "rawEncrypt": true,
+    "_clipboard": "防泄露：clipboardClear = 应用转后台时清空剪贴板（会影响用户到其他应用粘贴，默认关）。后台任务预览保护用 detections.screenCapture.protectWindows（隐私模式：任务列表预览为黑、任务本身不隐藏）",
+    "clipboardClear": false,
+    "_检测说明": "hook = fishhook 改写导入表（默认阻断）；swizzle = 网络关键方法被交换（部分统计 / APM SDK 也会交换，默认只上报）；proxy = 系统代理 / VPN 隧道（默认只上报）",
+    "stripLogs": true,
+    "backgroundBlur": true
+  },
+  "harmony": {
+    "_说明": "鸿蒙 ArkTS 源码加固策略（源到源，遵守华为规则：不加壳、不改 .abc）。arkGuard 叠加官方名称混淆；fingerprint 填正式签名证书指纹后启用重签名检测（H04）",
+    "strings": true,
+    "cff": true,
+    "opaque": true,
+    "guard": true,
+    "arkGuard": true,
+    "arkGuardRules": [
+      "-compact",
+      "-remove-log",
+      "-enable-toplevel-obfuscation"
+    ],
+    "fingerprint": "",
+    "detections": {
+      "debugger": {
+        "action": "exit"
+      },
+      "injection": {
+        "action": "exit"
+      },
+      "root": {
+        "action": "report"
+      },
+      "emulator": {
+        "action": "report"
+      },
+      "resign": {
+        "action": "block"
+      },
+      "usbDebug": {
+        "action": "report"
+      },
+      "screenCapture": {
+        "action": "report",
+        "protectWindows": false
+      },
+      "proxy": {
+        "action": "report"
+      },
+      "vpn": {
+        "action": "report"
+      },
+      "screenShare": {
+        "action": "report"
+      },
+      "accessibility": {
+        "action": "report",
+        "allow": []
+      },
+      "multiOpen": {
+        "action": "report"
+      },
+      "integrity": {
+        "action": "block"
+      },
+      "speed": {
+        "action": "report"
+      }
+    },
+    "_clipboard": "防泄露：clipboardClear = 应用转后台时清空剪贴板（会影响用户到其他应用粘贴，默认关）。后台任务预览保护用 detections.screenCapture.protectWindows（隐私模式：任务列表预览为黑、任务本身不隐藏）",
+    "clipboardClear": false,
+    "_hijack": "防界面劫持：应用窗口被切到后台（隐藏）时发系统通知提醒用户（hijackMessage 可自定义 zh / en 文案）；false 关闭。hijackRequestNotify = 首次启动请求通知权限（用户未开通知时提醒发不出）",
+    "hijack": true,
+    "hijackRequestNotify": false,
+    "_pins": "证书固定：{ \"api.bank.com\": [\"服务器公钥 SHA-256 base64（node shield.mjs pin https://api.bank.com）\"] }，写入 network_config.json，公钥不符即拒绝连接；pinExpiration 默认一年后",
+    "pins": {},
+    "_data": "prefsEncrypt = Preferences 透明加密；certEncrypt = rawfile 里的证书 / 密钥文件加密（certExclude 排除；系统网络配置与原生代码引用的自动跳过）",
+    "prefsEncrypt": true,
+    "certEncrypt": true,
+    "certExclude": [],
+    "_nativeProt": "nativeBind = 原生库防盗用（加载时核对 appId 中的包名）；nativeHide = 单库模块隐藏符号、去符号表；subst = C / C++ 位运算指令替换",
+    "nativeBind": true,
+    "nativeHide": true,
+    "subst": true,
+    "_weave": "检测因子织入：entry 模块每个文件随机挑 N 个业务函数入口插入节流检测（0 关闭）",
+    "weave": 2,
+    "_deep": "深度混淆：rename = 局部参数 / 变量 / 局部函数改随机名；numbers = 整数常量改写为异或表达式；expressions = 位运算改写为等价混合布尔算术；stringExclude = 不参与字符串加密的正则（如 [\"^https://cdn\\\\.\", \"^[A-Z_]+$\"]）",
+    "rename": true,
+    "numbers": true,
+    "expressions": true,
+    "stringExclude": []
+  },
+  "web": {
+    "_说明": "H5 / 微信小程序 JS 加固。domains 为 H5 域名绑定（如 [\"bank.example.com\", \".example.com\"]），不在这些域名下运行就跳转到 domainRedirect；exclude 为不处理的文件（正则）",
+    "domains": [],
+    "domainRedirect": "about:blank",
+    "disableConsole": true,
+    "debugProtection": true,
+    "cffThreshold": 0.75,
+    "deadCodeThreshold": 0.3,
+    "exclude": [],
+    "reservedStrings": []
+  },
+  "desktop": {
+    "_native": "桌面原生程序（Linux ELF；Windows PE / macOS Mach-O 开发中）：antiDebug 启动反调试、integrity 解密后代码哈希校验；vmp.include = 要虚拟化的函数名通配（只支持 arm64，需要符号表）",
+    "native": {
+      "antiDebug": true,
+      "integrity": true,
+      "vmp": {
+        "include": []
+      }
+    }
+  }
+}

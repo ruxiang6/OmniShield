@@ -1,0 +1,531 @@
+// SLB-Shield 服务端（私有化部署，零第三方依赖，只用 Node 内置模块）
+//
+//  一、加固服务（H-01 本地化/私有化部署、H-03 不限次数自动化、H-05 命令行+服务两种接入、H-11 策略与日志可视化）
+//      POST /api/admin/jobs/harden   上传工程 zip（含 out/ 与 package.json）→ 后台加固 → 下载加固后的 zip
+//      POST /api/admin/jobs/scan     上传安装包（.exe .dmg .AppImage .deb）→ 后台复检
+//      GET  /api/admin/jobs[/:id[/log|/result]]
+//  二、客户端运行时后端（D-06 环境上报、D-15 策略下发、D-19 重打包识别、E-08 防中间人）
+//      POST /api/v1/risk     风险事件上报
+//      POST /api/v1/policy   拉取下发策略（处置动作覆盖、设备吊销）
+//      POST /api/v1/attest   在线证明：度量值（加载器哈希 / 清单摘要 / Fuse）+ 授权码 → 下发托管密钥
+//      所有响应都带服务端 Ed25519 签名并回显客户端随机数，客户端验签通过才采信
+//  三、控制台：GET /  （统计报表 H-04、风险事件、设备、构建、策略编辑、加固任务）
+//
+// 启动：node shield.mjs serve --port 8790 [--data 数据目录]   或 docker compose up -d（见 server/Dockerfile）
+import http from 'http'
+import { spawn } from 'child_process'
+import { createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, timingSafeEqual, verify, sign, diffieHellman, hkdfSync, createCipheriv } from 'crypto'
+import { appendFileSync, copyFileSync, createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'fs'
+import { dirname, join, basename, relative } from 'path'
+import { fileURLToPath } from 'url'
+import { canonical, edSign, PROJECT_ROOT } from '../core/util.mjs'
+import { listBuilds, loadBuild, saveBuild, BUILDS_DIR } from '../core/build-record.mjs'
+import { stats as hardenStats, history } from '../core/report.mjs'
+
+const HERE = dirname(fileURLToPath(import.meta.url))
+// 「金融严格」预设：银行招标通常要求 Root / 越狱 / 模拟器 / 虚拟机 / 多开 / 代理一律阻断
+const STRICT = {
+  runtime: { detections: { vm: { action: 'block' }, proxy: { action: 'block' }, remoteControl: { action: 'warn' }, analysisTools: { action: 'block' } } },
+  android: { vmp: { auto: true, maxMethods: 200 }, detections: { remoteControl: { action: 'warn' }, memoryTool: { action: 'warn' }, root: { action: 'block' }, emulator: { action: 'block' }, multiOpen: { action: 'block' }, proxy: { action: 'block' }, fridaPort: { action: 'block' }, screenCapture: { action: 'ignore', protectWindows: true }, mockLocation: { action: 'block' }, accessibility: { action: 'warn' }, screenShare: { action: 'block' }, usbDebug: { action: 'report' } } },
+  ios: { detections: { jailbreak: { action: 'block' }, fridaPort: { action: 'block' }, screenCapture: { action: 'report' }, mockLocation: { action: 'block' } } },
+  harmony: { detections: { root: { action: 'block' }, emulator: { action: 'block' }, usbDebug: { action: 'report' }, screenCapture: { action: 'report', protectWindows: true }, proxy: { action: 'block' }, screenShare: { action: 'block' }, accessibility: { action: 'warn' }, multiOpen: { action: 'block' } } }
+}
+const SHIELD = join(HERE, '..')
+
+export async function start({ port = 8790, data, local = false, token } = {}) {
+  const DATA = data || process.env.SHIELD_DATA || join(SHIELD, 'server-data')
+  mkdirSync(join(DATA, 'jobs'), { recursive: true })
+  const F = (n) => join(DATA, n)
+  const readJson = (n, d) => {
+    try {
+      return JSON.parse(readFileSync(F(n), 'utf8'))
+    } catch {
+      return d
+    }
+  }
+  const writeJson = (n, v) => writeFileSync(F(n), JSON.stringify(v, null, 2))
+
+  // ── 密钥与配置 ────────────────────────────────
+  if (!existsSync(F('server-key.pem'))) {
+    const { privateKey } = generateKeyPairSync('ed25519')
+    writeFileSync(F('server-key.pem'), privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 })
+  }
+  const serverKey = createPrivateKey(readFileSync(F('server-key.pem')))
+  const serverPub = createPublicKey(serverKey).export({ type: 'spki', format: 'pem' }).toString()
+  // 移动端用 ECDSA P-256 验签（Android 13 以下没有 Ed25519；iOS / 鸿蒙同样原生支持 P-256）
+  if (!existsSync(F('server-ec.pem'))) {
+    const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+    writeFileSync(F('server-ec.pem'), privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 })
+  }
+  const serverEc = createPrivateKey(readFileSync(F('server-ec.pem')))
+  const serverEcPub = createPublicKey(serverEc).export({ type: 'spki', format: 'der' }).toString('base64')
+  const cfg = readJson('config.json', null) || (() => {
+    const c = { adminToken: randomBytes(24).toString('base64url'), maxDevicesPerLicense: 2, ticketHours: 24 }
+    writeJson('config.json', c)
+    return c
+  })()
+  const adminToken = token || process.env.SHIELD_ADMIN_TOKEN || cfg.adminToken
+  // 授权公钥：用来验证客户的 RUA1 授权码（与应用内置公钥同一把）
+  const licensePub = (() => {
+    if (process.env.SHIELD_LICENSE_PUBKEY) return process.env.SHIELD_LICENSE_PUBKEY
+    for (const f of [F('license-public.pem'), join(PROJECT_ROOT, '密钥与密钥生成与步骤', '私钥', 'public.pem')]) if (existsSync(f)) return readFileSync(f, 'utf8')
+    return ''
+  })()
+
+  // ── 存储 ────────────────────────────────────
+  const devices = readJson('devices.json', {})
+  const saveDevices = (() => {
+    let t = null
+    return () => {
+      if (t) return
+      t = setTimeout(() => {
+        t = null
+        writeJson('devices.json', devices)
+      }, 1000)
+    }
+  })()
+  const event = (e) => appendFileSync(F('events.jsonl'), JSON.stringify({ at: new Date().toISOString(), ...e }) + '\n')
+  const events = (limit = 300) => {
+    if (!existsSync(F('events.jsonl'))) return []
+    const lines = readFileSync(F('events.jsonl'), 'utf8').split('\n').filter(Boolean)
+    return lines.slice(-limit).map((l) => JSON.parse(l)).reverse()
+  }
+  const revoked = () => readJson('revoked.json', { devices: [], licenses: [] })
+  const overrides = () => readJson('policy-overrides.json', { global: {}, builds: {} })
+
+  // ── 工具 ────────────────────────────────────
+  const send = (res, code, body, type = 'application/json') => {
+    const b = Buffer.isBuffer(body) ? body : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))
+    res.writeHead(code, { 'content-type': type, 'content-length': b.length, 'x-content-type-options': 'nosniff', 'cache-control': 'no-store' })
+    res.end(b)
+  }
+  const signed = (res, req, data) => {
+    const d = { ...data, nonce: req.body?.nonce, ts: Date.now() }
+    const raw = canonical(d)
+    // sig：Ed25519（桌面端，对 canonical(data) 验签）；raw + sigEc：ECDSA P-256（移动端，对 raw 原文验签后再解析）
+    send(res, 200, { data: d, sig: edSign(serverKey, raw), raw, sigEc: sign('sha256', Buffer.from(raw), serverEc).toString('base64') })
+  }
+  const readBody = (req, limit = 2 << 20) =>
+    new Promise((resolve, reject) => {
+      const chunks = []
+      let n = 0
+      req.on('data', (c) => {
+        n += c.length
+        if (n > limit) {
+          reject(new Error('body too large'))
+          req.destroy()
+        } else chunks.push(c)
+      })
+      req.on('end', () => resolve(Buffer.concat(chunks)))
+      req.on('error', reject)
+    })
+  const saveUpload = (req, file, limit = 1 << 30) =>
+    new Promise((resolve, reject) => {
+      let n = 0
+      const w = createWriteStream(file)
+      req.on('data', (c) => {
+        n += c.length
+        if (n > limit) {
+          req.destroy()
+          reject(new Error('文件过大'))
+        }
+      })
+      req.pipe(w)
+      w.on('finish', () => resolve(n))
+      w.on('error', reject)
+    })
+  const isAdmin = (req) => {
+    const h = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '')
+    const a = Buffer.from(h)
+    const b = Buffer.from(adminToken)
+    return a.length === b.length && timingSafeEqual(a, b)
+  }
+
+  // 简单限流：每个 IP 每分钟 120 次客户端请求
+  const rate = new Map()
+  const limited = (ip) => {
+    const m = Math.floor(Date.now() / 60000)
+    const k = `${ip}|${m}`
+    const n = (rate.get(k) || 0) + 1
+    rate.set(k, n)
+    if (rate.size > 5000) for (const key of rate.keys()) if (!key.endsWith(`|${m}`)) rate.delete(key)
+    return n > 120
+  }
+
+  // ── 客户端度量值核对（D-19 重打包 / 被改客户端识别） ───────────────
+  function checkMeasure(body) {
+    let build
+    try {
+      build = loadBuild(String(body.buildId || '').replace(/[^\w-]/g, ''))
+    } catch {
+      return { ok: false, reason: 'unknown-build' }
+    }
+    const m = body.measure || {}
+    const problems = []
+    // 移动端构建：按构建记录里的 expect 逐项比对（安卓 = 签名证书 SHA-256）
+    if (build.platform && build.platform !== 'electron') {
+      for (const [k, v] of Object.entries(build.expect || {})) if (m[k] !== v) problems.push(k)
+      return { ok: !problems.length, build, problems }
+    }
+    if (build.shell?.loaderHash && m.loader !== build.shell.loaderHash) problems.push('loader')
+    if (m.wire !== undefined && m.wire !== build.fusePrefix) problems.push('fuse')
+    const digests = Object.values(build.platforms || {}).map((p) => p.manifestDigest)
+    if (digests.length && m.manifest && !digests.includes(m.manifest)) problems.push('manifest')
+    if (!m.manifest) problems.push('manifest-missing')
+    const headers = Object.values(build.platforms || {}).map((p) => p.asarHeaderHash)
+    if (m.asarHeader && headers.length && !headers.includes(m.asarHeader)) problems.push('asar')
+    return { ok: !problems.length, build, problems }
+  }
+
+  function touchDevice(body, req, extra = {}) {
+    const id = String(body.device || '').slice(0, 64)
+    if (!id) return
+    const d = (devices[id] ||= { first: new Date().toISOString(), risks: 0 })
+    Object.assign(d, { last: new Date().toISOString(), buildId: body.buildId, platform: body.platform, arch: body.arch, appVersion: body.appVersion, channel: body.channel || d.channel || "", ip: req.socket.remoteAddress }, extra)
+    saveDevices()
+  }
+
+  function verifyLicense(token, machine) {
+    if (!licensePub) return { ok: false, reason: 'server-no-license-key' }
+    const [prefix, body, sig] = String(token || '').replace(/\s+/g, '').split('.')
+    if (prefix !== 'RUA1' || !body || !sig) return { ok: false, reason: 'license-format' }
+    if (!verify(null, Buffer.from(`${prefix}.${body}`), createPublicKey(licensePub), Buffer.from(sig, 'base64url'))) return { ok: false, reason: 'license-signature' }
+    const p = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'))
+    if (machine && p.m !== machine) return { ok: false, reason: 'license-machine' }
+    if (Date.now() >= p.exp) return { ok: false, reason: 'license-expired' }
+    if (revoked().licenses.includes(p.id)) return { ok: false, reason: 'license-revoked' }
+    return { ok: true, payload: p }
+  }
+
+  // ── 加固任务（子进程运行 shield.mjs，日志实时落盘） ───────────────
+  const jobs = new Map()
+  for (const d of readdirSync(F('jobs'))) {
+    const j = readJson(`jobs/${d}/job.json`, null)
+    if (j) jobs.set(j.id, { ...j, state: j.state === 'running' ? 'failed' : j.state })
+  }
+  const saveJob = (j) => writeFileSync(join(F('jobs'), j.id, 'job.json'), JSON.stringify(j, null, 2))
+  function runJob(kind, input, meta = {}) {
+    const id = `${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`
+    const dir = join(F('jobs'), id)
+    mkdirSync(dir, { recursive: true })
+    const j = { id, kind, state: 'running', createdAt: new Date().toISOString(), ...meta }
+    jobs.set(id, j)
+    saveJob(j)
+    return { id, dir, j }
+  }
+  function spawnShield(j, dir, args, cwd, after) {
+    const logf = createWriteStream(join(dir, 'log.txt'))
+    // 客户端（Electron）里 process.execPath 是 Electron 本身：以 Node 模式运行加固引擎
+    const p = spawn(process.execPath, [join(SHIELD, 'shield.mjs'), ...args], { cwd, env: { ...process.env, FORCE_COLOR: '0', ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}) } })
+    p.stdout.pipe(logf, { end: false })
+    p.stderr.pipe(logf, { end: false })
+    p.on('close', async (code) => {
+      try {
+        if (code === 0 && after) await after()
+        j.state = code === 0 ? 'done' : 'failed'
+      } catch (e) {
+        logf.write(`\n✖ ${e.message}\n`)
+        j.state = 'failed'
+      }
+      j.finishedAt = new Date().toISOString()
+      logf.end()
+      saveJob(j)
+    })
+  }
+  async function zipDir(src, out) {
+    const { zipSync } = await importFflate()
+    const files = {}
+    const walk = (d, pre = '') => {
+      for (const e of readdirSync(d, { withFileTypes: true })) {
+        const p = join(d, e.name)
+        if (e.isDirectory()) walk(p, `${pre}${e.name}/`)
+        else files[`${pre}${e.name}`] = readFileSync(p)
+      }
+    }
+    walk(src)
+    writeFileSync(out, Buffer.from(zipSync(files, { level: 6 })))
+  }
+  async function importFflate() {
+    const { createRequire } = await import('module')
+    try {
+      return createRequire(join(PROJECT_ROOT, 'package.json'))('fflate')
+    } catch {
+      return createRequire(import.meta.url)('fflate')
+    }
+  }
+
+  // ── 路由 ────────────────────────────────────
+  const server = http.createServer(async (req, res) => {
+    const u = new URL(req.url, 'http://x')
+    const path = u.pathname
+    try {
+      // 客户端接口
+      if (path.startsWith('/api/v1/')) {
+        if (req.method !== 'POST') return send(res, 405, { error: 'method' })
+        if (limited(req.socket.remoteAddress)) return send(res, 429, { error: 'rate' })
+        req.body = JSON.parse((await readBody(req)).toString('utf8') || '{}')
+        const body = req.body
+        if (typeof body.nonce !== 'string' || Math.abs(Date.now() - Number(body.ts || 0)) > 10 * 60_000) return send(res, 400, { error: 'stale' })
+        const mc = checkMeasure(body)
+        const rv = revoked()
+        const devRevoked = rv.devices.includes(body.device)
+        if (path === '/api/v1/risk') {
+          const evs = Array.isArray(body.events) ? body.events.slice(0, 100) : []
+          for (const e of evs) event({ type: 'risk', device: body.device, buildId: body.buildId, platform: body.platform, appVersion: body.appVersion, channel: body.channel || "", code: e.code, name: e.name, detail: e.detail, action: e.action })
+          touchDevice(body, req, { risks: (devices[body.device]?.risks || 0) + evs.length, tampered: !mc.ok ? mc.problems : undefined })
+          if (!mc.ok && mc.reason !== 'unknown-build') event({ type: 'tampered', device: body.device, buildId: body.buildId, problems: mc.problems })
+          return signed(res, req, { ok: true })
+        }
+        if (path === '/api/v1/policy') {
+          touchDevice(body, req)
+          const o = overrides()
+          const detections = { ...(o.global?.detections || {}), ...(o.builds?.[body.buildId]?.detections || {}) }
+          return signed(res, req, { policy: { detections, revoked: devRevoked } })
+        }
+        if (path === '/api/v1/attest') {
+          const deny = (reason) => {
+            event({ type: 'attest-deny', device: body.device, buildId: body.buildId, reason, problems: mc.problems })
+            return signed(res, req, { ok: false, reason })
+          }
+          if (devRevoked) return deny('device-revoked')
+          if (!mc.ok) return deny(mc.reason || `tampered:${mc.problems.join(',')}`)
+          let lic = null
+          if (body.license) {
+            const v = verifyLicense(body.license, body.machine)
+            if (!v.ok) return deny(v.reason)
+            lic = v.payload
+            // 一个授权码最多绑定 N 台设备（防共享）
+            const bound = Object.entries(devices).filter(([id, d]) => d.licenseId === lic.id && id !== body.device)
+            if (bound.length >= (cfg.maxDevicesPerLicense || 2)) return deny('license-device-limit')
+          }
+          const names = Array.isArray(body.names) ? body.names : []
+          const want = names.length ? names : Object.keys(mc.build.secrets || {})
+          const eph = generateKeyPairSync('x25519')
+          const shared = diffieHellman({ privateKey: eph.privateKey, publicKey: createPublicKey({ key: Buffer.from(String(body.eph), 'base64'), format: 'der', type: 'spki' }) })
+          const k = Buffer.from(hkdfSync('sha256', shared, Buffer.from(mc.build.buildId), Buffer.from('slb-shield/secret'), 32))
+          const secrets = {}
+          for (const n of want) {
+            if (!mc.build.secrets?.[n]) continue
+            const iv = randomBytes(12)
+            const c = createCipheriv('aes-256-gcm', k, iv)
+            c.setAAD(Buffer.from(n))
+            const ct = Buffer.concat([c.update(Buffer.from(mc.build.secrets[n], 'base64')), c.final()])
+            secrets[n] = Buffer.concat([iv, c.getAuthTag(), ct]).toString('base64')
+          }
+          const ephPub = eph.publicKey.export({ type: 'spki', format: 'der' }).toString('base64')
+          touchDevice(body, req, lic ? { licenseId: lic.id } : {})
+          event({ type: 'attest-ok', device: body.device, buildId: body.buildId, license: lic?.id })
+          return signed(res, req, { ok: true, eph: ephPub, secrets, expiresAt: Date.now() + (cfg.ticketHours || 24) * 3600_000 })
+        }
+        return send(res, 404, { error: 'not found' })
+      }
+
+      if (path === '/api/mode') return send(res, 200, { local })
+      if (path === '/api/pubkey') return send(res, 200, serverPub, 'text/plain')
+      if (path === '/api/pubkey-ec') return send(res, 200, serverEcPub, 'text/plain')
+      if (path === '/healthz') return send(res, 200, { ok: true })
+      if (path === '/' || path === '/tool') return send(res, 200, readFileSync(join(HERE, 'tool.html')), 'text/html; charset=utf-8')
+      if (path === '/console') return send(res, 200, readFileSync(join(HERE, 'console.html')), 'text/html; charset=utf-8')
+
+      // 管理接口
+      if (path.startsWith('/api/admin/')) {
+        if (!isAdmin(req)) return send(res, 401, { error: 'unauthorized' })
+        const seg = path.split('/').slice(3)
+        if (seg[0] === 'overview') {
+          const evs = events(5000)
+          const dv = Object.values(devices)
+          const byCode = {}
+          for (const e of evs.filter((x) => x.type === 'risk')) byCode[`${e.code} ${e.name}`] = (byCode[`${e.code} ${e.name}`] || 0) + 1
+          return send(res, 200, {
+            serverPublicKey: serverPub,
+            serverEcPublicKey: serverEcPub,
+            devices: dv.length,
+            activeToday: dv.filter((d) => Date.now() - Date.parse(d.last) < 86400_000).length,
+            tamperedDevices: dv.filter((d) => d.tampered?.length).length,
+            riskEvents: evs.filter((x) => x.type === 'risk').length,
+            byCode,
+            harden: hardenStats(),
+            builds: listBuilds().length,
+            jobs: [...jobs.values()].filter((j) => j.state === 'running').length
+          })
+        }
+        if (seg[0] === 'directions') {
+          // 加固方向（统一入口用）：公共能力 + 各方向专用实现 + 本机环境是否满足
+          const { COMMON, DIRECTIONS } = await import('../platforms/index.mjs')
+          const env = (await import('../core/env.mjs')).checkEnv()
+          return send(res, 200, { common: COMMON, platform: env.platform, directions: Object.entries(DIRECTIONS).map(([id, d]) => ({ id, name: d.name, dir: d.dir, status: d.status, inputs: d.inputs, features: d.features, uses: d.uses, env: env.directions[id] })) })
+        }
+        if (seg[0] === 'events') return send(res, 200, events(+(u.searchParams.get('limit') || 300)))
+        if (seg[0] === 'devices') return send(res, 200, devices)
+        if (seg[0] === 'history') return send(res, 200, history().slice(-300).reverse())
+        if (seg[0] === 'builds' && req.method === 'GET') return send(res, 200, listBuilds().map(({ seed, secrets, ...b }) => ({ ...b, secrets: Object.keys(secrets || {}) })))
+        if (seg[0] === 'builds' && req.method === 'POST') {
+          // 本地加固后把构建记录推到服务端（含在线托管密钥）
+          const rec = JSON.parse((await readBody(req, 8 << 20)).toString('utf8'))
+          if (!/^[\w-]+$/.test(rec.buildId || '')) return send(res, 400, { error: 'buildId' })
+          saveBuild(rec)
+          return send(res, 200, { ok: true })
+        }
+        if (seg[0] === 'policy') {
+          if (req.method === 'PUT') {
+            const v = JSON.parse((await readBody(req)).toString('utf8'))
+            writeJson('policy-overrides.json', v)
+            event({ type: 'admin', action: 'policy-update' })
+          }
+          return send(res, 200, overrides())
+        }
+        if (seg[0] === 'revoke') {
+          const v = JSON.parse((await readBody(req)).toString('utf8') || '{}')
+          const r = revoked()
+          const list = v.kind === 'license' ? r.licenses : r.devices
+          if (v.undo) list.splice(list.indexOf(v.id) >>> 0, list.includes(v.id) ? 1 : 0)
+          else if (v.id && !list.includes(v.id)) list.push(v.id)
+          writeJson('revoked.json', r)
+          event({ type: 'admin', action: v.undo ? 'unrevoke' : 'revoke', kind: v.kind, id: v.id })
+          return send(res, 200, r)
+        }
+        if (seg[0] === 'revoked') return send(res, 200, revoked())
+        if (seg[0] === 'uploads' && req.method === 'POST') {
+          // 先上传签名证书等附件，返回引用号；加固任务里用 ks=<引用号>
+          mkdirSync(F('uploads'), { recursive: true })
+          const ref = `${Date.now().toString(36)}-${randomBytes(4).toString('hex')}-${basename(u.searchParams.get('name') || 'file').replace(/[^\w.\-]/g, '_')}`
+          await saveUpload(req, join(F('uploads'), ref), 64 << 20)
+          return send(res, 200, { ref })
+        }
+        if (seg[0] === 'jobs') {
+          if (req.method === 'POST' && seg[1] === 'auto') {
+            // 拖进来什么都行：安装包（.apk .ipa .exe .dmg .AppImage .deb）或工程 zip（Xcode / 鸿蒙 / Electron），产出加固后的安装包或工程
+            const name = basename(u.searchParams.get('name') || 'input.bin').replace(/[^\w.\-\u4e00-\u9fa5]/g, '_')
+            const { id, dir, j } = runJob('auto', null, { name, preset: u.searchParams.get('preset') || 'standard' })
+            const input = join(dir, name)
+            await saveUpload(req, input)
+            let target = input
+            if (/\.zip$/i.test(name)) {
+              const work = join(dir, 'in')
+              mkdirSync(work)
+              const { unzipSync } = await importFflate()
+              for (const [n, b] of Object.entries(unzipSync(readFileSync(input)))) {
+                if (n.endsWith('/') || n.split('/').includes('..') || n.startsWith('__MACOSX/')) continue
+                const p = join(work, n)
+                mkdirSync(dirname(p), { recursive: true })
+                writeFileSync(p, b)
+              }
+              const isRoot = (d) => readdirSync(d).some((f) => f.endsWith('.xcodeproj') || f === 'build-profile.json5' || f === 'settings.gradle' || f === 'settings.gradle.kts' || f === 'app.json' || /\.html?$/i.test(f)) || (existsSync(join(d, 'package.json')) && existsSync(join(d, 'out')))
+              target = isRoot(work) ? work : join(work, readdirSync(work).find((d) => statSync(join(work, d)).isDirectory() && isRoot(join(work, d))) || '')
+            }
+            const ext = /\.(apk|ipa|aab|aar|jar|hap|hsp|exe|dmg|appimage|deb)$/i.exec(name)?.[1]
+            const outName = ext ? name.replace(new RegExp(`\\.${ext}$`, 'i'), `-shield.${ext}`) : `${basename(target)}-shield`
+            const out = join(dir, 'output', outName)
+            mkdirSync(join(dir, 'output'), { recursive: true })
+            const args = ['harden', target, '--out', out]
+            const q = (k) => u.searchParams.get(k)
+            // 用户在界面上选的加固方向：输入不属于这些方向时直接报错，不会误加固
+            if (/^[a-z,]{1,80}$/.test(q('target') || '')) args.push('--target', q('target'))
+            if (q('ks')) args.push('--ks', join(F('uploads'), basename(q('ks'))), '--ks-pass', q('ksPass') || '', '--ks-alias', q('ksAlias') || '', '--key-pass', q('keyPass') || q('ksPass') || '')
+            if (q('identity')) args.push('--identity', q('identity'))
+            const chs = ext === 'apk' && (q('channels') || '').split(/[,\s，、]+/).map((x) => x.trim()).filter((x) => x && /^[\w.\-\u4e00-\u9fa5]{1,64}$/.test(x))
+            const chDir = join(dir, 'output', 'channels')
+            if (chs?.length) args.push('--channels', chs.join(','), '--out-dir', chDir)
+            // 代码虚拟化：指定类 / 方法（类全名、类全名#方法名、包名.*）
+            const vmInc = ['apk', 'aab'].includes(ext) ? (q('vmp') || '').split(/[,\s，、]+/).map((x) => x.trim()).filter((x) => x && /^[\w.$*#<>]{1,200}$/.test(x)).slice(0, 200) : []
+            if (j.preset === 'strict' || vmInc.length) {
+              const pol = JSON.parse(JSON.stringify(j.preset === 'strict' ? STRICT : {}))
+              if (vmInc.length) pol.android = { ...(pol.android || {}), vmp: { ...(pol.android?.vmp || {}), include: vmInc } }
+              const pf = join(dir, 'policy.json')
+              writeFileSync(pf, JSON.stringify(pol))
+              args.push('--policy', pf)
+            }
+            j.target = relative(dir, target)
+            spawnShield(j, dir, args, dir, async () => {
+              if (!existsSync(out)) throw new Error('没有产出文件')
+              if (statSync(out).isDirectory()) {
+                await zipDir(out, `${out}.zip`)
+                j.result = `${outName}.zip`
+              } else if (chs?.length && existsSync(chDir)) {
+                // 多渠道：主包 + 各渠道包一起打成 zip 下载
+                copyFileSync(out, join(chDir, outName))
+                await zipDir(chDir, `${out}-channels.zip`)
+                j.result = `${outName}-channels.zip`
+              } else j.result = outName
+              j.output = out
+            })
+            return send(res, 200, { id })
+          }
+          if (req.method === 'POST' && seg[1] === 'harden') {
+            const { id, dir, j } = runJob('harden', null, { name: u.searchParams.get('name') || 'upload.zip' })
+            const work = join(dir, 'work')
+            mkdirSync(work)
+            if (String(req.headers['content-type']).includes('json')) {
+              // 私有化部署在打包机上：直接指定本机工程目录（就地加固）
+              const v = JSON.parse((await readBody(req)).toString('utf8'))
+              if (!v.path || !existsSync(join(v.path, 'out'))) return send(res, 400, { error: '目录里没有 out/' })
+              j.path = v.path
+              spawnShield(j, dir, ['prepare', '--root', v.path], v.path)
+              return send(res, 200, { id })
+            }
+            await saveUpload(req, join(dir, 'input.zip'))
+            const { unzipSync } = await importFflate()
+            const files = unzipSync(readFileSync(join(dir, 'input.zip')))
+            for (const [n, b] of Object.entries(files)) {
+              if (n.endsWith('/') || n.includes('..')) continue
+              const p = join(work, n)
+              mkdirSync(dirname(p), { recursive: true })
+              writeFileSync(p, b)
+            }
+            const root = existsSync(join(work, 'out')) ? work : join(work, readdirSync(work).find((d) => existsSync(join(work, d, 'out'))) || '')
+            spawnShield(j, dir, ['prepare', '--root', root], root, () => zipDir(join(root, 'out'), join(dir, 'result.zip')))
+            return send(res, 200, { id })
+          }
+          if (req.method === 'POST' && seg[1] === 'scan') {
+            const name = basename(u.searchParams.get('name') || 'package.bin').replace(/[^\w.\-一-龥]/g, '_')
+            const { id, dir, j } = runJob('scan', null, { name })
+            await saveUpload(req, join(dir, name))
+            spawnShield(j, dir, ['scan', join(dir, name)], dir, null)
+            return send(res, 200, { id })
+          }
+          if (!seg[1]) return send(res, 200, [...jobs.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 100))
+          const j = jobs.get(seg[1])
+          if (!j) return send(res, 404, { error: 'job' })
+          const dir = join(F('jobs'), j.id)
+          if (seg[2] === 'log') return send(res, 200, existsSync(join(dir, 'log.txt')) ? readFileSync(join(dir, 'log.txt')) : '', 'text/plain; charset=utf-8')
+          if (seg[2] === 'result') {
+            const f = j.result ? join(dir, 'output', j.result) : join(dir, 'result.zip')
+            if (!existsSync(f)) return send(res, 404, { error: 'no result' })
+            const fname = j.result || `hardened-${j.id}.zip`
+            res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': statSync(f).size, 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(fname)}` })
+            return createReadStream(f).pipe(res)
+          }
+          if (seg[2] === 'reveal' && local) {
+            // 本地客户端：在 Finder / 资源管理器里显示产出文件
+            const f = j.result ? join(dir, 'output', j.result) : dir
+            if (process.platform === 'darwin') spawn('open', ['-R', f])
+            else if (process.platform === 'win32') spawn('explorer', [`/select,${f}`])
+            else spawn('xdg-open', [dirname(f)])
+            return send(res, 200, { ok: true, path: f })
+          }
+          if (req.method === 'DELETE') {
+            rmSync(dir, { recursive: true, force: true })
+            jobs.delete(j.id)
+            return send(res, 200, { ok: true })
+          }
+          return send(res, 200, j)
+        }
+        return send(res, 404, { error: 'not found' })
+      }
+      send(res, 404, { error: 'not found' })
+    } catch (e) {
+      send(res, 500, { error: String(e.message || e).slice(0, 200) })
+    }
+  })
+  await new Promise((r) => server.listen(port, local ? '127.0.0.1' : process.env.SHIELD_HOST || '0.0.0.0', r))
+  port = server.address().port
+  console.log(`SLB-Shield ${local ? '本机加固工具' : '服务端'}已启动  http://127.0.0.1:${port}/   数据目录 ${DATA}`)
+  console.log(`  构建记录目录：${BUILDS_DIR}`)
+  console.log(`  管理员令牌：${process.env.SHIELD_ADMIN_TOKEN ? '（来自环境变量 SHIELD_ADMIN_TOKEN）' : adminToken}`)
+  console.log(`  服务端公钥（填进 policy.server.serverPublicKey）：\n${serverPub}`)
+  console.log(`  移动端服务端公钥（填进 policy.server.serverEcPublicKey）：${serverEcPub}`)
+  if (!licensePub) console.log('  ! 未配置授权公钥（SHIELD_LICENSE_PUBKEY 或 数据目录/license-public.pem），在线证明将不能校验授权码')
+  return server
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) start({ port: +(process.env.PORT || 8790) })
