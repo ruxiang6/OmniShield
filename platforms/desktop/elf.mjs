@@ -26,7 +26,7 @@ export async function hardenElf(input, policy, opts = {}) {
   if (src[4] !== 2) throw new Error('只支持 64 位 ELF（x86_64 / arm64）')
   const pats = (P.vmp?.include || []).map(glob)
   const r = packSo(src, null, { desktop: true, antiDebug: P.antiDebug !== false, integrity: P.integrity !== false, vmp: pats.length ? (fn) => pats.some((g) => g.test(fn)) : null, vmpMax: P.vmp?.maxFunctions })
-  if (r.skip) throw new Error(`无法加固：${r.skip}`)
+  if (r.skip) throw new Error(`无法加固：${r.skip}${/PT_NOTE/.test(r.skip) ? '（加载桩要占用 PT_NOTE 段；zig、部分 musl 工具链默认不生成，请加 -Wl,--build-id 重新链接）' : ''}`)
   // 静态复检：按产物参数还原加密区段，必须与原文件一致；明文不能残留
   const u = unpackForVerify(r.buf)
   const orig = (vaddr, size) => {
