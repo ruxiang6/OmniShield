@@ -87,21 +87,75 @@ function inspectHap(file, policy, work, add) {
     add(ratio > 30 ? 'warn' : 'ok', 'obf', `${name}/${rel}：函数 ${fnames.length} 个，可读函数名占 ${ratio}%${paths ? `，源码路径 ${paths} 处` : ''}${ratio > 30 ? '：看起来未做名称混淆，建议开启 ArkGuard（源码模式加固会自动开启）' : ''}`)
   }
   // 资源里的明文配置
-  for (const f of walk(join(dir, 'resources')).filter((x) => /\.(json|txt|xml|properties|conf|ini|js)$/i.test(x) && statSync(x).size < 1 << 20)) {
+  for (const f of (existsSync(join(dir, 'resources')) ? walk(join(dir, 'resources')) : []).filter((x) => /\.(json|txt|xml|properties|conf|ini|js)$/i.test(x) && statSync(x).size < 1 << 20)) {
     const s = readFileSync(f, 'utf8')
     const hit = (s.match(/https?:\/\/[^\s"']{6,}/g) || []).filter((u) => u.startsWith('http://') && !/localhost|127\./.test(u))
     const sec = (policy.scan?.secretPatterns || []).some((p) => new RegExp(p).test(s)) || /(password|secret|api[_-]?key)\s*["':=]+\s*["']?[^\s"']{6,}/i.test(s)
     if (hit.length || sec) add('warn', 'rawfile', `${name}/${f.slice(dir.length + 1)}：资源文件里有${hit.length ? ` 明文 HTTP 地址 ${hit.length} 个` : ''}${sec ? ' 疑似密钥 / 口令' : ''}`)
   }
-  // 原生库编译安全选项
-  const readelf = ['/opt/homebrew/share/android-commandlinetools/ndk'].flatMap((d) => (existsSync(d) ? readdirSync(d).map((v) => join(d, v, 'toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-readelf')) : [])).find(existsSync)
-  for (const so of walk(dir).filter((f) => f.endsWith('.so'))) {
-    if (!readelf) break
-    const h = spawnSync(readelf, ['-l', '-d', '--dyn-syms', so], { encoding: 'utf8', maxBuffer: 64 << 20 }).stdout || ''
-    const miss = [!/GNU_RELRO/.test(h) && 'RELRO', !/BIND_NOW|FLAGS.*NOW/.test(h) && 'BIND_NOW', !/__stack_chk_fail/.test(h) && '栈保护', /TEXTREL/.test(h) && '存在代码段重定位'].filter(Boolean)
-    add(miss.length ? 'warn' : 'ok', 'so', `${name}/${so.slice(dir.length + 1)}：${miss.length ? `缺少 ${miss.join('、')}` : 'RELRO / BIND_NOW / 栈保护齐全'}`)
-  }
+  // 原生库（无源码 SO）检测
+  for (const so of walk(dir).filter((f) => f.endsWith('.so'))) for (const x of inspectSo(so, policy)) add(x.level, x.id, `${name}/${so.slice(dir.length + 1)}：${x.msg}`)
   return { app, mod }
+}
+
+const READELF = () =>
+  [join(DEVECO_HOME(), 'sdk/default/openharmony/native/llvm/bin/llvm-readelf'), ...['/opt/homebrew/share/android-commandlinetools/ndk'].flatMap((d) => (existsSync(d) ? readdirSync(d).map((v) => join(d, v, 'toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-readelf')) : []))].find(existsSync)
+const DEVECO_HOME = () => process.env.DEVECO_STUDIO_HOME || '/Applications/DevEco-Studio.app/Contents'
+const DANGER = { strcpy: '无长度检查的拷贝', strcat: '无长度检查的拼接', sprintf: '无长度检查的格式化', vsprintf: '无长度检查的格式化', gets: '无长度检查的读入', system: '执行 shell 命令', popen: '执行 shell 命令', execl: '启动外部程序', execlp: '启动外部程序', execv: '启动外部程序', execvp: '启动外部程序', execve: '启动外部程序' }
+/**
+ * 无源码 SO 检测（只读，不改 SO——华为规则不允许对 SO 加壳）：
+ *   编译加固选项（RELRO / BIND_NOW / 栈保护 / FORTIFY / 栈不可执行 / 无代码段重定位）、符号与调试信息剥离、导出符号可读程度、
+ *   危险函数导入、只读数据里的明文 HTTP 地址与疑似密钥
+ * 返回 [{ level, id, msg }]
+ */
+export function inspectSo(so, policy = {}) {
+  const out = []
+  const add = (level, id, msg) => out.push({ level, id, msg })
+  const readelf = READELF()
+  if (!readelf) return [{ level: 'warn', id: 'so', msg: '本机没有 llvm-readelf，跳过原生库检测' }]
+  const h = spawnSync(readelf, ['-lSdW', '--dyn-syms', so], { encoding: 'utf8', maxBuffer: 64 << 20 }).stdout || ''
+  if (!/ELF|Program Headers/.test(h)) return [{ level: 'warn', id: 'so', msg: '不是可解析的 ELF，跳过' }]
+  // 编译加固选项
+  const dyn = [...h.matchAll(/^\s*\d+:\s+[0-9a-f]+\s+\d+\s+(\w+)\s+(\w+)\s+\w+\s+(\w+)\s+(\S+)/gm)].map((m) => ({ type: m[1], bind: m[2], ndx: m[3], name: m[4].replace(/@.*/, '') }))
+  const imports = new Set(dyn.filter((x) => x.ndx === 'UND').map((x) => x.name))
+  const exportsList = dyn.filter((x) => x.ndx !== 'UND' && x.type === 'FUNC' && /GLOBAL|WEAK/.test(x.bind)).map((x) => x.name)
+  const stackX = /GNU_STACK[^\n]*RWE/.test(h)
+  const miss = [!/GNU_RELRO/.test(h) && 'RELRO', !/BIND_NOW|FLAGS[^\n]*NOW/.test(h) && 'BIND_NOW', !imports.has('__stack_chk_fail') && '栈保护', /TEXTREL/.test(h) && '存在代码段重定位', stackX && '栈不可执行（GNU_STACK 为 RWE）'].filter(Boolean)
+  add(miss.length ? 'warn' : 'ok', 'so', miss.length ? `缺少 ${miss.join('、')}` : 'RELRO / BIND_NOW / 栈保护 / 栈不可执行齐全，无代码段重定位')
+  const fortify = [...imports].filter((n) => /^__\w+_chk$/.test(n) && n !== '__stack_chk_fail')
+  const fortifiable = [...imports].filter((n) => /^(memcpy|memmove|memset|strcpy|strncpy|strcat|strncat|sprintf|snprintf|vsnprintf|vsprintf|read|printf|fprintf)$/.test(n))
+  const runtime = /^lib(c\+\+_shared|c\+\+|ace_napi|ace_ndk|hilog_ndk|unwind)\.z?\.?so$/.test(basename(so))
+  if (runtime) {
+    add('ok', 'so-runtime', '工具链 / 系统运行库，只检查编译加固选项')
+    return out
+  }
+  const usesDanger = Object.keys(DANGER).some((n) => imports.has(n))
+  if (fortifiable.length && !fortify.length) add(usesDanger ? 'warn' : 'ok', 'so-fortify', `未启用 FORTIFY（导入 ${fortifiable.slice(0, 4).join('、')} 等，但没有对应的 __*_chk 版本；编译时加 -D_FORTIFY_SOURCE=2 -O2）`)
+  else if (fortify.length) add('ok', 'so-fortify', `已启用 FORTIFY（${fortify.length} 个带长度检查的函数）`)
+  // 符号与调试信息
+  const symtab = /\]\s+\.symtab\s/.test(h)
+  const debug = [...h.matchAll(/\]\s+(\.debug_\w+)\s/g)].map((m) => m[1])
+  if (debug.length) add('warn', 'so-debug', `带调试信息（${debug.slice(0, 3).join('、')} 等 ${debug.length} 段），可直接还原源码行号与变量名：发布前用 llvm-strip 去掉`)
+  else if (symtab) add('warn', 'so-symtab', '未剥离符号表（.symtab），内部函数名全部可见：发布前用 llvm-strip --strip-all')
+  else add('ok', 'so-strip', '符号表与调试信息已剥离')
+  // 导出符号：可读的业务函数名过多说明没做符号隐藏
+  // 去掉模块入口、编译器 / 工具链静态带入的运行时符号（libunwind、libc++abi、std::）
+  const own = exportsList.filter((n) => !/^(_init|_fini|JNI_OnLoad|napi_\w+|NAPI_\w+|RegisterEntryModule|__\w+|_Unwind_\w+|unw_\w+|_ZNSt\w+|_ZSt\w+|_ZNKSt\w+|_ZTV\w+|_ZTI\w+|_ZTS\w+|__cxa_\w+|__gxx_\w+)$/.test(n))
+  const readable = own.filter((n) => /[a-z]{3,}.*[A-Z]|_[a-z]{3,}/.test(n.replace(/^_Z\w*?\d+/, '')))
+  if (own.length > 20 && readable.length * 2 > own.length) add('warn', 'so-exports', `导出函数 ${own.length} 个（可读名 ${readable.length} 个，如 ${readable.slice(0, 3).join('、')}）：建议 -fvisibility=hidden，只导出模块注册入口`)
+  else add('ok', 'so-exports', `导出函数 ${own.length} 个`)
+  // 危险函数
+  const bad = Object.keys(DANGER).filter((n) => imports.has(n))
+  if (bad.length) add('warn', 'so-danger', `调用了危险函数：${bad.map((n) => `${n}（${DANGER[n]}）`).join('、')}`)
+  // 只读数据里的明文
+  const buf = readFileSync(so)
+  const strs = (buf.toString('latin1').match(/[\x20-\x7e]{6,}/g) || [])
+  const secretRe = (policy.scan?.secretPatterns || []).map((p) => new RegExp(p))
+  const http = [...new Set(strs.filter((x) => /http:\/\/[^\s"']{4,}/.test(x) && !/localhost|127\.0\.0\.1|schemas\.|w3\.org|apache\.org/.test(x)))]
+  const secrets = [...new Set(strs.filter((x) => secretRe.some((re) => re.test(x)) || /(password|passwd|secret|api[_-]?key|token|private[_-]?key)\s*[:=]\s*\S{6,}/i.test(x) || /-----BEGIN (RSA |EC )?PRIVATE KEY-----/.test(x)))]
+  if (http.length) add('error', 'so-http', `明文 HTTP 地址 ${http.length} 个，如 ${http.slice(0, 2).map((x) => x.slice(0, 60)).join('、')}`)
+  if (secrets.length) add('error', 'so-secret', `疑似硬编码密钥 / 口令 ${secrets.length} 处，如 ${secrets.slice(0, 2).map((x) => x.slice(0, 40)).join('、')}`)
+  return out
 }
 
 /** 签名信息（hap-sign-tool verify-app）：是否签名、描述文件类型 */
