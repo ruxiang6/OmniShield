@@ -672,6 +672,8 @@ public final class L {
                 if (so != null) libs = so + File.pathSeparator + libs;
                 if (Build.VERSION.SDK_INT >= 29) {
                     loader = new dalvik.system.InMemoryDexClassLoader(dexes, libs, target);
+                } else if ((Build.VERSION.SDK_INT >= 27 || (Build.VERSION.SDK_INT == 26 && count == 1)) && (loader = memLoader(dexes, libs, target)) != null) {
+                    // Android 8.x：内存加载（不落盘、无 oat / vdex 只读映射，内存 DEX 头可抹除）；原生库目录从同参数的 PathClassLoader 复制过来
                 } else {
                     File dir = new File(ai.dataDir, "code_cache/.s" + Integer.toHexString(PAY_NAME.hashCode()));
                     dir.mkdirs();
@@ -715,7 +717,8 @@ public final class L {
                     try {
                         int[] sums = new int[count];
                         for (int i = 0; i < count; i++) sums[i] = (dexes[i].get(8) & 0xff) | (dexes[i].get(9) & 0xff) << 8 | (dexes[i].get(10) & 0xff) << 16 | (dexes[i].get(11) & 0xff) << 24;
-                        if (N.ok) G.dbg("dex wipe " + N.w(sums));
+                        // Android 6 及以下反射（注解 / 泛型签名）经 com.android.dex.Dex 重新解析内存 DEX 并校验魔数：不能抹头
+                        if (N.ok && Build.VERSION.SDK_INT >= 24) G.dbg("dex wipe " + N.w(sums));
                         byte[] zero = new byte[65536];
                         for (ByteBuffer d : dexes) {
                             d.clear();
@@ -742,6 +745,31 @@ public final class L {
     static void fail(String code) {
         if (cfg != null && (Build.VERSION.SDK_INT >= 28 || base != null)) blocked = code;
         else G.die(code);
+    }
+
+    /**
+     * Android 8.x 内存加载：8.1 有 InMemoryDexClassLoader(ByteBuffer[], parent)，8.0 只能单个 DEX；
+     * 这两个构造都不带原生库路径，把同参数 PathClassLoader 的原生库目录字段复制过来。失败返回 null，退回落盘加载
+     */
+    static ClassLoader memLoader(ByteBuffer[] dexes, String libs, ClassLoader parent) {
+        try {
+            ClassLoader l = Build.VERSION.SDK_INT >= 27 ? new dalvik.system.InMemoryDexClassLoader(dexes, parent) : new dalvik.system.InMemoryDexClassLoader(dexes[0], parent);
+            ClassLoader ref = new dalvik.system.PathClassLoader("", libs, parent);
+            Field pl = field(dalvik.system.BaseDexClassLoader.class, "pathList");
+            Object a = pl.get(l), b = pl.get(ref);
+            int n = 0;
+            for (String name : new String[] {"nativeLibraryDirectories", "nativeLibraryPathElements"}) {
+                try {
+                    Field f = field(a.getClass(), name);
+                    f.set(a, f.get(b));
+                    n++;
+                } catch (Throwable ignored) {
+                }
+            }
+            return n == 2 ? l : null;
+        } catch (Throwable t) {
+            return null;
+        }
     }
 
     /** Android 8.1 及以下：壳 Application 的 base Context（没有组件工厂，阻断时靠它换类加载器） */

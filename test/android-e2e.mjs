@@ -28,18 +28,32 @@ let pass = 0
 let fail = 0
 const check = (n, c, d = '') => (c ? pass++ : fail++, console.log(`${c ? '✔' : '✖'} ${n}${d ? `  — ${d}` : ''}`))
 
+// Android 6 及以下：uiautomator 不能 dump 到 /dev/tty，pidof 会列出所有进程——兜底
+const dumpUi = () => {
+  const d = adb('exec-out', 'uiautomator', 'dump', '/dev/tty')
+  if (d.includes('<hierarchy')) return d
+  adb('shell', 'uiautomator', 'dump', '/sdcard/shield-ui.xml')
+  return adb('shell', 'cat', '/sdcard/shield-ui.xml')
+}
+const pidOf = (pkg) => {
+  const p = adb('shell', 'pidof', pkg).trim()
+  if (/^\d+$/.test(p)) return p
+  const line = (adb('shell', 'ps', '-A') + adb('shell', 'ps')).split('\n').find((l) => l.trim().split(/\s+/).pop() === pkg)
+  return line ? line.trim().split(/\s+/)[1] : ''
+}
+
 function launch(pkg, activity) {
   adb('shell', 'am', 'force-stop', pkg)
   // 旧系统上前一个变体的「已停止运行」弹窗会一直留着、挡住界面检查：先关掉
-  for (let i = 0; i < 3 && /has stopped|已停止|keeps stopping/.test(adb('exec-out', 'uiautomator', 'dump', '/dev/tty')); i++) adb('shell', 'input', 'keyevent', 'KEYCODE_BACK')
+  for (let i = 0; i < 3 && /has stopped|已停止|keeps stopping/.test(dumpUi()); i++) adb('shell', 'input', 'keyevent', 'KEYCODE_BACK')
   adb('logcat', '-c')
   adb('shell', 'am', 'start', '-n', `${pkg}/${activity}`)
   sleep(7000)
   const log = adb('logcat', '-d')
   const top = adb('shell', 'dumpsys', 'activity', 'activities').split('\n').find((l) => /mResumedActivity|topResumedActivity/.test(l)) || ''
-  const ui = adb('exec-out', 'uiautomator', 'dump', '/dev/tty')
+  const ui = dumpUi()
   const dialog = adb('shell', 'dumpsys', 'window', 'windows').includes('AlertDialog') || /Security Notice|安全提示/.test(ui)
-  const alive = adb('shell', 'pidof', pkg).trim().length > 0
+  const alive = pidOf(pkg).length > 0
   return { log, ui, top, alive, died: (log.match(new RegExp(`Process ${pkg.replace(/\./g, '\\.')} .*died`, 'g')) || []).length, dialog }
 }
 
@@ -68,7 +82,15 @@ for (let i = 2; i + 1 < process.argv.length; i += 2) {
 // 代码虚拟化自检的期望值：同一份 Calc 在本机 JVM 上跑出来的结果
 const calcOut = join(tmpdir(), 'shield-e2e-calc')
 execFileSync(t.javac, ['-nowarn', '-encoding', 'UTF-8', '-d', calcOut, join(HERE, 'fixtures', 'android-demo', 'src', 'com', 'example', 'shielddemo', 'Calc.java')])
-const vmExpect = execFileSync(t.java, ['-Dfile.encoding=UTF-8', '-cp', calcOut, 'com.example.shielddemo.Calc'], { encoding: 'utf8' }).trim()
+const vmJvm = execFileSync(t.java, ['-Dfile.encoding=UTF-8', '-cp', calcOut, 'com.example.shielddemo.Calc'], { encoding: 'utf8' }).trim()
+// 期望值以「原版 App 在同一台设备上的输出」为准（系统自身差异，如 Android 6 的 Float.toString 与 JVM 不同）；取不到再用 JVM
+let vmExpect = vmJvm
+{
+  install(join(HERE, 'fixtures', 'android-demo', 'build', 'demo.apk'), 'com.example.shielddemo')
+  const o = (launch('com.example.shielddemo', '.MainActivity').ui.match(/ vm=([^"]*)/) || [])[1]
+  if (o) vmExpect = o
+  if (o && vmExpect !== vmJvm) console.log('  （本机系统输出与 JVM 有差异，按原版在设备上的输出比对）')
+}
 const vmPol = join(tmpdir(), 'shield-e2e-vmp.json')
 writeFileSync(vmPol, JSON.stringify({ android: { vmp: { include: ['com.example.shielddemo.Calc'] } } }))
 
@@ -133,7 +155,7 @@ for (const [apk, pkg, act, okFn] of cases) {
     check(`${pkg}：SO 代码加壳后 NDK 库（C++ 静态初始化 / libc++ / JNI）运行结果不变`, !/so=ERR/.test(r.ui) && (!/so=/.test(r.ui) || /so=SO_OK b567fa60 len=24/.test(r.ui)) && /SO 代码加壳/.test(res.stdout), (r.ui.match(/so=[^"]*?len=\d+/) || ['(无 NDK 库)'])[0])
     check(`${pkg}：本地数据加密后业务读写正常`, r.ui.includes('sp=TOKEN-SECRET-123/1/new/3'), (r.ui.match(/sp=[^"]*/) || [''])[0])
     const soLeft = adb('shell', `ls /data/data/${pkg}/ | grep app_s | while read d; do ls /data/data/${pkg}/$d; done`).trim()
-    const pid = adb('shell', 'pidof', pkg).trim()
+    const pid = pidOf(pkg)
     const soMapped = (adb('shell', `cat /proc/${pid}/maps`).match(/app_s\w+\/libshielddemo\.so[^\n]*/) || [''])[0]
     check(`${pkg}：SO 加载后磁盘上不留解密文件（落地即删）`, r.ui.includes('native=4242') && !soLeft && /\(deleted\)/.test(soMapped), `磁盘[${soLeft}] 映射[${soMapped.trim()}]`)
     check(`${pkg}：数据库透明加密后读写正常`, /db=1:SQL-SECRET-ROW- wal=1/.test(r.ui), (r.ui.match(/db=[^ ]* wal=\d+/) || [''])[0])

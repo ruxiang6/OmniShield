@@ -226,7 +226,8 @@ export function packSo(buf, pkg, opts = {}) {
   const t0 = enc[0]
   createHash('sha256').update(buf.subarray(t0.offset, t0.offset + t0.size)).digest().copy(seg, P + 328)
   // 加密
-  const out = Buffer.concat([buf, Buffer.alloc(segOff - buf.length), seg])
+  // 末尾补 16 字节：Android 6 链接器判断「段超出文件末尾」用的是 >=，段恰好结束在文件末尾也会被拒（invalid ELF file）
+  const out = Buffer.concat([buf, Buffer.alloc(segOff - buf.length), seg, Buffer.alloc(16)])
   const key = createHash('sha256').update(keymat).update(pb).digest()
   enc.forEach((r, ri) => {
     for (let off = 0; off < r.size; off += 64) {
