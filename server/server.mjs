@@ -25,6 +25,7 @@ import { stats as hardenStats, history } from '../core/report.mjs'
 
 import { createRiskCtl, translateDetections, consistency } from './riskctl.mjs'
 import { createStore } from './store.mjs'
+import { createSaas } from './saas.mjs'
 const HERE = dirname(fileURLToPath(import.meta.url))
 // 「金融严格」预设：银行招标通常要求 Root / 越狱 / 模拟器 / 虚拟机 / 多开 / 代理一律阻断
 const STRICT = {
@@ -237,6 +238,8 @@ export async function start({ port = 8790, data, local = false, token, host, qui
     if (j) jobs.set(j.id, { ...j, state: j.state === 'running' ? 'failed' : j.state })
   }
   const saveJob = (j) => writeFileSync(join(F('jobs'), j.id, 'job.json'), JSON.stringify(j, null, 2))
+  // SaaS 自助注册与试用（H-12）：config.json 的 saas.enabled 打开
+  const saas = createSaas({ DATA, readJson, writeJson, event, cfg: () => readJson('config.json', cfg), autoJob: (...a) => autoJob(...a), jobs, send, readBody })
   function runJob(kind, input, meta = {}) {
     const id = `${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`
     const dir = join(F('jobs'), id)
@@ -265,6 +268,78 @@ export async function start({ port = 8790, data, local = false, token, host, qui
       saveJob(j)
     })
   }
+  /** 自动加固任务（管理员上传与 SaaS 共用）：hooks.meta 附加到任务、hooks.pre(输入文件, 任务) 返回拒绝原因、hooks.post(任务, 产物) 加固完成后、hooks.maxBytes 上传上限 */
+  async function autoJob(req, u, hooks = {}) {
+    // 拖进来什么都行：安装包（.apk .ipa .exe .dmg .AppImage .deb）或工程 zip（Xcode / 鸿蒙 / Electron），产出加固后的安装包或工程
+    const name = basename(u.searchParams.get('name') || 'input.bin').replace(/[^\w.\-\u4e00-\u9fa5]/g, '_')
+    const { id, dir, j } = runJob('auto', null, { name, preset: u.searchParams.get('preset') || 'standard', ...(hooks.meta || {}) })
+    const input = join(dir, name)
+    await saveUpload(req, input, hooks.maxBytes)
+    // SaaS 合规检查（恶意样本哈希 / 扫描器 / 额度）：不通过直接拒绝，不进入加固
+    if (hooks.pre) {
+      const why = await hooks.pre(input, j)
+      if (why) {
+        j.state = 'rejected'
+        j.error = why
+        j.finishedAt = new Date().toISOString()
+        saveJob(j)
+        return { id, error: why }
+      }
+    }
+    let target = input
+    if (/\.zip$/i.test(name)) {
+      const work = join(dir, 'in')
+      mkdirSync(work)
+      const { unzipSync } = await importFflate()
+      for (const [n, b] of Object.entries(unzipSync(readFileSync(input)))) {
+        if (n.endsWith('/') || n.split('/').includes('..') || n.startsWith('__MACOSX/')) continue
+        const p = join(work, n)
+        mkdirSync(dirname(p), { recursive: true })
+        writeFileSync(p, b)
+      }
+      const isRoot = (d) => readdirSync(d).some((f) => f.endsWith('.xcodeproj') || f === 'build-profile.json5' || f === 'settings.gradle' || f === 'settings.gradle.kts' || f === 'app.json' || /\.html?$/i.test(f)) || (existsSync(join(d, 'package.json')) && existsSync(join(d, 'out')))
+      target = isRoot(work) ? work : join(work, readdirSync(work).find((d) => statSync(join(work, d)).isDirectory() && isRoot(join(work, d))) || '')
+    }
+    const ext = /\.(apk|ipa|aab|aar|jar|hap|hsp|exe|dmg|appimage|deb)$/i.exec(name)?.[1]
+    const outName = ext ? name.replace(new RegExp(`\\.${ext}$`, 'i'), `-shield.${ext}`) : `${basename(target)}-shield`
+    const out = join(dir, 'output', outName)
+    mkdirSync(join(dir, 'output'), { recursive: true })
+    const args = ['harden', target, '--out', out]
+    const q = (k) => u.searchParams.get(k)
+    // 用户在界面上选的加固方向：输入不属于这些方向时直接报错，不会误加固
+    if (/^[a-z,]{1,80}$/.test(q('target') || '')) args.push('--target', q('target'))
+    if (q('ks')) args.push('--ks', join(F('uploads'), basename(q('ks'))), '--ks-pass', q('ksPass') || '', '--ks-alias', q('ksAlias') || '', '--key-pass', q('keyPass') || q('ksPass') || '')
+    if (q('identity')) args.push('--identity', q('identity'))
+    const chs = ext === 'apk' && (q('channels') || '').split(/[,\s，、]+/).map((x) => x.trim()).filter((x) => x && /^[\w.\-\u4e00-\u9fa5]{1,64}$/.test(x))
+    const chDir = join(dir, 'output', 'channels')
+    if (chs?.length) args.push('--channels', chs.join(','), '--out-dir', chDir)
+    // 代码虚拟化：指定类 / 方法（类全名、类全名#方法名、包名.*）
+    const vmInc = ['apk', 'aab'].includes(ext) ? (q('vmp') || '').split(/[,\s，、]+/).map((x) => x.trim()).filter((x) => x && /^[\w.$*#<>]{1,200}$/.test(x)).slice(0, 200) : []
+    if (j.preset === 'strict' || vmInc.length) {
+      const pol = JSON.parse(JSON.stringify(j.preset === 'strict' ? STRICT : {}))
+      if (vmInc.length) pol.android = { ...(pol.android || {}), vmp: { ...(pol.android?.vmp || {}), include: vmInc } }
+      const pf = join(dir, 'policy.json')
+      writeFileSync(pf, JSON.stringify(pol))
+      args.push('--policy', pf)
+    }
+    j.target = relative(dir, target)
+    spawnShield(j, dir, args, dir, async () => {
+      if (!existsSync(out)) throw new Error('没有产出文件')
+      if (statSync(out).isDirectory()) {
+        await zipDir(out, `${out}.zip`)
+        j.result = `${outName}.zip`
+      } else if (chs?.length && existsSync(chDir)) {
+        // 多渠道：主包 + 各渠道包一起打成 zip 下载
+        copyFileSync(out, join(chDir, outName))
+        await zipDir(chDir, `${out}-channels.zip`)
+        j.result = `${outName}-channels.zip`
+      } else j.result = outName
+      j.output = out
+      if (hooks.post) await hooks.post(j, join(dir, 'output', j.result))
+    })
+    return { id }
+  }
+
   async function zipDir(src, out) {
     const { zipSync } = await importFflate()
     const files = {}
@@ -370,10 +445,13 @@ export async function start({ port = 8790, data, local = false, token, host, qui
       if (path === '/' || path === '/tool') return send(res, 200, readFileSync(join(HERE, 'tool.html')), 'text/html; charset=utf-8')
       if (path === '/console') return send(res, 200, readFileSync(join(HERE, 'console.html')), 'text/html; charset=utf-8')
 
+      // SaaS 用户接口（注册 / 登录 / 实名 / 加固任务）
+      if (path.startsWith('/api/saas/')) return await saas.handle(req, res, u, path, ipOf(req))
       // 管理接口
       if (path.startsWith('/api/admin/')) {
         if (!isAdmin(req)) return send(res, 401, { error: 'unauthorized' })
         const seg = path.split('/').slice(3)
+        if (seg[0] === 'saas') return await saas.admin(req, res, seg.slice(1))
         if (seg[0] === 'overview') {
           const ds = store.deviceStats()
           const byCode = {}
@@ -456,64 +534,7 @@ export async function start({ port = 8790, data, local = false, token, host, qui
           return send(res, 200, { ref })
         }
         if (seg[0] === 'jobs') {
-          if (req.method === 'POST' && seg[1] === 'auto') {
-            // 拖进来什么都行：安装包（.apk .ipa .exe .dmg .AppImage .deb）或工程 zip（Xcode / 鸿蒙 / Electron），产出加固后的安装包或工程
-            const name = basename(u.searchParams.get('name') || 'input.bin').replace(/[^\w.\-\u4e00-\u9fa5]/g, '_')
-            const { id, dir, j } = runJob('auto', null, { name, preset: u.searchParams.get('preset') || 'standard' })
-            const input = join(dir, name)
-            await saveUpload(req, input)
-            let target = input
-            if (/\.zip$/i.test(name)) {
-              const work = join(dir, 'in')
-              mkdirSync(work)
-              const { unzipSync } = await importFflate()
-              for (const [n, b] of Object.entries(unzipSync(readFileSync(input)))) {
-                if (n.endsWith('/') || n.split('/').includes('..') || n.startsWith('__MACOSX/')) continue
-                const p = join(work, n)
-                mkdirSync(dirname(p), { recursive: true })
-                writeFileSync(p, b)
-              }
-              const isRoot = (d) => readdirSync(d).some((f) => f.endsWith('.xcodeproj') || f === 'build-profile.json5' || f === 'settings.gradle' || f === 'settings.gradle.kts' || f === 'app.json' || /\.html?$/i.test(f)) || (existsSync(join(d, 'package.json')) && existsSync(join(d, 'out')))
-              target = isRoot(work) ? work : join(work, readdirSync(work).find((d) => statSync(join(work, d)).isDirectory() && isRoot(join(work, d))) || '')
-            }
-            const ext = /\.(apk|ipa|aab|aar|jar|hap|hsp|exe|dmg|appimage|deb)$/i.exec(name)?.[1]
-            const outName = ext ? name.replace(new RegExp(`\\.${ext}$`, 'i'), `-shield.${ext}`) : `${basename(target)}-shield`
-            const out = join(dir, 'output', outName)
-            mkdirSync(join(dir, 'output'), { recursive: true })
-            const args = ['harden', target, '--out', out]
-            const q = (k) => u.searchParams.get(k)
-            // 用户在界面上选的加固方向：输入不属于这些方向时直接报错，不会误加固
-            if (/^[a-z,]{1,80}$/.test(q('target') || '')) args.push('--target', q('target'))
-            if (q('ks')) args.push('--ks', join(F('uploads'), basename(q('ks'))), '--ks-pass', q('ksPass') || '', '--ks-alias', q('ksAlias') || '', '--key-pass', q('keyPass') || q('ksPass') || '')
-            if (q('identity')) args.push('--identity', q('identity'))
-            const chs = ext === 'apk' && (q('channels') || '').split(/[,\s，、]+/).map((x) => x.trim()).filter((x) => x && /^[\w.\-\u4e00-\u9fa5]{1,64}$/.test(x))
-            const chDir = join(dir, 'output', 'channels')
-            if (chs?.length) args.push('--channels', chs.join(','), '--out-dir', chDir)
-            // 代码虚拟化：指定类 / 方法（类全名、类全名#方法名、包名.*）
-            const vmInc = ['apk', 'aab'].includes(ext) ? (q('vmp') || '').split(/[,\s，、]+/).map((x) => x.trim()).filter((x) => x && /^[\w.$*#<>]{1,200}$/.test(x)).slice(0, 200) : []
-            if (j.preset === 'strict' || vmInc.length) {
-              const pol = JSON.parse(JSON.stringify(j.preset === 'strict' ? STRICT : {}))
-              if (vmInc.length) pol.android = { ...(pol.android || {}), vmp: { ...(pol.android?.vmp || {}), include: vmInc } }
-              const pf = join(dir, 'policy.json')
-              writeFileSync(pf, JSON.stringify(pol))
-              args.push('--policy', pf)
-            }
-            j.target = relative(dir, target)
-            spawnShield(j, dir, args, dir, async () => {
-              if (!existsSync(out)) throw new Error('没有产出文件')
-              if (statSync(out).isDirectory()) {
-                await zipDir(out, `${out}.zip`)
-                j.result = `${outName}.zip`
-              } else if (chs?.length && existsSync(chDir)) {
-                // 多渠道：主包 + 各渠道包一起打成 zip 下载
-                copyFileSync(out, join(chDir, outName))
-                await zipDir(chDir, `${out}-channels.zip`)
-                j.result = `${outName}-channels.zip`
-              } else j.result = outName
-              j.output = out
-            })
-            return send(res, 200, { id })
-          }
+          if (req.method === 'POST' && seg[1] === 'auto') return send(res, 200, await autoJob(req, u))
           if (req.method === 'POST' && seg[1] === 'harden') {
             const { id, dir, j } = runJob('harden', null, { name: u.searchParams.get('name') || 'upload.zip' })
             const work = join(dir, 'work')

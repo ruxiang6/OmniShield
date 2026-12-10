@@ -93,3 +93,9 @@ curl -s -H "Authorization: Bearer $TOKEN" -o app-shield.apk https://shield.examp
 | 8 | 19,777 | 11,446 | 4.8 / 104.2 ms | 0 | 一致 |
 
 解读：日 2 亿笔（平均约 2.3k TPS）单机余量约 5 倍；峰值 2 万 TPS 前端能接住，积压在峰值过后数秒内入库完成；长时间持续 2 万 TPS 超过单机主进程的入库速率（约 1.2 万），需多台实例按设备号分流（各自独立数据目录）或换集中式数据库。
+
+## SaaS 自助注册与试用（可选）
+
+`config.json` 加 `"saas": { "enabled": true, "codeWebhook": "https://你的邮件或短信网关", "trialJobs": 3, "trialMaxMB": 50, "dailyJobs": 50, "maxMB": 1024, "retentionDays": 180, "scanCmd": "clamscan --no-summary {file}" }`。
+用户接口 `/api/saas/register | verify | login | me | realname | apikey | jobs`；管理接口 `/api/admin/saas/accounts | review | suspend | blocklist`。
+合规（YD/T 3474）：实名（企业 + 统一社会信用代码，管理员审核）、加固前哈希黑名单与扫描器、每次提交 / 完成写审计（原包与产物 SHA-256），原包按 retentionDays 保留。
