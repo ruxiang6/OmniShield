@@ -106,7 +106,17 @@ const h5Out = join(T, 'h5')
 const h5Lock = join(T, 'h5-lock')
 await quiet(() => hardenWeb(h5Src, loadPolicy(), { out: h5Out }))
 await quiet(() => hardenWeb(h5Src, deepMerge(loadPolicy(), { web: { domains: ['localhost'] } }), { out: h5Lock }))
-const electron = createRequire(join(PROJECT_ROOT, 'package.json'))('electron')
+let electron = null
+try {
+  electron = createRequire(join(PROJECT_ROOT, 'package.json'))('electron')
+} catch {}
+if (!electron) {
+  // 无界面浏览器比对需要 electron（开发依赖）；没装时只跑小程序部分
+  console.log('- 跳过 H5 浏览器比对（没有 electron：npm i -D electron）')
+  rmSync(T, { recursive: true, force: true })
+  console.log(`\n${fail ? '✖' : '✔'} ${pass} 项通过，${fail} 项失败`)
+  process.exit(fail ? 1 : 0)
+}
 const runner = join(T, 'runner.cjs')
 writeFileSync(
   runner,

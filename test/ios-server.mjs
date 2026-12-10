@@ -9,6 +9,11 @@ import { tmpdir } from 'os'
 import { dirname, join } from 'path'
 import { fileURLToPath } from 'url'
 
+if (process.platform !== 'darwin') {
+  console.log('- 跳过（iOS 模拟器测试需要 macOS + Xcode）')
+  process.exit(0)
+}
+
 const HERE = dirname(fileURLToPath(import.meta.url))
 const SHIELD = join(HERE, '..')
 const FX = join(HERE, 'fixtures', 'ios-location')

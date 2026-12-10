@@ -13,7 +13,7 @@ import { virtualizeJs } from '../platforms/web/jsvmp.mjs'
 import { equivalentTransform } from '../platforms/web/equiv.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
-const ROOT = join(HERE, '..', '..', '..')
+const { PROJECT_ROOT: ROOT } = await import('../core/util.mjs') // 开发仓库（上两级的工程）与独立 / 开源目录结构都适用
 const req = createRequire(join(ROOT, 'package.json'))
 let pass = 0
 let fail = 0
@@ -56,9 +56,15 @@ const runIn = (code, after) => {
   check('语法特性集：不支持的结构（生成器 / 循环闭包捕获 let / 解构）正确跳过', r.skipped.some((x) => /生成器/.test(x.reason)) && r.skipped.some((x) => /let/.test(x.reason)) && r.skipped.some((x) => /解构/.test(x.reason)), JSON.stringify(r.skipped).slice(0, 300))
 }
 
-// 2. lodash 全库
-{
-  const src = readFileSync(req.resolve('lodash/lodash.js'), 'utf8')
+// 2. lodash 全库（测试用的大样本，不在运行依赖里：找不到就跳过）
+let lodashPath = null
+try {
+  lodashPath = req.resolve('lodash/lodash.js')
+} catch {
+  console.log('- 跳过 lodash 全库测试（没有安装 lodash：npm i -D lodash）')
+}
+if (lodashPath) {
+  const src = readFileSync(lodashPath, 'utf8')
   const t0 = Date.now()
   const r = virtualizeJs(src, { all: true })
   const ms = Date.now() - t0
@@ -82,13 +88,19 @@ const runIn = (code, after) => {
   check(`lodash 全库：${r.protos} 个函数虚拟化（含嵌套；${r.skipped.length} 个含不支持结构保持原样，编译 ${ms} ms），${a.length} 个 API 调用结果一致`, diff < 0 && a.length === b.length && r.protos > 500, diff >= 0 ? `第 ${diff} 项：${ser(a[diff]).slice(0, 200)} ≠ ${ser(b[diff]).slice(0, 200)}` : '')
 }
 
-// 3. esprima 全库
-{
-  const src = readFileSync(req.resolve('esprima/dist/esprima.js'), 'utf8')
+// 3. esprima 全库（测试用的大样本：找不到就跳过）
+let esprimaPath = null
+try {
+  esprimaPath = req.resolve('esprima/dist/esprima.js')
+} catch {
+  console.log('- 跳过 esprima 全库测试（没有安装 esprima：npm i -D esprima）')
+}
+if (esprimaPath) {
+  const src = readFileSync(esprimaPath, 'utf8')
   const r = virtualizeJs(src, { all: true })
   const inputs = [readFileSync(join(HERE, 'fixtures', 'web-vmp', 'features.js'), 'utf8'), 'var a = 1 + 2 * (3 - x); if (a) { for (var i in o) f(i, ...rest); } else label: while (1) break label;', 'class A extends B { static *g() { yield* super.m(); } async f() { await 1; } }', 'const {a, b: [c, ...d] = []} = obj; x => ({ ...y, [z]: `t${w}` })']
   const prog = `(function () { return ${JSON.stringify(inputs)}.map(function (s) { try { return JSON.stringify(esprima.parseScript(s, { range: true, tokens: true })); } catch (e) { return 'ERR:' + e.message; } }); })()`
-  const shim = 'var module = undefined, exports = undefined, define = undefined; var self = this;'
+  const shim = 'var module = undefined, exports = undefined, define = undefined; var self = this, window = this;'
   const a = runIn(shim + src, prog)
   const b = runIn(shim + r.code, prog)
   check(`esprima 全库：${r.protos} 个函数虚拟化（含嵌套；${r.skipped.length} 个跳过），解析 ${inputs.length} 段源码的语法树逐字一致`, a.every((x, i) => x === b[i]) && r.protos > 100 && a.filter((x) => !x.startsWith('ERR')).length >= 2, a.map((x, i) => (x === b[i] ? 'ok' : `#${i} 不同`)).join(' '))
@@ -117,12 +129,14 @@ const runIn = (code, after) => {
   const c = call(both.code)
   const bad = Object.keys(a).filter((k) => ser(a[k]) !== ser(b[k]) || ser(a[k]) !== ser(c[k]))
   check(`指令等效转换：特性集 ${r.n} 处改写（叠加虚拟化后再改写 ${both.n} 处），结果逐项一致`, !bad.length && r.n > 10, bad.map((k) => `${k}: ${ser(a[k])} ≠ ${ser(b[k])} / ${ser(c[k])}`).join(' | ').slice(0, 400))
-  const lsrc = readFileSync(req.resolve('lodash/lodash.js'), 'utf8')
-  const lr = equivalentTransform(lsrc, { ratio: 1 })
-  const calls = `[_.chunk([1,2,3,4,5],2), _.sortBy([3,1,2]), _.isEqual({a:[1,{b:2}]},{a:[1,{b:2}]}), _.camelCase('Foo Bar'), _.template('<%= a %>!')({a:1}), _.cloneDeep({x:[1,2]}), _.uniq([1,1,2]), _.get({a:{b:[5]}},'a.b[0]'), _.range(10).filter(function(n){return n % 3;}), _.merge({a:{b:1}},{a:{c:2}}), _.debounce !== undefined, _.toNumber('0x1f'), _.clamp(-3, 0, 5), _.padEnd('x', 4, '-')]`
-  const x = runIn(lsrc, calls)
-  const y = runIn(lr.code, calls)
-  check(`指令等效转换：lodash 全库 ${lr.n} 处改写，API 结果一致`, ser(x) === ser(y) && lr.n > 500, ser(y).slice(0, 200))
+  if (lodashPath) {
+    const lsrc = readFileSync(req.resolve('lodash/lodash.js'), 'utf8')
+    const lr = equivalentTransform(lsrc, { ratio: 1 })
+    const calls = `[_.chunk([1,2,3,4,5],2), _.sortBy([3,1,2]), _.isEqual({a:[1,{b:2}]},{a:[1,{b:2}]}), _.camelCase('Foo Bar'), _.template('<%= a %>!')({a:1}), _.cloneDeep({x:[1,2]}), _.uniq([1,1,2]), _.get({a:{b:[5]}},'a.b[0]'), _.range(10).filter(function(n){return n % 3;}), _.merge({a:{b:1}},{a:{c:2}}), _.debounce !== undefined, _.toNumber('0x1f'), _.clamp(-3, 0, 5), _.padEnd('x', 4, '-')]`
+    const x = runIn(lsrc, calls)
+    const y = runIn(lr.code, calls)
+    check(`指令等效转换：lodash 全库 ${lr.n} 处改写，API 结果一致`, ser(x) === ser(y) && lr.n > 500, ser(y).slice(0, 200))
+  }
   check('指令等效转换：多态（两次改写结果不同）', equivalentTransform(src).code !== equivalentTransform(src).code)
 }
 

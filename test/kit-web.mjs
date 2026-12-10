@@ -10,6 +10,12 @@ import { fileURLToPath } from 'url'
 const HERE = dirname(fileURLToPath(import.meta.url))
 const SHIELD = join(HERE, '..')
 const { PROJECT_ROOT } = await import('../core/util.mjs')
+try {
+  createRequire(join(PROJECT_ROOT, 'package.json')).resolve('electron')
+} catch {
+  console.log('- 跳过（H5 安全键盘测试需要 electron 无界面浏览器：npm i -D electron）')
+  process.exit(0)
+}
 const T = mkdtempSync(join(tmpdir(), 'shield-kitweb-'))
 let pass = 0
 let fail = 0

@@ -11,7 +11,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
 import { dirname, join } from 'path'
 import { fileURLToPath } from 'url'
 import { SHIELD_DIR, CACHE_DIR } from '../util.mjs'
-import { ABIS, sdk } from '../toolchain.mjs'
+import { ABIS, lldPath } from '../toolchain.mjs'
 import { encodeIns, funcSymbols, makeVmPerm, redirect, translateA64 } from './sovmp.mjs'
 import { translateX64, makeX64Perm, encodeX64, redirectX64 } from '../x64vm.mjs'
 import { elfSymbols } from '../cli.mjs'
@@ -30,7 +30,7 @@ export function buildStub(abi, withVm = false) {
   if (!existsSync(bin) || !existsSync(meta)) {
     mkdirSync(dir, { recursive: true })
     const A = ABIS[abi]
-    const { lld } = sdk()
+    const lld = lldPath()
     const res = execFileSync('clang', ['-print-resource-dir'], { encoding: 'utf8' }).trim()
     const obj = join(dir, 'stub.o')
     execFileSync('clang', ['-target', A.triple, ...A.flags, '-std=c11', '-O2', '-fPIC', '-ffreestanding', '-fno-stack-protector', '-fvisibility=hidden', '-fno-jump-tables', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '-fno-builtin', '-w', '-nostdinc', '-isystem', `${res}/include`, '-c', src, '-o', obj], { stdio: 'pipe' })

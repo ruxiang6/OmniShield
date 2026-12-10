@@ -89,16 +89,19 @@ const judge = (label, outText) => {
   const cls = join(W, 'jcls')
   mkdirSync(cls)
   const jc = spawnSync('javac', ['-nowarn', '-encoding', 'UTF-8', '-cp', join(W, 'kit', 'android', 'slb-kit.jar'), '-d', cls, join(FX, 'ModTest.java')], { encoding: 'utf8' })
+  if (jc.error) console.log('- 跳过安卓 ModuleVerifier（本机没有 JDK）')
+  else {
   const st = join(W, 'jstate')
   mkdirSync(st)
   const jr = spawnSync('java', ['-cp', `${cls}:${join(W, 'kit', 'android', 'slb-kit.jar')}`, 'ModTest', st, BUNDLE, C], { encoding: 'utf8' })
   check('安卓 ModuleVerifier 编译', jc.status === 0, jc.stderr.slice(-200))
   judge('安卓 ModuleVerifier（JVM）', jr.stdout + jr.stderr)
+  }
 }
 
 // 3. iOS SLBModuleVerifier（模拟器）
 {
-  const sim = (/\(([0-9A-F-]{36})\) \(Booted\)/.exec(execFileSync('xcrun', ['simctl', 'list', 'devices', 'booted'], { encoding: 'utf8' })) || [])[1]
+  const sim = process.platform === 'darwin' ? (/\(([0-9A-F-]{36})\) \(Booted\)/.exec(spawnSync('xcrun', ['simctl', 'list', 'devices', 'booted'], { encoding: 'utf8' }).stdout || '') || [])[1] : null
   if (!sim) console.log('- 跳过 iOS（没有已启动的模拟器）')
   else {
     const app = join(W, 'ModTest.app')

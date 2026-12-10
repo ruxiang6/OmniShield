@@ -40,12 +40,13 @@ function sqliteStore(DATA, { DatabaseSync }, cacheMax) {
   const dirty = new Set()
   const cache = new Map() // 设备缓存（最近使用在后）
   let timer = null
+  let closed = false // 关闭后仍在处理的请求可能还会写审计：不再挂定时器、不再访问已关闭的数据库
   const flush = () => {
     if (timer) {
       clearTimeout(timer)
       timer = null
     }
-    if (!evQ.length && !dirty.size) return
+    if (closed || (!evQ.length && !dirty.size)) return
     db.exec('BEGIN')
     try {
       for (const e of evQ.splice(0)) insEv.run(e.at, e.type, e.device || null, e.buildId || null, e.name || null, JSON.stringify(e))
@@ -61,6 +62,7 @@ function sqliteStore(DATA, { DatabaseSync }, cacheMax) {
     }
   }
   const later = () => {
+    if (closed) return
     if (evQ.length >= 500 || dirty.size >= 500) flush()
     else if (!timer) timer = setTimeout(flush, 50)
   }
@@ -133,7 +135,9 @@ function sqliteStore(DATA, { DatabaseSync }, cacheMax) {
     },
     flush,
     close() {
+      if (closed) return
       flush()
+      closed = true
       db.close()
     }
   }
