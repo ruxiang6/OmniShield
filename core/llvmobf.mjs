@@ -1,0 +1,201 @@
+// 编译器级混淆（BK-041 / 046 / 047 / 048）：改写 clang 生成的 LLVM IR 文本，不需要自建 LLVM、不需要编译器插件，
+// 苹果 clang（Xcode）与 NDK clang 都能用（由 omni-clang 包装：源码 → IR → 改写 → 同一个 clang 只做代码生成）
+//   sub：指令替换（整数 add / sub / xor / and / or 换成混合布尔-算术恒等式）
+//   split：基本块分裂
+//   bcf：虚假控制流（不透明谓词：volatile 全局 x，x·(x+1) 恒为偶数；假分支是永远不走的垃圾块）
+//   ind：控制流间接化（无条件跳转改成经函数私有跳转表的 indirectbr）
+// 只处理普通函数体；含异常处理块（landingpad / catchpad / cleanuppad）、musttail、naked 的块或函数跳过
+import { randomBytes } from 'crypto'
+
+const rnd = (n) => randomBytes(4).readUInt32LE(0) % n
+const coin = (p) => randomBytes(1)[0] < p * 256
+const TERM = /^\s+(br|switch|ret|unreachable|indirectbr|invoke|resume|callbr|catchswitch|catchret|cleanupret)\b/
+const EH = /\b(landingpad|catchpad|cleanuppad|catchswitch|musttail)\b/
+const glob = (p) => new RegExp('^' + String(p).replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$')
+
+/**
+ * 混淆一段 IR 文本。opts：passes（Set：sub / split / bcf / ind）、include（函数名通配，默认全部）、ratio（每处概率）
+ * 返回 { ir, stats }
+ */
+export function obfuscateIR(ir, opts = {}) {
+  const passes = opts.passes || new Set(['sub', 'split', 'bcf', 'ind'])
+  const ratio = opts.ratio ?? 0.6
+  const pats = (opts.include || []).map(glob)
+  const lines = ir.split('\n')
+  const out = []
+  const globals = []
+  const stats = { funcs: 0, sub: 0, split: 0, bcf: 0, ind: 0 }
+  let uid = 0
+  const N = () => `__o${(uid++).toString(36)}`
+  let needG = false
+  for (let i = 0; i < lines.length; i++) {
+    const L = lines[i]
+    const m = /^define\b.*?@("[^"]+"|[\w.$-]+)\((.*)\).*\{\s*$/.exec(L)
+    if (!m) {
+      out.push(L)
+      continue
+    }
+    // 收集函数体
+    const body = []
+    let j = i + 1
+    for (; j < lines.length && lines[j] !== '}'; j++) body.push(lines[j])
+    const fname = m[1].replace(/^"|"$/g, '')
+    const skipFn = /\bnaked\b/.test(L) || (pats.length && !pats.some((g) => g.test(fname)))
+    if (skipFn) {
+      out.push(L, ...body, '}')
+      i = j
+      continue
+    }
+    stats.funcs++
+    // 入口块编号：形参里出现的最大编号 + 1（clang 去掉值名时）
+    const argNums = [...m[2].matchAll(/%(\d+)\b/g)].map((x) => +x[1])
+    const entryLabel = argNums.length ? String(Math.max(...argNums) + 1) : '0'
+    // 切块
+    const blocks = []
+    let cur = { label: entryLabel, lines: [], head: null }
+    for (const l of body) {
+      const lm = /^("[^"]+"|[\w.$-]+):(\s*;.*)?$/.exec(l)
+      if (lm) {
+        blocks.push(cur)
+        cur = { label: lm[1].replace(/^"|"$/g, ''), lines: [], head: l }
+      } else cur.lines.push(l)
+    }
+    blocks.push(cur)
+    const ref = (lab) => (/^\d+$/.test(lab) ? `%${lab}` : /^[\w.$-]+$/.test(lab) ? `%${lab}` : `%"${lab}"`)
+    // 1. 指令替换
+    if (passes.has('sub')) {
+      for (const b of blocks) {
+        const nl = []
+        for (const l of b.lines) {
+          const s = /^(\s+)(%[\w.$-]+) = (add|sub|xor|and|or)((?: nuw| nsw| disjoint)*) (i8|i16|i32|i64) ([%\w.$-]+), ([%\w.$-]+)$/.exec(l)
+          if (!s || !coin(ratio)) {
+            nl.push(l)
+            continue
+          }
+          const [, ind, r, op, , t, a, c] = s
+          const x = () => `%${N()}`
+          const v1 = x()
+          const v2 = x()
+          const v3 = x()
+          if (op === 'add') {
+            // a + b = (a ^ b) + 2(a & b)   或   (a | b) + (a & b)
+            if (coin(0.5)) nl.push(`${ind}${v1} = xor ${t} ${a}, ${c}`, `${ind}${v2} = and ${t} ${a}, ${c}`, `${ind}${v3} = shl ${t} ${v2}, 1`, `${ind}${r} = add ${t} ${v1}, ${v3}`)
+            else nl.push(`${ind}${v1} = or ${t} ${a}, ${c}`, `${ind}${v2} = and ${t} ${a}, ${c}`, `${ind}${r} = add ${t} ${v1}, ${v2}`)
+          } else if (op === 'sub') {
+            // a - b = (a ^ ~b) + 2(a & ~b) + 1
+            const v4 = x()
+            const v5 = x()
+            nl.push(`${ind}${v1} = xor ${t} ${c}, -1`, `${ind}${v2} = xor ${t} ${a}, ${v1}`, `${ind}${v3} = and ${t} ${a}, ${v1}`, `${ind}${v4} = shl ${t} ${v3}, 1`, `${ind}${v5} = add ${t} ${v2}, ${v4}`, `${ind}${r} = add ${t} ${v5}, 1`)
+          } else if (op === 'xor') nl.push(`${ind}${v1} = or ${t} ${a}, ${c}`, `${ind}${v2} = and ${t} ${a}, ${c}`, `${ind}${r} = sub ${t} ${v1}, ${v2}`)
+          else if (op === 'and') nl.push(`${ind}${v1} = or ${t} ${a}, ${c}`, `${ind}${v2} = xor ${t} ${a}, ${c}`, `${ind}${r} = sub ${t} ${v1}, ${v2}`)
+          else nl.push(`${ind}${v1} = xor ${t} ${a}, ${c}`, `${ind}${v2} = and ${t} ${a}, ${c}`, `${ind}${r} = add ${t} ${v1}, ${v2}`)
+          stats.sub++
+        }
+        b.lines = nl
+      }
+    }
+    // 2. 控制流间接化（先于分裂：间接跳转只指向原有的块，分裂出来的新边保持直接跳转——实测间接跳到新分裂块时 Apple 后端会算错块地址）
+    if (passes.has('ind')) {
+      const table = []
+      const tname = `@__obf_t${(uid++).toString(36)}`
+      const dead = N() // 第二个可能目标（永不到达的自循环块）：只有一个目标时代码生成会还原成直接跳转
+      const isEH = new Set(blocks.filter((b) => b.lines.some((l) => EH.test(l))).map((b) => b.label))
+      // 目标块开头有 phi 的不做（indirectbr 的边无法拆分，phi 复制放在前驱块末尾，实测代码生成会出错）
+      // 只有 ret 的小块不做目标（后端会把它尾复制进前驱，被取地址的副本实测会算错地址）
+      const retOnly = new Set(blocks.filter((b) => b.lines.filter((l) => l.trim() && !/^\s*;/.test(l)).length <= 2 && b.lines.some((l) => /^\s+ret\b/.test(l))).map((b) => b.label))
+      const hasPhi = new Set(blocks.filter((b) => b.lines.some((l) => /^\s+%[\w.$-]+ = phi\b/.test(l))).map((b) => b.label))
+      for (const b of blocks) {
+        b.lines = b.lines.map((l) => {
+          const bm = /^(\s+)br label %("[^"]+"|[\w.$-]+)(.*)$/.exec(l)
+          if (!bm || !coin(ratio)) return l
+          const target = bm[2].replace(/^"|"$/g, '')
+          if (isEH.has(target) || hasPhi.has(target) || retOnly.has(target) || target === entryLabel) return l
+          // 同一目标只在表里出现一次
+          let idx = table.indexOf(target)
+          if (idx < 0) {
+            idx = table.length
+            table.push(target)
+          }
+          const a = N()
+          stats.ind++
+          return `${bm[1]}%${a} = load volatile ptr, ptr getelementptr inbounds ([__N__ x ptr], ptr ${tname}, i64 0, i64 ${idx}), align 8\n${bm[1]}indirectbr ptr %${a}, [label ${ref(target)}, label %${dead}]`
+        })
+      }
+      if (table.length) {
+        const fn = /^[\w.$-]+$/.test(fname) ? `@${fname}` : `@"${fname}"`
+        // 死块的地址也放进表（最后一项，永远不读）：后端只认「取过地址」的块是间接跳转可能的目标，否则会把间接跳转折叠回直接跳转
+        table.push(dead)
+        globals.push(`${tname} = internal global [${table.length} x ptr] [${table.map((t) => `ptr blockaddress(${fn}, ${ref(t)})`).join(', ')}], align 8`)
+        for (const b of blocks) b.lines = b.lines.map((l) => l.replace(/__N__/g, String(table.length)))
+        // 永不到达但必须是「可执行」的块（unreachable 会被代码生成当作不可能，导致跳转被错误折叠）
+        needG = true
+        const pre = L.slice(0, L.indexOf(m[0].includes('"') ? `@"${fname}"(` : `@${fname}(`)).trimEnd()
+        const close = { '}': '{', '>': '<', ']': '[' }[pre.slice(-1)]
+        const rt = close ? pre.slice(pre.lastIndexOf(close)) : pre.split(/\s+/).pop()
+        blocks.push({ label: dead, head: `${dead}:`, lines: ['  store volatile i32 0, ptr @__obf_g, align 4', rt === 'void' ? '  ret void' : `  ret ${rt} ${/^(ptr|.*\*)$/.test(rt) ? 'null' : /^(float|double|half)$/.test(rt) ? '0.0' : /^i\d+$/.test(rt) ? '0' : 'zeroinitializer'}`] })
+      }
+    }
+    // 3. 基本块分裂 + 虚假控制流
+    if (passes.has('split') || passes.has('bcf')) {
+      const after = new Map() // 原块 → 紧跟其后的新块（保持编号值的文本顺序）
+      for (const b of [...blocks]) {
+        const extra = []
+        after.set(b, extra)
+        if (b.lines.some((l) => EH.test(l)) || !coin(ratio)) continue
+        const ti = b.lines.findIndex((l) => TERM.test(l))
+        if (ti < 0) continue
+        let start = 0
+        while (start < ti && (/^\s+%[\w.$-]+ = phi\b/.test(b.lines[start]) || /^\s*$/.test(b.lines[start]) || /^\s*;/.test(b.lines[start]))) start++
+        // 入口块：alloca 留在入口块
+        if (b === blocks[0]) for (let k = start; k < ti; k++) if (/= alloca\b/.test(b.lines[k])) start = k + 1
+        const cand = []
+        for (let k = start + 1; k <= ti; k++) if (!/^\s*;/.test(b.lines[k]) && !/^\s*$/.test(b.lines[k])) cand.push(k)
+        if (!cand.length || ti - start < 1) continue
+        const at = cand[rnd(cand.length)]
+        const nlab = N()
+        // 原终结指令移到新块：后继块（可能就是自己，循环）phi 里的来源块改成新块——先改再切
+        const succ = new Set()
+        for (const l of b.lines.slice(at)) for (const x of l.matchAll(/label %("[^"]+"|[\w.$-]+)/g)) succ.add(x[1].replace(/^"|"$/g, ''))
+        for (const sb of [...blocks, ...[...after.values()].flat()])
+          if (succ.has(sb.label))
+            sb.lines = sb.lines.map((l) => (/^\s+%[\w.$-]+ = phi\b/.test(l) ? l.replace(new RegExp(`(\\[[^\\[\\]]*?,\\s*)${ref(b.label).replace(/[.$"]/g, '\\$&')}(\\s*\\])`, 'g'), `$1%${nlab}$2`) : l))
+        const head = b.lines.slice(0, at)
+        const tail = b.lines.slice(at)
+        if (passes.has('bcf') && coin(0.7)) {
+          needG = true
+          const p = N()
+          const q = N()
+          const r = N()
+          const t = N()
+          const c = N()
+          const jl = N()
+          head.push(`  %${p} = load volatile i32, ptr @__obf_g, align 4`, `  %${q} = add i32 %${p}, 1`, `  %${r} = mul i32 %${p}, %${q}`, `  %${t} = and i32 %${r}, 1`, `  %${c} = icmp eq i32 %${t}, 0`, `  br i1 %${c}, label %${nlab}, label %${jl}`)
+          const z1 = N()
+          const z2 = N()
+          extra.push({ label: jl, head: `${jl}:`, lines: [`  %${z1} = load volatile i32, ptr @__obf_g, align 4`, `  %${z2} = xor i32 %${z1}, ${rnd(1 << 30)}`, `  store volatile i32 %${z2}, ptr @__obf_g, align 4`, `  br label %${nlab}`] })
+          stats.bcf++
+        } else {
+          head.push(`  br label %${nlab}`)
+          stats.split++
+        }
+        b.lines = head
+        extra.unshift({ label: nlab, head: `${nlab}:`, lines: tail })
+      }
+      const merged = []
+      for (const b of blocks) merged.push(b, ...(after.get(b) || []))
+      blocks.splice(0, blocks.length, ...merged)
+    }
+    out.push(L)
+    blocks.forEach((b, k) => {
+      if (k > 0 || b.head) out.push(b.head || `${b.label}:`)
+      out.push(...b.lines)
+    })
+    out.push('}')
+    i = j
+  }
+  if (needG) globals.push('@__obf_g = internal global i32 0, align 4')
+  // 新全局放在第一个函数定义之前
+  const at = out.findIndex((l) => /^define\b/.test(l))
+  out.splice(at < 0 ? out.length : at, 0, ...globals, '')
+  return { ir: out.join('\n'), stats }
+}

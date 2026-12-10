@@ -1,0 +1,59 @@
+#!/usr/bin/env node
+// OmniShield 编译器级混淆包装（BK-041 / 046 / 047 / 048）：把它设成 CC / CXX（Xcode：CC = 路径/omni-clang；NDK：CC=… 或 CMake CMAKE_C_COMPILER_LAUNCHER 不适用，直接替换编译器）
+//   源码 → clang -S -emit-llvm → 改写 IR（指令替换 / 基本块分裂 / 虚假控制流 / 间接跳转）→ 同一个 clang 只做代码生成
+//   环境变量：OMNI_CC 真实编译器（默认 clang / clang++；Xcode 下用 xcrun）、OMNI_OBF=sub,split,bcf,ind（默认全部）、
+//             OMNI_OBF_FUNCS=函数名通配，逗号分隔（默认全部）、OMNI_OBF_RATIO=0.6、OMNI_OBF_OFF=1 关闭（直接透传）
+import { spawnSync } from 'child_process'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { tmpdir } from 'os'
+import { basename, dirname, join } from 'path'
+import { fileURLToPath } from 'url'
+
+const HERE = dirname(fileURLToPath(import.meta.url))
+const { obfuscateIR } = await import(join(HERE, '..', 'core', 'llvmobf.mjs'))
+const cxx = /\+\+$/.test(basename(process.argv[1]))
+const real = (process.env.OMNI_CC || (cxx ? 'clang++' : 'clang')).split(' ')
+const args = process.argv.slice(2)
+const run = (a) => spawnSync(real[0], [...real.slice(1), ...a], { stdio: 'inherit' }).status ?? 1
+const SRC = /\.(c|cc|cpp|cxx|c\+\+|m|mm)$/i
+const srcs = args.filter((a) => SRC.test(a) && !a.startsWith('-'))
+const compileOnly = args.includes('-c') && !args.some((a) => ['-E', '-S', '-M', '-MM', '-emit-llvm', '-fsyntax-only'].includes(a))
+const archs = args.filter((a, i) => args[i - 1] === '-arch')
+if (process.env.OMNI_OBF_OFF || !compileOnly || srcs.length !== 1 || archs.length > 1) {
+  if (archs.length > 1 && compileOnly) process.stderr.write('omni-clang: 一次编多个架构，本文件未混淆（请按架构分别编译）\n')
+  process.exit(run(args))
+}
+const oi = args.indexOf('-o')
+const out = oi >= 0 ? args[oi + 1] : basename(srcs[0]).replace(SRC, '.o')
+const T = mkdtempSync(join(tmpdir(), 'omni-cc-'))
+const ll = join(T, 'in.ll')
+try {
+  // 1. 源码 → IR（依赖文件等照常生成）
+  const a1 = args.filter((a, i) => a !== '-c' && i !== oi && i !== oi + 1)
+  let st = run([...a1, '-S', '-emit-llvm', '-o', ll])
+  if (st) process.exit(st)
+  // 2. 改写
+  const passes = new Set((process.env.OMNI_OBF || 'sub,split,bcf,ind').split(',').map((x) => x.trim()).filter(Boolean))
+  const include = (process.env.OMNI_OBF_FUNCS || '').split(',').map((x) => x.trim()).filter(Boolean)
+  const r = obfuscateIR(readFileSync(ll, 'utf8'), { passes, include, ratio: +(process.env.OMNI_OBF_RATIO || 0.6) })
+  writeFileSync(ll, r.ir)
+  if (process.env.OMNI_OBF_VERBOSE) process.stderr.write(`omni-clang: ${srcs[0]} ${JSON.stringify(r.stats)}\n`)
+  // 3. 只做代码生成（不再跑 IR 优化，否则会把混淆还原）；有间接跳转时关掉尾合并 / 尾复制（被取地址的块经尾复制后地址会算错）
+  const keep = []
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]
+    if (/^-O/.test(a) || /^-(g|m|f(PIC|pic|PIE|pie))/.test(a) || a === '-target' || a === '-arch' || a === '-isysroot') {
+      keep.push(a)
+      if (a === '-target' || a === '-arch' || a === '-isysroot') keep.push(args[++i])
+    } else if (/^--target=|^-mmacosx-version-min|^-miphoneos-version-min|^-mios-simulator-version-min/.test(a)) keep.push(a)
+  }
+  // 间接跳转（ind）：苹果 clang 在 -O1 及以上代码生成会把指向原有块的间接跳转折叠回直接跳转，所以开了 ind 时代码生成用 -O0
+  // （IR 已经是 -O2 优化过的，-O0 只影响寄存器分配与指令选择，性能有一定下降）；OMNI_OBF_CODEGEN 可覆盖
+  const cg = process.env.OMNI_OBF_CODEGEN || (passes.has('ind') ? '-O0' : null)
+  if (cg) for (let i = keep.length - 1; i >= 0; i--) if (/^-O/.test(keep[i])) keep.splice(i, 1)
+  if (cg) keep.push(cg)
+  st = run([...keep.filter((a) => !/^-M/.test(a)), '-Wno-override-module', '-Xclang', '-disable-llvm-passes', ...(passes.has('ind') ? ['-mllvm', '-enable-tail-merge=false', '-mllvm', '-disable-tail-duplicate', '-mllvm', '-disable-early-taildup', '-mllvm', '-tail-dup-placement=false'] : []), '-c', ll, '-o', out])
+  process.exit(st)
+} finally {
+  rmSync(T, { recursive: true, force: true })
+}
