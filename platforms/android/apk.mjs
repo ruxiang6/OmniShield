@@ -68,6 +68,51 @@ function certDer(t, k) {
 }
 
 // ── 清单 ─────────────────────────────────────────
+/**
+ * 组件防非授权调用（BK-074）：
+ *  - 审计：列出对外暴露的界面 / 服务 / 广播 / ContentProvider（exported 或有 intent-filter 的旧默认），按用途分级
+ *      启动入口、deeplink（BROWSABLE）、系统广播等「有意对外」的只记录；没有 intent-filter 却 exported、没有权限的 ContentProvider 视为内部组件暴露（高风险）
+ *  - 防护（mode=auto）：给高风险组件与 include 列出的组件加 signature 级权限（系统强制：只有同一签名的应用能调用，其它应用调用被系统拒绝）
+ *    mode=report（默认）只审计不改；exclude 列出的组件不处理
+ */
+function guardComponents(mf, pkg, G, F) {
+  const mode = G.mode || 'report'
+  const full = (n) => (n.startsWith('.') ? pkg + n : n.includes('.') ? n : `${pkg}.${n}`)
+  const inc = new Set((G.include || []).map(full))
+  const exc = new Set((G.exclude || []).map(full))
+  const SYS = /android\.intent\.action\.(BOOT_COMPLETED|LOCKED_BOOT_COMPLETED|MY_PACKAGE_REPLACED|PACKAGE_\w+|TIMEZONE_CHANGED|TIME_SET|LOCALE_CHANGED|USER_PRESENT|ACTION_POWER_\w+)|com\.google\.firebase|com\.google\.android\.c2dm/
+  const perm = `${pkg}.permission.SHIELD_INTERNAL`
+  const rows = []
+  const out = mf.replace(/<(activity-alias|activity|service|receiver|provider)\b([^>]*?)(\/>|>([\s\S]*?)<\/\1>)/g, (m, kind, attrs, tail, body = '') => {
+    const name = full(/android:name="([^"]+)"/.exec(attrs)?.[1] || '')
+    const ex = /android:exported="(true|false)"/.exec(attrs)?.[1]
+    const filters = body.includes('<intent-filter')
+    const exported = ex === 'true' || (ex === undefined && filters)
+    const hasPerm = /android:(permission|readPermission|writePermission)="/.test(attrs)
+    if (!exported || hasPerm && !inc.has(name)) {
+      if (exported) rows.push({ kind, name, level: 'ok', why: '已有权限保护' })
+      return m
+    }
+    const launcher = /android\.intent\.category\.LAUNCHER/.test(body)
+    const browsable = /android\.intent\.category\.BROWSABLE/.test(body)
+    const sys = SYS.test(body)
+    const highRisk = !launcher && !browsable && !sys && (!filters || kind === 'provider')
+    const why = launcher ? '启动入口' : browsable ? 'deeplink（可被浏览器 / 其它应用拉起，参数须校验）' : sys ? '系统广播 / 推送' : filters ? '有 intent-filter，对外开放' : '没有 intent-filter 却对外导出：疑似内部组件暴露'
+    const guard = mode === 'auto' && !exc.has(name) && (inc.has(name) || highRisk)
+    rows.push({ kind, name, level: guard ? 'guard' : highRisk ? 'high' : 'info', why: kind === 'provider' && !filters && !launcher ? '没有读写权限的 ContentProvider：其它应用可直接读写数据' : why })
+    return guard ? m.replace(`<${kind}`, `<${kind} android:permission="${perm}"`) : m
+  })
+  const guarded = rows.filter((r) => r.level === 'guard')
+  const high = rows.filter((r) => r.level === 'high')
+  const pub = rows.filter((r) => r.level === 'info' || r.level === 'ok')
+  let res = out
+  if (guarded.length && !res.includes(`android:name="${perm}"`)) res = res.replace(/(<manifest\b[^>]*>)/, `$1\n    <permission android:name="${perm}" android:protectionLevel="signature"/>\n    <uses-permission android:name="${perm}"/>`)
+  if (guarded.length) F.add('ok', 'components', `组件防非授权调用：${guarded.length} 个内部组件加了 signature 级权限（只有同签名应用可调用）：${guarded.map((r) => r.name.replace(pkg, '')).join('、')}`)
+  if (high.length) F.add('warn', 'components', `${high.length} 个组件疑似内部组件却对外暴露（${high.map((r) => `${r.name.replace(pkg, '')}：${r.why}`).join('；')}）。可设 android.componentGuard.mode=auto 自动加 signature 级权限，或在源码里设 exported=false`)
+  F.add('ok', 'components-audit', `对外暴露组件审计：共 ${rows.length} 个（${pub.map((r) => `${r.name.replace(pkg, '')}：${r.why}`).join('；') || '无其它'}）`)
+  return res
+}
+
 function attr(tag, name) {
   const m = new RegExp(`\\s${name.replace(':', '\\:')}="([^"]*)"`).exec(tag)
   return m ? m[1] : null
@@ -440,6 +485,8 @@ export async function hardenApk(input, policy, opts = {}) {
       mf = mf.replace(/(<manifest\b[^>]*>)/, '$1\n    <uses-permission android:name="android.permission.INTERNET"/>')
       F.add('warn', 'internet', '应用清单没有网络权限：已补充 INTERNET（风险上报、策略与特征库下发需要）')
     }
+    // 组件防非授权调用（BK-074 / JR/T 0092 5.3.2 a）：审计对外暴露的组件；componentGuard.mode=auto 时给内部组件加 signature 级权限
+    mf = guardComponents(mf, pkg, P.componentGuard || {}, F)
     // 防悬浮窗劫持（Android 12+ setHideOverlayWindows 需要的普通权限，安装时自动授予）
     if (P.hijack?.overlay !== false && !mf.includes('android.permission.HIDE_OVERLAY_WINDOWS')) mf = mf.replace(/(<manifest\b[^>]*>)/, '$1\n    <uses-permission android:name="android.permission.HIDE_OVERLAY_WINDOWS"/>')
     // 远控软件检测（Android 11+ 包可见性）：按包名声明 queries，只能看到这些包是否安装

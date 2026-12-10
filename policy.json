@@ -430,6 +430,12 @@
       "soVmp": {
         "include": []
       }
+    },
+    "componentGuard": {
+      "mode": "report",
+      "include": [],
+      "exclude": [],
+      "_说明": "组件防非授权调用（BK-074）：report 只审计；auto 给疑似内部组件（无 intent-filter 却导出、无权限的 ContentProvider）与 include 列出的组件加 signature 级权限，只有同签名应用可调用"
     }
   },
   "ios": {
