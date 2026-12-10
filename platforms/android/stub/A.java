@@ -25,7 +25,13 @@ public class A extends Application {
     @Override
     protected void attachBaseContext(Context base) {
         super.attachBaseContext(base);
+        L.base = base;
         ClassLoader cl = L.install(getClassLoader(), base.getApplicationInfo());
+        // 业务代码没解出来（重签名 / 篡改等）：组件全部换成提示界面与空替身，不再反复闪退
+        if (L.blocked != null) {
+            if (!L.blockLoader(base)) G.die(L.blocked);
+            return;
+        }
         String name = L.origApp();
         try {
             // 系统后续创建界面 / 服务等组件都用 LoadedApk.mClassLoader：换成装载了业务 DEX 的加载器
@@ -51,7 +57,16 @@ public class A extends Application {
     @Override
     public void onCreate() {
         super.onCreate();
-        if (real != null) real.onCreate();
+        if (real != null) {
+            // Android 8.1 及以下：makeApplication / handleBindApplication 在 attachBaseContext 之后又把 LoadedApk.mApplication、
+            // mInitialApplication 设回本壳；此时再换一次，之后创建的界面拿到的才是原 Application（生命周期回调、getApplication() 强转都依赖它）
+            try {
+                swap(getBaseContext(), real);
+            } catch (Throwable t) {
+                G.hit("D06", "integrity", "swap:" + t.getClass().getSimpleName());
+            }
+            real.onCreate();
+        }
     }
 
     /** 让系统后续拿到的 Application 都是原 Application（ActivityThread / LoadedApk / ContextImpl） */
@@ -66,7 +81,7 @@ public class A extends Application {
         @SuppressWarnings("unchecked")
         List<Application> all = (List<Application>) L.field(at, "mAllApplications").get(thread);
         if (old != null) all.remove(old);
-        all.add(real);
+        if (!all.contains(real)) all.add(real);
         Field outer = L.field(base.getClass(), "mOuterContext");
         outer.set(base, real);
     }

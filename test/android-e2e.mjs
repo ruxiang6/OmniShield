@@ -30,6 +30,8 @@ const check = (n, c, d = '') => (c ? pass++ : fail++, console.log(`${c ? '✔' :
 
 function launch(pkg, activity) {
   adb('shell', 'am', 'force-stop', pkg)
+  // 旧系统上前一个变体的「已停止运行」弹窗会一直留着、挡住界面检查：先关掉
+  for (let i = 0; i < 3 && /has stopped|已停止|keeps stopping/.test(adb('exec-out', 'uiautomator', 'dump', '/dev/tty')); i++) adb('shell', 'input', 'keyevent', 'KEYCODE_BACK')
   adb('logcat', '-c')
   adb('shell', 'am', 'start', '-n', `${pkg}/${activity}`)
   sleep(7000)

@@ -511,7 +511,10 @@ export function java2cSource(vmInc, methods) {
   for (const sg of segs) for (const op of sg.ops) segOf.set(op, sg.text.join('\n'))
   const pro = vmInc.slice(vmInc.indexOf('  if ((*env)->PushLocalFrame(env, 64) != 0) return 0;', vmInc.indexOf('static jobject JNICALL n_vm(')), vmInc.indexOf('  size_t clen = (size_t)rec->n * 16;'))
   const unbox = vmInc.slice(vmInc.indexOf('  {\n    jsize na = args ?'), vmInc.indexOf('  uint32_t pc = 0, last = 0, steps = 0;'))
-  const compact = vmInc.slice(vmInc.indexOf('    if (pc <= last && ++steps >= 128) {'), vmInc.indexOf('    last = pc;\n'))
+  // 整理局部引用的代码块（vm.inc 里 if 条件那一行之后、last = pc 之前）；条件由这里按 Java2C 的执行方式重写
+  const cStart = vmInc.indexOf('\n', vmInc.indexOf('    if (g_lowref ? ++steps >= 32 : (pc <= last && ++steps >= 128)) {')) + 1
+  if (cStart <= 0) throw new Error('vm.inc 里找不到局部引用整理代码')
+  const compact = '    if (g_lowref ? steps >= 32 : (pc <= last && ++steps >= 128)) {\n' + vmInc.slice(cStart, vmInc.indexOf('    last = pc;\n', cStart))
   const macros = [...vmInc.matchAll(/^#define (B[IJL])\(OPN, expr\).*$/gm)]
   const L = ['/* 自动生成：Java2C 方法（每条虚拟指令一段 C 代码） */', ...macros.map((m) => m[0])]
   const lit = (v) => `(int64_t)${BigInt.asUintN(64, BigInt(v))}ULL`
@@ -528,7 +531,7 @@ export function java2cSource(vmInc, methods) {
       const name = OPS[x.op]
       const seg = segOf.get(`OP_${name}`)
       if (!seg) throw new Error(`Java2C 不支持指令 ${name}`)
-      L.push(`L${i}: {\n  const uint32_t op = OP_${name}, a = ${x.a}, b = ${x.b}, c = ${x.c};\n  const int64_t lv = ${lit(x.lit)};\n  (void)op; (void)a; (void)b; (void)c; (void)lv;\n  pc = ${i + 1};\n  switch (op) {\n${seg}\n    default: break;\n  }\n  if (pc != ${i + 1}) goto dispatch;\n}`)
+      L.push(`L${i}: {\n  const uint32_t op = OP_${name}, a = ${x.a}, b = ${x.b}, c = ${x.c};\n  const int64_t lv = ${lit(x.lit)};\n  (void)op; (void)a; (void)b; (void)c; (void)lv;\n  pc = ${i + 1};\n  switch (op) {\n${seg}\n    default: break;\n  }\n  if (pc != ${i + 1}) goto dispatch;\n  if (g_lowref && ++steps >= 32) goto dispatch;\n}`)
     })
     L.push('  goto done;\ndone:\n  VM_CATCH(dispatch)\n  return (*env)->PopLocalFrame(env, result);\n}\n')
   }

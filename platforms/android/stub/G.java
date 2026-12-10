@@ -137,6 +137,9 @@ public final class G {
         else if ("warn".equals(a) && first) warn(code);
     }
 
+    /** 兜底结束：不再走「标记阻断 + 提示界面」 */
+    static volatile boolean hard;
+
     static void die(final String code) {
         // 启动早期（还没有任何界面）：直接结束进程会被系统反复拉起。Android 9+ 改为标记阻断，
         // 组件工厂把要启动的界面换成安全提示界面，由它提示后退出；若一直没有界面（后台拉起），8 秒后兜底结束
@@ -144,22 +147,26 @@ public final class G {
         synchronized (live) {
             early = live.isEmpty();
         }
-        if (early && Build.VERSION.SDK_INT >= 28 && L.cfg != null && L.blocked == null) {
+        if (early && !hard && L.cfg != null && L.blocked == null && (Build.VERSION.SDK_INT >= 28 || (L.base != null && L.blockLoader(L.base)))) {
             L.blocked = code;
+            // 兜底：阻断标记晚于业务界面创建（后台检测线程与界面创建并发）时，业务界面已经起来了——立即结束；
+            // 8 秒内提示界面一直没出现（后台拉起、无界面）也结束
             Thread t = new Thread(new Runnable() {
                 public void run() {
-                    try {
-                        Thread.sleep(8000);
-                    } catch (InterruptedException ignored) {
+                    for (int i = 0; i < 40 && !B.shown; i++) {
+                        boolean biz = false;
+                        synchronized (live) {
+                            for (Activity a : live) if (!(a instanceof B)) biz = true;
+                        }
+                        if (biz) break;
+                        try {
+                            Thread.sleep(200);
+                        } catch (InterruptedException ignored) {
+                        }
                     }
-                    boolean none;
-                    synchronized (live) {
-                        none = live.isEmpty();
-                    }
-                    if (none && !B.shown) {
-                        flush(800);
-                        Process.killProcess(Process.myPid());
-                    }
+                    if (B.shown) return;
+                    hard = true;
+                    die(code);
                 }
             });
             t.setDaemon(true);

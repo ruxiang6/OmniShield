@@ -258,6 +258,7 @@ static int vm_load(const uint8_t *t, uint32_t n) {
   return (int)g_nvr;
 }
 
+static int g_lowref = 0; /* 1 = Android 8 以下：局部引用表固定 512 项 */
 static void vm_boxinit(JNIEnv *env) {
   if (g_box[0]) return;
   static const char *bc[8] = {"java/lang/Integer", "java/lang/Long", "java/lang/Float", "java/lang/Double", "java/lang/Boolean", "java/lang/Byte", "java/lang/Character", "java/lang/Short"};
@@ -274,6 +275,14 @@ static void vm_boxinit(JNIEnv *env) {
   g_darr = vfind(env, "[D");
   g_zarr = vfind(env, "[Z");
   g_carr = vfind(env, "[C");
+  /* Android 8 以下局部引用表固定 512 项（所有栈帧共用），需要更频繁地整理 */
+  jclass bv = (*env)->FindClass(env, "android/os/Build$VERSION");
+  if (bv) {
+    jfieldID f = (*env)->GetStaticFieldID(env, bv, "SDK_INT", "I");
+    g_lowref = f && (*env)->GetStaticIntField(env, bv, f) < 26;
+    (*env)->DeleteLocalRef(env, bv);
+  }
+  (*env)->ExceptionClear(env);
 }
 static int bidx(char t) { switch (t) { case 'I': return 0; case 'J': return 1; case 'F': return 2; case 'D': return 3; case 'Z': return 4; case 'B': return 5; case 'C': return 6; case 'S': return 7; } return -1; }
 
@@ -368,8 +377,9 @@ static jobject JNICALL n_vm(JNIEnv *env, jclass cls, jint id, jobject self, jobj
   inloop = 1;
 resume:
   while (pc < rec->n) {
-    /* 循环里不断产生的局部引用：回跳时每 128 次整理一次（存活的寄存器对象转存后重建栈帧） */
-    if (pc <= last && ++steps >= 128) {
+    /* 循环里不断产生的局部引用：回跳时每 128 次整理一次（存活的寄存器对象转存后重建栈帧）；
+       Android 8 以下引用表固定 512 项，改为每执行 32 条指令整理一次（任一指令边界都可整理：存活对象只在寄存器 / 返回值 / 异常里） */
+    if (g_lowref ? ++steps >= 32 : (pc <= last && ++steps >= 128)) {
       steps = 0;
       jobject keep[256];
       for (uint32_t x = 0; x < rec->regs; x++) keep[x] = tg[x] && regs[x].l ? (*env)->NewGlobalRef(env, regs[x].l) : 0;

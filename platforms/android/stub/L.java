@@ -687,8 +687,14 @@ public final class L {
                         if (i > 0) path.append(File.pathSeparator);
                         path.append(files[i].getAbsolutePath());
                     }
-                    loader = new dalvik.system.DexClassLoader(path.toString(), dir.getAbsolutePath(), libs, target);
+                    // 优化目录必须与 dex 所在目录不同：Android 7 及以下 oat 路径 = 优化目录 + dex 文件名，同目录会覆盖 dex 本身导致加载失败
+                    File opt = new File(dir, "o");
+                    opt.mkdirs();
+                    loader = new dalvik.system.DexClassLoader(path.toString(), opt.getAbsolutePath(), libs, target);
                     for (File f : files) f.delete();
+                    // oat / vdex 里含完整 dex：已映射进内存，磁盘上的立即删除（Android 7 在 o/，8.0 ~ 9 在 oat/）
+                    del(opt);
+                    del(new File(dir, "oat"));
                 }
                 // 代码虚拟化：交出虚拟化字节码，并给业务加载器里的解释器入口类注册原生方法（业务代码运行前必须完成）
                 String vmName = cfg.optString("vm", "");
@@ -732,10 +738,51 @@ public final class L {
         }
     }
 
-    /** 解不出业务代码：Android 9+ 交给组件工厂显示提示界面；更低版本无法提示，直接退出 */
+    /** 解不出业务代码：Android 9+ 交给组件工厂显示提示界面；8.1 及以下由壳 Application 换上映射加载器后同样显示提示界面 */
     static void fail(String code) {
-        if (Build.VERSION.SDK_INT >= 28 && cfg != null) blocked = code;
+        if (cfg != null && (Build.VERSION.SDK_INT >= 28 || base != null)) blocked = code;
         else G.die(code);
+    }
+
+    /** Android 8.1 及以下：壳 Application 的 base Context（没有组件工厂，阻断时靠它换类加载器） */
+    static volatile android.content.Context base;
+
+    /**
+     * Android 8.1 及以下的阻断：系统用 LoadedApk.mClassLoader 按清单里的类名创建组件，
+     * 换成映射加载器——界面 → 安全提示界面 B，服务 / 广播 / ContentProvider → 什么都不做的替身（与 Android 9+ 组件工厂的做法一致）
+     */
+    static boolean blockLoader(android.content.Context ctx) {
+        try {
+            android.content.pm.PackageManager pm = ctx.getPackageManager();
+            android.content.pm.PackageInfo pi = pm.getPackageInfo(ctx.getPackageName(), android.content.pm.PackageManager.GET_ACTIVITIES | android.content.pm.PackageManager.GET_SERVICES
+                    | android.content.pm.PackageManager.GET_RECEIVERS | android.content.pm.PackageManager.GET_PROVIDERS | android.content.pm.PackageManager.GET_DISABLED_COMPONENTS);
+            java.util.HashMap<String, Class<?>> m = new java.util.HashMap<String, Class<?>>();
+            if (pi.activities != null) for (android.content.pm.ActivityInfo x : pi.activities) m.put(x.name, B.class);
+            if (pi.receivers != null) for (android.content.pm.ActivityInfo x : pi.receivers) m.put(x.name, B.Nop.class);
+            if (pi.services != null) for (android.content.pm.ServiceInfo x : pi.services) m.put(x.name, B.Svc.class);
+            if (pi.providers != null) for (android.content.pm.ProviderInfo x : pi.providers) m.put(x.name, B.Prov.class);
+            Object loadedApk = field(ctx.getClass(), "mPackageInfo").get(ctx);
+            java.lang.reflect.Field f = field(loadedApk.getClass(), "mClassLoader");
+            f.set(loadedApk, new K((ClassLoader) f.get(loadedApk), m));
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    static final class K extends ClassLoader {
+        private final java.util.Map<String, Class<?>> m;
+
+        K(ClassLoader parent, java.util.Map<String, Class<?>> m) {
+            super(parent);
+            this.m = m;
+        }
+
+        @Override
+        protected Class<?> loadClass(String n, boolean r) throws ClassNotFoundException {
+            Class<?> c = m.get(n);
+            return c != null ? c : super.loadClass(n, r);
+        }
     }
 
     static String origApp() {

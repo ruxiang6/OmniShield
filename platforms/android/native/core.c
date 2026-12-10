@@ -834,12 +834,16 @@ static void wipe_range(uintptr_t a, uintptr_t b, int prot, wipe_t *w) {
     int ours = 0;
     for (int i = 0; i < w->n; i++) if (w->sums[i] == sum) ours = 1;
     if (!ours) continue;
-    if (!opened) { sc(NR_mprotect, (long)a, (long)(b - a), 3 /* RW */, 0, 0, 0); opened = 1; }
+    /* 只读打开的文件以共享方式映射时（Android 8.x 从 vdex 映射的 dex）不能加写权限：mprotect 失败就跳过整段，不能硬写 */
+    if (!opened) {
+      if (!(prot & 2) && sc(NR_mprotect, (long)a, (long)(b - a), 3 /* RW */, 0, 0, 0) != 0) return;
+      opened = 1;
+    }
     volatile uint8_t *m = (volatile uint8_t *)p;
     for (int i = 0; i < 32; i++) m[i] = (uint8_t)(m[i + 64] * 31u + (uint8_t)i * 7u + 0x5a);
     w->wiped++;
   }
-  if (opened) sc(NR_mprotect, (long)a, (long)(b - a), prot, 0, 0, 0);
+  if (opened && !(prot & 2)) sc(NR_mprotect, (long)a, (long)(b - a), prot, 0, 0, 0);
 }
 static int wipe_cb(const char *l, size_t n, void *ctx) {
   const char *p = l;
