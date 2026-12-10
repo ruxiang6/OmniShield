@@ -1,0 +1,27 @@
+<idea-plugin>
+  <id>com.omnishield.deveco</id>
+  <name>OmniShield</name>
+  <version>1.0.0</version>
+  <vendor url="https://github.com/ruxiang6/OmniShield">OmniShield</vendor>
+  <description><![CDATA[
+    在 DevEco Studio 里一键调用 OmniShield 加固鸿蒙工程或 HAP / HSP / APP：<br>
+    工具菜单 / 项目视图右键「OmniShield 加固」，输出在运行窗口；无界面命令 <code>devecostudio omnishield &lt;工程&gt;</code> 供 CI 使用。<br>
+    需要本机已有 OmniShield（shield.mjs）与 Node.js。
+  ]]></description>
+  <idea-version since-build="233"/>
+  <depends>com.intellij.modules.platform</depends>
+  <extensions defaultExtensionNs="com.intellij">
+    <notificationGroup id="OmniShield" displayType="BALLOON"/>
+    <appStarter id="omnishield" implementation="com.omnishield.deveco.CliStarter"/>
+  </extensions>
+  <actions>
+    <group id="OmniShield.Group" text="OmniShield" popup="true">
+      <add-to-group group-id="ToolsMenu" anchor="last"/>
+      <action id="OmniShield.Harden" class="com.omnishield.deveco.HardenAction" text="OmniShield 加固当前工程" description="用 OmniShield 加固当前鸿蒙工程或选中的安装包"/>
+      <action id="OmniShield.Settings" class="com.omnishield.deveco.SettingsAction" text="OmniShield 设置" description="shield.mjs 与 node 路径"/>
+    </group>
+    <reference ref="OmniShield.Harden">
+      <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
+    </reference>
+  </actions>
+</idea-plugin>
