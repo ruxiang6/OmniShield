@@ -38,7 +38,7 @@ try {
   const r = obfuscateIR(readFileSync(ll, 'utf8'), { passes, include, ratio: +(process.env.OMNI_OBF_RATIO || 0.6) })
   writeFileSync(ll, r.ir)
   if (process.env.OMNI_OBF_VERBOSE) process.stderr.write(`omni-clang: ${srcs[0]} ${JSON.stringify(r.stats)}\n`)
-  // 3. 只做代码生成（不再跑 IR 优化，否则会把混淆还原）；有间接跳转时关掉尾合并 / 尾复制（被取地址的块经尾复制后地址会算错）
+  // 3. 只做代码生成（不再跑 IR 优化，否则会把混淆还原）；有间接跳转时关掉尾合并 / 尾复制（被取地址的块经尾复制后地址会算错），并关掉 arm64 -O0 默认的 GlobalISel（间接跳转目标块里的 PHI 实测会残留到机器码阶段导致后端崩溃）
   const keep = []
   for (let i = 0; i < args.length; i++) {
     const a = args[i]
@@ -52,7 +52,7 @@ try {
   const cg = process.env.OMNI_OBF_CODEGEN || (passes.has('ind') ? '-O0' : null)
   if (cg) for (let i = keep.length - 1; i >= 0; i--) if (/^-O/.test(keep[i])) keep.splice(i, 1)
   if (cg) keep.push(cg)
-  st = run([...keep.filter((a) => !/^-M/.test(a)), '-Wno-override-module', '-Xclang', '-disable-llvm-passes', ...(passes.has('ind') ? ['-mllvm', '-enable-tail-merge=false', '-mllvm', '-disable-tail-duplicate', '-mllvm', '-disable-early-taildup', '-mllvm', '-tail-dup-placement=false'] : []), '-c', ll, '-o', out])
+  st = run([...keep.filter((a) => !/^-M/.test(a)), '-Wno-override-module', '-Xclang', '-disable-llvm-passes', ...(passes.has('ind') ? ['-mllvm', '-global-isel=false', '-mllvm', '-enable-tail-merge=false', '-mllvm', '-disable-tail-duplicate', '-mllvm', '-disable-early-taildup', '-mllvm', '-tail-dup-placement=false'] : []), '-c', ll, '-o', out])
   process.exit(st)
 } finally {
   rmSync(T, { recursive: true, force: true })

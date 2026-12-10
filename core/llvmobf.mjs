@@ -96,43 +96,43 @@ export function obfuscateIR(ir, opts = {}) {
     }
     // 2. 控制流间接化（先于分裂：间接跳转只指向原有的块，分裂出来的新边保持直接跳转——实测间接跳到新分裂块时 Apple 后端会算错块地址）
     if (passes.has('ind')) {
-      const table = []
       const tname = `@__obf_t${(uid++).toString(36)}`
-      const dead = N() // 第二个可能目标（永不到达的自循环块）：只有一个目标时代码生成会还原成直接跳转
       const isEH = new Set(blocks.filter((b) => b.lines.some((l) => EH.test(l))).map((b) => b.label))
       // 目标块开头有 phi 的不做（indirectbr 的边无法拆分，phi 复制放在前驱块末尾，实测代码生成会出错）
       // 只有 ret 的小块不做目标（后端会把它尾复制进前驱，被取地址的副本实测会算错地址）
       const retOnly = new Set(blocks.filter((b) => b.lines.filter((l) => l.trim() && !/^\s*;/.test(l)).length <= 2 && b.lines.some((l) => /^\s+ret\b/.test(l))).map((b) => b.label))
       const hasPhi = new Set(blocks.filter((b) => b.lines.some((l) => /^\s+%[\w.$-]+ = phi\b/.test(l))).map((b) => b.label))
-      for (const b of blocks) {
-        b.lines = b.lines.map((l) => {
-          const bm = /^(\s+)br label %("[^"]+"|[\w.$-]+)(.*)$/.exec(l)
-          if (!bm || !coin(ratio)) return l
-          const target = bm[2].replace(/^"|"$/g, '')
-          if (isEH.has(target) || hasPhi.has(target) || retOnly.has(target) || target === entryLabel) return l
-          // 同一目标只在表里出现一次
-          let idx = table.indexOf(target)
-          if (idx < 0) {
-            idx = table.length
-            table.push(target)
-          }
+      const ok = (t) => !(isEH.has(t) || hasPhi.has(t) || retOnly.has(t) || t === entryLabel)
+      const BR = /^(\s+)br label %("[^"]+"|[\w.$-]+)(.*)$/
+      // 先选出要改的跳转
+      const picks = []
+      blocks.forEach((b, bi) => b.lines.forEach((l, li) => {
+        const bm = BR.exec(l)
+        if (bm && ok(bm[2].replace(/^"|"$/g, '')) && coin(ratio)) picks.push({ bi, li, t: bm[2].replace(/^"|"$/g, '') })
+      }))
+      // 同一函数的表里只放同一类标签：表在函数定义之前，blockaddress 走 IR 解析器的前向引用表，
+      // 它比较「编号标签」（%74）与「具名标签」（%.loopexit）时会当成同一键，混用时具名目标被解析成编号目标（Swift 优化后的 IR 必现）
+      const isNum = (t) => /^\d+$/.test(t)
+      const kindNum = picks.some((p) => isNum(p.t))
+      const use = picks.filter((p) => isNum(p.t) === kindNum)
+      const table = [...new Set(use.map((p) => p.t))]
+      // 每个间接跳转要有第二个可能目标（只有一个目标时代码生成会还原成直接跳转）：借用表里的另一个真实块；
+      // 表里只有一个目标时，再借一个同类、无 phi 的块（只取地址、作为候选，读表永远取到正确项）
+      if (table.length === 1) {
+        const extra = blocks.find((b) => b.label !== table[0] && isNum(b.label) === kindNum && ok(b.label))
+        if (extra) table.push(extra.label)
+      }
+      if (table.length >= 2) {
+        const fn = /^[\w.$-]+$/.test(fname) ? `@${fname}` : `@"${fname}"`
+        for (const p of use) {
+          const bm = BR.exec(blocks[p.bi].lines[p.li])
+          const idx = table.indexOf(p.t)
+          const decoy = table[(idx + 1) % table.length]
           const a = N()
           stats.ind++
-          return `${bm[1]}%${a} = load volatile ptr, ptr getelementptr inbounds ([__N__ x ptr], ptr ${tname}, i64 0, i64 ${idx}), align 8\n${bm[1]}indirectbr ptr %${a}, [label ${ref(target)}, label %${dead}]`
-        })
-      }
-      if (table.length) {
-        const fn = /^[\w.$-]+$/.test(fname) ? `@${fname}` : `@"${fname}"`
-        // 死块的地址也放进表（最后一项，永远不读）：后端只认「取过地址」的块是间接跳转可能的目标，否则会把间接跳转折叠回直接跳转
-        table.push(dead)
+          blocks[p.bi].lines[p.li] = `${bm[1]}%${a} = load volatile ptr, ptr getelementptr inbounds ([${table.length} x ptr], ptr ${tname}, i64 0, i64 ${idx}), align 8\n${bm[1]}indirectbr ptr %${a}, [label ${ref(p.t)}, label ${ref(decoy)}]`
+        }
         globals.push(`${tname} = internal global [${table.length} x ptr] [${table.map((t) => `ptr blockaddress(${fn}, ${ref(t)})`).join(', ')}], align 8`)
-        for (const b of blocks) b.lines = b.lines.map((l) => l.replace(/__N__/g, String(table.length)))
-        // 永不到达但必须是「可执行」的块（unreachable 会被代码生成当作不可能，导致跳转被错误折叠）
-        needG = true
-        const pre = L.slice(0, L.indexOf(m[0].includes('"') ? `@"${fname}"(` : `@${fname}(`)).trimEnd()
-        const close = { '}': '{', '>': '<', ']': '[' }[pre.slice(-1)]
-        const rt = close ? pre.slice(pre.lastIndexOf(close)) : pre.split(/\s+/).pop()
-        blocks.push({ label: dead, head: `${dead}:`, lines: ['  store volatile i32 0, ptr @__obf_g, align 4', rt === 'void' ? '  ret void' : `  ret ${rt} ${/^(ptr|.*\*)$/.test(rt) ? 'null' : /^(float|double|half)$/.test(rt) ? '0.0' : /^i\d+$/.test(rt) ? '0' : 'zeroinitializer'}`] })
       }
     }
     // 3. 基本块分裂 + 虚假控制流
@@ -194,7 +194,7 @@ export function obfuscateIR(ir, opts = {}) {
     i = j
   }
   if (needG) globals.push('@__obf_g = internal global i32 0, align 4')
-  // 新全局放在第一个函数定义之前
+  // 新全局放在第一个函数定义之前（IR 不允许在函数定义之后用编号引用它的标签）
   const at = out.findIndex((l) => /^define\b/.test(l))
   out.splice(at < 0 ? out.length : at, 0, ...globals, '')
   return { ir: out.join('\n'), stats }
