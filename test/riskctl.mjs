@@ -53,7 +53,7 @@ const client = async (api, body) => {
   const r = await fetch(BASE + api, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ nonce: Math.random().toString(36).slice(2), ts: Date.now(), ...body }) })
   return r.json()
 }
-const events = () => (existsSync(join(DATA, 'events.jsonl')) ? readFileSync(join(DATA, 'events.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [])
+const events = () => admin('/api/admin/events?limit=5000')
 
 // 配置：熔断阈值调小、开启自动吊销、两个预警通道
 await admin('/api/admin/riskctl', 'PUT', {
@@ -86,7 +86,7 @@ check('熔断：人工复位后恢复原处置', !p4.data.policy.detections.root
 // 3. 自动吊销：单台设备 10 分钟内 8 次风险事件
 for (let i = 0; i < 8; i++) await client('/api/v1/risk', { device: 'bad-1', buildId: 'B4', platform: 'android', events: [{ code: 'D03', name: 'injection', detail: 'maps:frida', action: 'report' }] })
 const p5 = await client('/api/v1/policy', { device: 'bad-1', buildId: 'B4', platform: 'android' })
-check('自动吊销：单台设备短时间内大量风险事件 → 吊销，策略里 revoked = true', p5.data.policy.revoked === true && events().some((e) => e.type === 'auto-revoke' && e.device === 'bad-1'))
+check('自动吊销：单台设备短时间内大量风险事件 → 吊销，策略里 revoked = true', p5.data.policy.revoked === true && (await events()).some((e) => e.type === 'auto-revoke' && e.device === 'bad-1'))
 
 // 4. 交叉分析评分
 // （真实场景 IP 由服务端从连接取得；这里在同一台机器上，用 X-Forwarded-For 无效，所以直接看指纹 / 账号 / 启动规律 / 高危项）
@@ -152,7 +152,7 @@ if (serial) {
   let got = null
   for (let i = 0; i < 30 && !got; i++) {
     await sleep(2000)
-    got = events().find((e) => e.type === 'risk' && e.name === 'memoryTool' && e.detail === 'com.android.settings')
+    got = (await events()).find((e) => e.type === 'risk' && e.name === 'memoryTool' && e.detail === 'com.android.settings')
   }
   if (!got) {
     console.log('  [诊断] 加固输出：', h.stdout.split('\n').filter((l) => /✖|服务端|上报|策略/.test(l)).join(' | ').slice(0, 300))

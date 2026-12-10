@@ -24,6 +24,7 @@ import { listBuilds, loadBuild, saveBuild, BUILDS_DIR } from '../core/build-reco
 import { stats as hardenStats, history } from '../core/report.mjs'
 
 import { createRiskCtl, translateDetections, consistency } from './riskctl.mjs'
+import { createStore } from './store.mjs'
 const HERE = dirname(fileURLToPath(import.meta.url))
 // 「金融严格」预设：银行招标通常要求 Root / 越狱 / 模拟器 / 虚拟机 / 多开 / 代理一律阻断
 const STRICT = {
@@ -34,18 +35,28 @@ const STRICT = {
 }
 const SHIELD = join(HERE, '..')
 
-export async function start({ port = 8790, data, local = false, token } = {}) {
+export async function start({ port = 8790, data, local = false, token, host, quiet = false } = {}) {
   const DATA = data || process.env.SHIELD_DATA || join(SHIELD, 'server-data')
   mkdirSync(join(DATA, 'jobs'), { recursive: true })
   const F = (n) => join(DATA, n)
+  // 配置类 JSON 读取缓存 1 秒（高并发上报时不再逐条读盘）；本进程写入时同步更新缓存
+  const jcache = new Map()
   const readJson = (n, d) => {
+    const c = jcache.get(n)
+    if (c && Date.now() - c.t < 1000) return c.v === undefined ? d : c.v
+    let v
     try {
-      return JSON.parse(readFileSync(F(n), 'utf8'))
+      v = JSON.parse(readFileSync(F(n), 'utf8'))
     } catch {
-      return d
+      v = undefined
     }
+    jcache.set(n, { t: Date.now(), v })
+    return v === undefined ? d : v
   }
-  const writeJson = (n, v) => writeFileSync(F(n), JSON.stringify(v, null, 2))
+  const writeJson = (n, v) => {
+    writeFileSync(F(n), JSON.stringify(v, null, 2))
+    jcache.set(n, { t: Date.now(), v })
+  }
 
   // ── 密钥与配置 ────────────────────────────────
   if (!existsSync(F('server-key.pem'))) {
@@ -75,23 +86,10 @@ export async function start({ port = 8790, data, local = false, token } = {}) {
   })()
 
   // ── 存储 ────────────────────────────────────
-  const devices = readJson('devices.json', {})
-  const saveDevices = (() => {
-    let t = null
-    return () => {
-      if (t) return
-      t = setTimeout(() => {
-        t = null
-        writeJson('devices.json', devices)
-      }, 1000)
-    }
-  })()
-  const event = (e) => appendFileSync(F('events.jsonl'), JSON.stringify({ at: new Date().toISOString(), ...e }) + '\n')
-  const events = (limit = 300) => {
-    if (!existsSync(F('events.jsonl'))) return []
-    const lines = readFileSync(F('events.jsonl'), 'utf8').split('\n').filter(Boolean)
-    return lines.slice(-limit).map((l) => JSON.parse(l)).reverse()
-  }
+  // 存储（BK-082）：SQLite（node:sqlite，批量事务写入）；没有 node:sqlite 时退回 JSON 文件
+  const store = createStore(DATA)
+  const event = (e) => store.event(e)
+  const events = (limit = 300, type) => store.events(limit, type)
   const revoked = () => readJson('revoked.json', { devices: [], licenses: [] })
   const overrides = () => readJson('policy-overrides.json', { global: {}, builds: {} })
   // 风控引擎（BK-079 / 080）：特征库下发、熔断、交叉分析评分、风险情报、预警推送
@@ -99,7 +97,7 @@ export async function start({ port = 8790, data, local = false, token } = {}) {
     readJson,
     writeJson,
     event,
-    devices,
+    deviceInfo: (id) => store.device(id),
     isRevoked: (id) => revoked().devices.includes(id),
     revokeDevice: (id) => {
       const r = revoked()
@@ -164,17 +162,25 @@ export async function start({ port = 8790, data, local = false, token } = {}) {
     const n = (rate.get(k) || 0) + 1
     rate.set(k, n)
     if (rate.size > 5000) for (const key of rate.keys()) if (!key.endsWith(`|${m}`)) rate.delete(key)
-    return n > 120
+    return n > (+process.env.SHIELD_RATE_PER_MIN || cfg.ratePerMin || 120)
   }
 
   // ── 客户端度量值核对（D-19 重打包 / 被改客户端识别） ───────────────
+  const bcache = new Map() // 构建记录缓存 10 秒（含不存在）
   function checkMeasure(body) {
-    let build
-    try {
-      build = loadBuild(String(body.buildId || '').replace(/[^\w-]/g, ''))
-    } catch {
-      return { ok: false, reason: 'unknown-build' }
+    const bid = String(body.buildId || '').replace(/[^\w-]/g, '')
+    let c = bcache.get(bid)
+    if (!c || Date.now() - c.t > 10_000) {
+      let b = null
+      try {
+        b = loadBuild(bid)
+      } catch {}
+      c = { t: Date.now(), b }
+      bcache.set(bid, c)
+      if (bcache.size > 5000) bcache.clear()
     }
+    const build = c.b
+    if (!build) return { ok: false, reason: 'unknown-build' }
     const m = body.measure || {}
     const problems = []
     // 移动端构建：按构建记录里的 expect 逐项比对（安卓 = 签名证书 SHA-256）
@@ -192,12 +198,24 @@ export async function start({ port = 8790, data, local = false, token } = {}) {
     return { ok: !problems.length, build, problems }
   }
 
+  /** 客户端 IP：多进程模式下工作进程在本机转发，真实地址放在 x-forwarded-for（只信任来自 127.0.0.1 的） */
+  const ipOf = (req) => {
+    const r = req.socket.remoteAddress || ''
+    if ((r === '127.0.0.1' || r === '::1' || r === '::ffff:127.0.0.1') && req.headers['x-forwarded-for']) return String(req.headers['x-forwarded-for']).split(',')[0].trim()
+    return r
+  }
   function touchDevice(body, req, extra = {}) {
     const id = String(body.device || '').slice(0, 64)
     if (!id) return
-    const d = (devices[id] ||= { first: new Date().toISOString(), risks: 0 })
-    Object.assign(d, { last: new Date().toISOString(), buildId: body.buildId, platform: body.platform, arch: body.arch, appVersion: body.appVersion, channel: body.channel || d.channel || "", ip: req.socket.remoteAddress }, extra)
-    saveDevices()
+    const d = store.device(id)
+    store.touch(id, { last: new Date().toISOString(), buildId: body.buildId, platform: body.platform, arch: body.arch, appVersion: body.appVersion, channel: body.channel || d?.channel || '', ip: req && typeof req === 'object' ? ipOf(req) : String(req || ''), ...extra })
+  }
+  /** 风险上报入库 + 风控（HTTP 与多进程汇总共用） */
+  function ingestRisk(body, evs, ip, mc = checkMeasure(body)) {
+    for (const e of evs) event({ type: 'risk', device: body.device, buildId: body.buildId, platform: body.platform, appVersion: body.appVersion, channel: body.channel || '', code: e.code, name: e.name, detail: e.detail, action: e.action })
+    touchDevice(body, ip, { risks: (store.device(body.device)?.risks || 0) + evs.length, tampered: !mc.ok ? mc.problems : undefined })
+    rc.onRisk(body, evs, ip, { tampered: !mc.ok && mc.reason !== 'unknown-build' })
+    if (!mc.ok && mc.reason !== 'unknown-build') event({ type: 'tampered', device: body.device, buildId: body.buildId, problems: mc.problems })
   }
 
   function verifyLicense(token, machine) {
@@ -286,7 +304,7 @@ export async function start({ port = 8790, data, local = false, token } = {}) {
       // 客户端接口
       if (path.startsWith('/api/v1/')) {
         if (req.method !== 'POST') return send(res, 405, { error: 'method' })
-        if (limited(req.socket.remoteAddress)) return send(res, 429, { error: 'rate' })
+        if (limited(ipOf(req))) return send(res, 429, { error: 'rate' })
         req.body = JSON.parse((await readBody(req)).toString('utf8') || '{}')
         const body = req.body
         if (typeof body.nonce !== 'string' || Math.abs(Date.now() - Number(body.ts || 0)) > 10 * 60_000) return send(res, 400, { error: 'stale' })
@@ -295,15 +313,12 @@ export async function start({ port = 8790, data, local = false, token } = {}) {
         const devRevoked = rv.devices.includes(body.device)
         if (path === '/api/v1/risk') {
           const evs = Array.isArray(body.events) ? body.events.slice(0, 100) : []
-          for (const e of evs) event({ type: 'risk', device: body.device, buildId: body.buildId, platform: body.platform, appVersion: body.appVersion, channel: body.channel || "", code: e.code, name: e.name, detail: e.detail, action: e.action })
-          touchDevice(body, req, { risks: (devices[body.device]?.risks || 0) + evs.length, tampered: !mc.ok ? mc.problems : undefined })
-          rc.onRisk(body, evs, req.socket.remoteAddress, { tampered: !mc.ok && mc.reason !== 'unknown-build' })
-          if (!mc.ok && mc.reason !== 'unknown-build') event({ type: 'tampered', device: body.device, buildId: body.buildId, problems: mc.problems })
+          ingestRisk(body, evs, ipOf(req), mc)
           return signed(res, req, { ok: true })
         }
         if (path === '/api/v1/policy') {
           touchDevice(body, req)
-          rc.onSeen(body, req.socket.remoteAddress, 'policy')
+          rc.onSeen(body, ipOf(req), 'policy')
           const o = overrides()
           // 熔断降级优先于人工配置（到期自动恢复）
           // 规范名 / 任一端的名字统一换成该端的名字（root ↔ jailbreak、screenShare ↔ mirror），保证同一策略三端行为一致
@@ -311,7 +326,7 @@ export async function start({ port = 8790, data, local = false, token } = {}) {
           return signed(res, req, { policy: { detections, revoked: revoked().devices.includes(body.device), sigs: rc.sigsFor(body.platform) } })
         }
         if (path === '/api/v1/attest') {
-          rc.onSeen(body, req.socket.remoteAddress, 'attest')
+          rc.onSeen(body, ipOf(req), 'attest')
           const deny = (reason) => {
             event({ type: 'attest-deny', device: body.device, buildId: body.buildId, reason, problems: mc.problems })
             return signed(res, req, { ok: false, reason })
@@ -324,8 +339,7 @@ export async function start({ port = 8790, data, local = false, token } = {}) {
             if (!v.ok) return deny(v.reason)
             lic = v.payload
             // 一个授权码最多绑定 N 台设备（防共享）
-            const bound = Object.entries(devices).filter(([id, d]) => d.licenseId === lic.id && id !== body.device)
-            if (bound.length >= (cfg.maxDevicesPerLicense || 2)) return deny('license-device-limit')
+            if (store.licenseDevices(lic.id, body.device) >= (cfg.maxDevicesPerLicense || 2)) return deny('license-device-limit')
           }
           const names = Array.isArray(body.names) ? body.names : []
           const want = names.length ? names : Object.keys(mc.build.secrets || {})
@@ -361,17 +375,17 @@ export async function start({ port = 8790, data, local = false, token } = {}) {
         if (!isAdmin(req)) return send(res, 401, { error: 'unauthorized' })
         const seg = path.split('/').slice(3)
         if (seg[0] === 'overview') {
-          const evs = events(5000)
-          const dv = Object.values(devices)
+          const ds = store.deviceStats()
           const byCode = {}
-          for (const e of evs.filter((x) => x.type === 'risk')) byCode[`${e.code} ${e.name}`] = (byCode[`${e.code} ${e.name}`] || 0) + 1
+          for (const r of store.countByName('risk', 5000)) byCode[`${r.code} ${r.name}`] = r.n
           return send(res, 200, {
             serverPublicKey: serverPub,
             serverEcPublicKey: serverEcPub,
-            devices: dv.length,
-            activeToday: dv.filter((d) => Date.now() - Date.parse(d.last) < 86400_000).length,
-            tamperedDevices: dv.filter((d) => d.tampered?.length).length,
-            riskEvents: evs.filter((x) => x.type === 'risk').length,
+            store: store.kind,
+            devices: ds.total,
+            activeToday: ds.activeToday,
+            tamperedDevices: ds.tampered,
+            riskEvents: store.count('risk'),
             byCode,
             harden: hardenStats(),
             builds: listBuilds().length,
@@ -384,8 +398,8 @@ export async function start({ port = 8790, data, local = false, token } = {}) {
           const env = (await import('../core/env.mjs')).checkEnv()
           return send(res, 200, { common: COMMON, platform: env.platform, directions: Object.entries(DIRECTIONS).map(([id, d]) => ({ id, name: d.name, dir: d.dir, status: d.status, inputs: d.inputs, features: d.features, uses: d.uses, env: env.directions[id] })) })
         }
-        if (seg[0] === 'events') return send(res, 200, events(+(u.searchParams.get('limit') || 300)))
-        if (seg[0] === 'devices') return send(res, 200, devices)
+        if (seg[0] === 'events') return send(res, 200, events(+(u.searchParams.get('limit') || 300), u.searchParams.get('type') || undefined))
+        if (seg[0] === 'devices') return send(res, 200, store.devices(+(u.searchParams.get('limit') || 1000)))
         if (seg[0] === 'history') return send(res, 200, history().slice(-300).reverse())
         if (seg[0] === 'builds' && req.method === 'GET') return send(res, 200, listBuilds().map(({ seed, secrets, ...b }) => ({ ...b, secrets: Object.keys(secrets || {}) })))
         if (seg[0] === 'builds' && req.method === 'POST') {
@@ -566,8 +580,32 @@ export async function start({ port = 8790, data, local = false, token } = {}) {
       send(res, 500, { error: String(e.message || e).slice(0, 200) })
     }
   })
-  await new Promise((r) => server.listen(port, local ? '127.0.0.1' : process.env.SHIELD_HOST || '0.0.0.0', r))
+  await new Promise((r) => server.listen(port, host || (local ? '127.0.0.1' : process.env.SHIELD_HOST || '0.0.0.0'), r))
   port = server.address().port
+  // 多进程模式（server/cluster.mjs）：工作进程汇总上来的写入、下发给工作进程的状态
+  // 单条出错只记录、不影响其余（主进程是唯一写入者，不能因为一条坏数据退出）
+  let ingestErrors = 0
+  server.ingest = (batch) => {
+    for (const r of batch.risk || []) {
+      try {
+        ingestRisk(r.body, r.evs, r.ip || '')
+      } catch (e) {
+        if (ingestErrors++ < 20) console.error('ingest risk', e.message)
+      }
+    }
+    for (const p of batch.seen || []) {
+      try {
+        touchDevice(p.body, p.ip || '')
+        rc.onSeen(p.body, p.ip || '', 'policy')
+      } catch (e) {
+        if (ingestErrors++ < 20) console.error('ingest seen', e.message)
+      }
+    }
+  }
+  server.snapshot = () => ({ overrides: overrides(), revoked: revoked().devices, signatures: rc.signatures(), fuses: rc.state.fuses, ratePerMin: +process.env.SHIELD_RATE_PER_MIN || cfg.ratePerMin || 120 })
+  server.store = store
+  server.on('close', () => store.close())
+  if (quiet) return server
   console.log(`SLB-Shield ${local ? '本机加固工具' : '服务端'}已启动  http://127.0.0.1:${port}/   数据目录 ${DATA}`)
   console.log(`  构建记录目录：${BUILDS_DIR}`)
   console.log(`  管理员令牌：${process.env.SHIELD_ADMIN_TOKEN ? '（来自环境变量 SHIELD_ADMIN_TOKEN）' : adminToken}`)

@@ -310,7 +310,9 @@ try {
       break
     }
     case 'serve':
-      await import('./server/server.mjs').then((m) => m.start({ port: +opt('port', process.env.PORT || 8790), data: opt('data') }))
+      // --workers N：多进程模式（工作进程处理上报 / 策略，主进程唯一写入者）；默认单进程
+      if (+opt('workers', process.env.SHIELD_WORKERS || 1) > 1) await import('./server/cluster.mjs').then((m) => m.startCluster({ port: +opt('port', process.env.PORT || 8790), data: opt('data'), token: opt('token'), workers: +opt('workers', process.env.SHIELD_WORKERS) }))
+      else await import('./server/server.mjs').then((m) => m.start({ port: +opt('port', process.env.PORT || 8790), data: opt('data'), token: opt('token') }))
       break
     case undefined:
       if (process.stdin.isTTY) {

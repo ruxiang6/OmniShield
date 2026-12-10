@@ -36,10 +36,10 @@ const TOKEN = 'tk'
 const srv = await start({ port: 0, data: join(W, 'data'), token: TOKEN })
 const PORT = srv.address().port
 const admin = (path, method = 'GET', body) => fetch(`http://127.0.0.1:${PORT}${path}`, { method, headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined }).then((r) => r.json())
-const events = () => (existsSync(join(W, 'data', 'events.jsonl')) ? readFileSync(join(W, 'data', 'events.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [])
+const events = () => admin('/api/admin/events?limit=5000')
 const waitEvent = async (f, ms = 30000) => {
   for (let t = 0; t < ms; t += 1000) {
-    const e = events().find(f)
+    const e = (await events()).find(f)
     if (e) return e
     await sleep(1000)
   }

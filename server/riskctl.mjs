@@ -20,7 +20,7 @@ const DISRUPT = new Set(['warn', 'block', 'exit'])
 const CRITICAL = new Set(['root', 'jailbreak', 'injection', 'hook', 'fridaPort', 'emulator', 'memoryTool', 'cloudPhone', 'multiOpen', 'integrity', 'resign', 'debugger', 'speed', 'remoteControl'])
 const LEVEL = { low: 0, medium: 1, high: 2 }
 
-export function createRiskCtl({ readJson, writeJson, event, revokeDevice, isRevoked, devices, now = () => Date.now(), fetchImpl = globalThis.fetch }) {
+export function createRiskCtl({ readJson, writeJson, event, revokeDevice, isRevoked, deviceInfo = () => null, now = () => Date.now(), fetchImpl = globalThis.fetch }) {
   const cfg = () => ({ ...DEFAULT, ...(readJson('riskctl.json', {}) || {}), fuse: { ...DEFAULT.fuse, ...(readJson('riskctl.json', {})?.fuse || {}) }, escalate: { ...DEFAULT.escalate, ...(readJson('riskctl.json', {})?.escalate || {}) } })
   const state = readJson('riskctl-state.json', null) || { dev: {}, fp: {}, acct: {}, fuses: [], hits: {}, seen: {}, levels: {} }
   let dirty = null
@@ -42,7 +42,7 @@ export function createRiskCtl({ readJson, writeJson, event, revokeDevice, isRevo
   const signatures = () => readJson('signatures.json', { version: 0 })
   function sigsFor(platform) {
     const s = signatures()
-    const p = platform === 'android' || platform === 'harmony' || platform === 'ios' ? platform : 'desktop'
+    const p = platform === 'android' || platform === 'harmony' || platform === 'ios' ? platform : platform === 'macos' ? 'ios' : 'desktop'
     return { v: s.version || 0, ...(s[p] || {}) }
   }
   function setSignatures(v) {
@@ -111,7 +111,9 @@ export function createRiskCtl({ readJson, writeJson, event, revokeDevice, isRevo
         alert('high', `auto-revoke:${id}`, `设备 ${id} 在 ${c.escalate.windowMin} 分钟内上报 ${recent} 次风险，已自动吊销`, { device: id, events: recent })
       }
     }
-    // 风险分跨级预警
+    // 风险分跨级预警（同一设备最多每 5 秒算一次，高并发上报时控制开销）
+    if (d.scored && t - d.scored < 5000) return save()
+    d.scored = t
     const s = score(id)
     const prev = state.levels[id] || 'low'
     if (LEVEL[s.level] > LEVEL[prev]) {
@@ -185,7 +187,7 @@ export function createRiskCtl({ readJson, writeJson, event, revokeDevice, isRevo
     const crit = new Set(d.risks.filter((x) => x[0] >= t - 7 * 24 * H && CRITICAL.has(x[1])).map((x) => x[1]))
     if (crit.size) add(Math.min(45, crit.size * 15), `高危环境：${[...crit].join('、')}`)
     s = Math.min(100, s)
-    return { device: id, score: s, level: s >= c.highScore ? 'high' : s >= c.mediumScore ? 'medium' : 'low', reasons, known: true, lastSeen: d.ips.length ? new Date(d.ips[d.ips.length - 1][0]).toISOString() : null, info: devices[id] ? { platform: devices[id].platform, buildId: devices[id].buildId, appVersion: devices[id].appVersion } : null }
+    return { device: id, score: s, level: s >= c.highScore ? 'high' : s >= c.mediumScore ? 'medium' : 'low', reasons, known: true, lastSeen: d.ips.length ? new Date(d.ips[d.ips.length - 1][0]).toISOString() : null, info: (() => { const x = deviceInfo(id); return x ? { platform: x.platform, buildId: x.buildId, appVersion: x.appVersion } : null })() }
   }
   function topRisk(limit = 50) {
     return Object.keys(state.dev)

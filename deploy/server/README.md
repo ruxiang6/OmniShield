@@ -76,3 +76,20 @@ curl -s -H "Authorization: Bearer $TOKEN" -o app-shield.apk https://shield.examp
   熔断：同一构建的某项检测在窗口内打断（warn / block / exit）的设备数 ≥ minDevices 且占活跃设备 ≥ ratio 时，自动降级为 downgradeTo，holdMin 分钟后恢复；`DELETE /api/admin/fuse?build=…&name=…` 人工复位。
 - 业务系统查设备风险：`GET /api/intel/device/<设备号>`，请求头 `x-api-key`；返回 0–100 分、等级与原因（设备指纹变化、同一指纹多设备号、账号换设备、IP 波动、启动频率 / 规律、高危环境、篡改）。客户端上报里带 `fp`（硬件指纹）/ `account`（账号）时参与交叉分析。
 - 预警格式：通用 JSON（请求头 `x-omnishield-signature` = HMAC-SHA256）、`wecom` 企业微信、`dingtalk` 钉钉、`feishu` 飞书；短信 / 邮件用你们的网关接通用 JSON。
+
+## 容量与存储（BK-082）
+
+- 存储：数据目录下 `shield.db`（SQLite，Node 自带 `node:sqlite`，WAL + 批量事务写入）；运行环境没有 `node:sqlite` 时自动退回 JSON 文件。旧版 `devices.json` 首次启动自动导入。
+- 多进程：`node shield.mjs serve --workers 4`（或环境变量 `SHIELD_WORKERS=4`）。工作进程共享对外端口，自己处理风险上报和策略拉取（校验、限流、签名），写入每 100 ms 汇总给主进程；主进程是唯一写入者，负责入库和风控（熔断计数、评分、预警结果在多进程下保持一致），控制台 / 管理 / 在线证明由主进程处理。工作进程异常退出会自动拉起。
+- 限流：默认每个 IP 每分钟 120 次，运营商 NAT 下可在 `config.json` 设 `ratePerMin`（或环境变量 `SHIELD_RATE_PER_MIN`）。
+- 压测：`node test/loadtest.mjs --workers 1,4,8 --seconds 10`（真实签名接口，上报 90% + 拉策略 10%，10 万台模拟设备；压完核对入库数）。
+
+本机实测（10 核 Apple M4，压测进程与服务端同机，2026-12-10）：
+
+| 工作进程 | 前端接入 TPS | 端到端持续入库 TPS | p50 / p99 | 失败 | 入库核对 |
+|---|---|---|---|---|---|
+| 1 | 9,463 | 8,810 | 16.4 / 65.9 ms | 0 | 一致 |
+| 4 | 22,502 | 12,218 | 7.3 / 37.5 ms | 0 | 一致 |
+| 8 | 19,777 | 11,446 | 4.8 / 104.2 ms | 0 | 一致 |
+
+解读：日 2 亿笔（平均约 2.3k TPS）单机余量约 5 倍；峰值 2 万 TPS 前端能接住，积压在峰值过后数秒内入库完成；长时间持续 2 万 TPS 超过单机主进程的入库速率（约 1.2 万），需多台实例按设备号分流（各自独立数据目录）或换集中式数据库。
