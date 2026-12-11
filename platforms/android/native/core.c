@@ -58,6 +58,7 @@ HIDDEN void __aeabi_memclr8(void *d, size_t n) { memset(d, 0, n); }
 #define NR_munmap 215
 #define NR_getdents64 61
 #define NR_getpid 172
+#define NR_clock_gettime 113
 #define NR_write 64
 #define NR_fsync 82
 #define NR_renameat 38
@@ -84,6 +85,7 @@ static long sc(long n, long a, long b, long c, long d, long e, long f) {
 #define NR_munmap 91
 #define NR_getdents64 217
 #define NR_getpid 20
+#define NR_clock_gettime 263
 #define NR_write 4
 #define NR_fsync 118
 #define NR_renameat 329
@@ -109,6 +111,7 @@ static long sc(long n, long a, long b, long c, long d, long e, long f) {
 #define NR_munmap 11
 #define NR_getdents64 217
 #define NR_getpid 39
+#define NR_clock_gettime 228
 #define NR_write 1
 #define NR_fsync 74
 #define NR_renameat 264
@@ -131,6 +134,7 @@ static long sc(long n, long a, long b, long c, long d, long e, long f) {
 #define NR_munmap 91
 #define NR_getdents64 220
 #define NR_getpid 20
+#define NR_clock_gettime 265
 #define NR_write 4
 #define NR_fsync 118
 #define NR_renameat 302
@@ -1138,6 +1142,27 @@ static jbyteArray JNICALL n_k(JNIEnv *env, jclass cls, jbyteArray seedHash, jbyt
 static jint JNICALL n_e(JNIEnv *env, jclass cls) { return env_flags(); }
 static jstring JNICALL n_a(JNIEnv *env, jclass cls) { return (*env)->NewStringUTF(env, S(SI_ABI)); }
 
+/* 7. 防变速（GM-092）：同一时刻读三种内核时钟（REALTIME / MONOTONIC / BOOTTIME），
+ * 一份经系统调用直接读（变速器 hook libc / vDSO 管不到），一份经 libc 的 clock_gettime（游戏引擎走的路径）。
+ * out[0..2] 系统调用，out[3..5] libc（取不到填 -1），单位纳秒；Java 层再取自己的时钟，隔一段时间比速率 */
+typedef struct { long s, ns; } kts_t;
+typedef int (*cgt_t)(int, kts_t *);
+static cgt_t g_cgt;
+static int g_cgt_done;
+static jint JNICALL n_c(JNIEnv *env, jclass cls, jlongArray o) {
+  static const int ids[3] = {0 /* REALTIME */, 1 /* MONOTONIC */, 7 /* BOOTTIME */};
+  jlong v[6];
+  if (!g_cgt_done) { g_cgt = (cgt_t)lib_sym(S(SI_LIBC), S(SI_CGT)); g_cgt_done = 1; }
+  for (int i = 0; i < 3; i++) {
+    kts_t a, b;
+    v[i] = sc(NR_clock_gettime, ids[i], (long)&a, 0, 0, 0, 0) == 0 ? (jlong)a.s * 1000000000LL + a.ns : -1;
+    v[3 + i] = g_cgt && g_cgt(ids[i], &b) == 0 ? (jlong)b.s * 1000000000LL + b.ns : -1;
+  }
+  if ((*env)->GetArrayLength(env, o) < 6) return -1;
+  (*env)->SetLongArrayRegion(env, o, 0, 6, v);
+  return 0;
+}
+
 /* 6. 应用 SO 防 Hook（BK-013）：加壳时记录的「解密后 .text 哈希」与内存里实际代码比对
  * spec 重复 [u8 名字长度][名字][u32 .text 相对库基址偏移][u32 长度][32 字节 SHA-256]；返回第一个不符的序号（1 起），全部一致或未加载返回 0 */
 typedef struct { const char *name; size_t nl; uintptr_t base; } sobase_t;
@@ -1209,7 +1234,7 @@ EXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved) {
   if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) return -1;
   jclass c = (*env)->FindClass(env, S(SI_CLASS));
   if (!c) { (*env)->ExceptionClear(env); return -1; }
-  JNINativeMethod m[9];
+  JNINativeMethod m[10];
   m[0].name = (char *)S(SI_MK); m[0].signature = (char *)S(SI_SK); m[0].fnPtr = (void *)n_k;
   m[1].name = (char *)S(SI_ME); m[1].signature = (char *)S(SI_SE); m[1].fnPtr = (void *)n_e;
   m[2].name = (char *)S(SI_MA); m[2].signature = (char *)S(SI_SA); m[2].fnPtr = (void *)n_a;
@@ -1219,6 +1244,7 @@ EXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved) {
   m[6].name = (char *)S(SI_MY); m[6].signature = (char *)S(SI_SY); m[6].fnPtr = (void *)n_y;
   m[7].name = (char *)S(SI_MR); m[7].signature = (char *)S(SI_SR); m[7].fnPtr = (void *)n_r;
   m[8].name = (char *)S(SI_MT); m[8].signature = (char *)S(SI_ST); m[8].fnPtr = (void *)n_t;
-  if ((*env)->RegisterNatives(env, c, m, 9) != 0) { (*env)->ExceptionClear(env); return -1; }
+  m[9].name = (char *)S(SI_MC); m[9].signature = (char *)S(SI_SC); m[9].fnPtr = (void *)n_c;
+  if ((*env)->RegisterNatives(env, c, m, 10) != 0) { (*env)->ExceptionClear(env); return -1; }
   return JNI_VERSION_1_6;
 }

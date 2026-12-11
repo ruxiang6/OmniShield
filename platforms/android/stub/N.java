@@ -28,6 +28,9 @@ final class N {
     /** 应用 SO 防 Hook：内存里 .text 与加壳时记录的哈希比对，返回第一个不符的序号（1 起），0 = 一致 */
     static native int t(byte[] spec);
 
+    /** 防变速：out[0..2] 系统调用直接读的 REALTIME / MONOTONIC / BOOTTIME，out[3..5] 经 libc 读的同三种（纳秒，取不到为 -1） */
+    static native int c(long[] out);
+
     /** 原生层回调：延迟模式下第一次打开数据库时取 Keystore 保护的数据库密钥（此时应用 Context 已就绪） */
     static byte[] dk() {
         try {

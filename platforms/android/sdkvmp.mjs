@@ -186,6 +186,7 @@ final class N {
     static native int y(byte[] b);
     static native int r(Class<?> c);
     static native int t(byte[] s);
+    static native int c(long[] o);
     static byte[] dk() { return null; }
 }
 `)

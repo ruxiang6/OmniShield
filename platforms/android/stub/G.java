@@ -755,6 +755,60 @@ public final class G {
         baseKern = k;
     }
 
+    static long[] clk0;
+
+    /** 一次采样：0..2 系统调用 REALTIME / MONOTONIC / BOOTTIME，3..5 libc 同三种，6 currentTimeMillis，7 nanoTime，8 elapsedRealtimeNanos，9 uptimeMillis（纳秒） */
+    static long[] clkSample() {
+        long[] o = new long[10];
+        if (N.c(o) != 0) return null;
+        o[6] = System.currentTimeMillis() * 1000000L;
+        o[7] = System.nanoTime();
+        o[8] = SystemClock.elapsedRealtimeNanos();
+        o[9] = SystemClock.uptimeMillis() * 1000000L;
+        return o;
+    }
+
+    /**
+     * 防变速（GM-092）多时钟源比对：变速器在进程内 hook libc / vDSO 的 clock_gettime、gettimeofday（或改 Java 时钟），
+     * 原生核心经系统调用直接读的内核时钟不受影响。同一时钟（墙上 / 单调 / 含休眠）两条路径的走速比，偏离 8% 即命中。
+     * 比的是同一种时钟，用户改系统时间、设备休眠时两边一起变，不误报；间隔不足 10 秒不判断
+     */
+    static void clockCheck() {
+        if (!N.ok) return;
+        long[] c;
+        try {
+            c = clkSample();
+        } catch (Throwable e) {
+            return;
+        }
+        if (c == null) return;
+        if (clk0 == null) {
+            clk0 = c;
+            return;
+        }
+        long base = c[1] - clk0[1];
+        if (base < 10000000000L) return;
+        // [被检路径, 对照的系统调用时钟, 名称]
+        int[][] pairs = {{3, 0}, {4, 1}, {5, 2}, {6, 0}, {7, 1}, {8, 2}, {9, 1}};
+        String[] names = {"libc-realtime", "libc-monotonic", "libc-boottime", "java-wall", "java-nano", "java-elapsed", "java-uptime"};
+        StringBuilder bad = new StringBuilder();
+        double worst = 1;
+        for (int i = 0; i < pairs.length; i++) {
+            int a = pairs[i][0], b = pairs[i][1];
+            if (c[a] < 0 || clk0[a] < 0 || c[b] < 0 || clk0[b] < 0) continue;
+            long db = c[b] - clk0[b];
+            if (db < 10000000000L) continue;
+            double r = (double) (c[a] - clk0[a]) / db;
+            if (r > 1.08 || r < 0.92) {
+                if (bad.length() > 0) bad.append(',');
+                bad.append(names[i]);
+                if (Math.abs(r - 1) > Math.abs(worst - 1)) worst = r;
+            }
+        }
+        if (bad.length() > 0) hit("D12", "speedHack", "clock " + bad + " " + String.format(Locale.US, "%.2f", worst));
+        clk0 = c;
+    }
+
     // ── 生命周期：防截屏、阻断弹窗挂到界面上 ─────────────────────────
 
     static void attach(Application a) {
@@ -844,6 +898,7 @@ public final class G {
                 autoClickerCheck();
                 cloudPhoneCheck();
                 nativeCheck();
+                clockCheck();
                 pullPolicy();
                 int tick = 0;
                 int interval = L.cfg.optInt("intervalSeconds", 15);
@@ -856,6 +911,7 @@ public final class G {
                     tick++;
                     debuggerCheck();
                     speedCheck();
+                    clockCheck();
                     if (tick % 4 == 0) {
                         injectionCheck();
                         fridaPortCheck();
