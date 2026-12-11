@@ -337,7 +337,9 @@
         "action": "report"
       },
       "emulator": {
-        "action": "report"
+        "action": "report",
+        "allow": [],
+        "_allow": "官方 / 合作模拟器白名单（GM-094）：填关键词（如 mumu、ldplayer），匹配型号 / 厂商 / 指纹即放行"
       },
       "multiOpen": {
         "action": "report"
@@ -377,6 +379,10 @@
       },
       "_memoryTool": "内存修改 / 破解工具（BK-020）：GameGuardian、GameKiller、烧饼修改器、八门神器、葫芦侠修改器、Lucky Patcher 等已安装即命中 D21；默认只上报",
       "memoryTool": {
+        "action": "report"
+      },
+      "_autoClicker": "脚本 / 连点器 / 模拟点击（GM-096）：按键精灵、触动精灵、叉叉、自动精灵、Auto Clicker 等已安装，或运行时出现无障碍生成的手势、adb / 脚本注入的触摸，命中 D22；默认只上报",
+      "autoClicker": {
         "action": "report"
       }
     },

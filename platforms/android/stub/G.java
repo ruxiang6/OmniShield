@@ -374,7 +374,18 @@ public final class G {
         boolean emu = fp.contains("generic") || fp.contains("emulator") || fp.contains("sdk_gphone") || fp.contains("android sdk built for") || fp.contains("goldfish") || fp.contains("ranchu")
                 || fp.contains("vbox") || fp.contains("nox") || fp.contains("ttvm") || fp.contains("mumu") || fp.contains("ldplayer") || fp.contains("bluestacks")
                 || "1".equals(prop("ro.kernel.qemu")) || !prop("ro.boot.qemu").isEmpty() || exists("/dev/qemu_pipe", "/dev/socket/qemud", "/system/lib/libc_malloc_debug_qemu.so", "/system/bin/nox-prop", "/system/bin/microvirt-prop");
-        if (emu) hit("D08", "emulator", Build.MODEL);
+        if (!emu) return;
+        // 白名单（GM-094）：官方 / 合作模拟器按关键词放行（匹配型号、厂商、指纹等），只记日志不处置
+        JSONObject d = det("emulator");
+        JSONArray allow = d == null ? null : d.optJSONArray("allow");
+        if (allow != null) for (int i = 0; i < allow.length(); i++) {
+            String k = allow.optString(i).toLowerCase(Locale.ROOT);
+            if (k.length() > 0 && fp.contains(k)) {
+                dbg("emulator allowed " + k);
+                return;
+            }
+        }
+        hit("D08", "emulator", Build.MODEL);
     }
 
     static void multiOpenCheck(ApplicationInfo ai) {
@@ -525,6 +536,56 @@ public final class G {
 
     /** 内存修改 / 破解工具（BK-020）：GameGuardian、GameKiller、烧饼修改器、八门神器 / SB 修改器、葫芦侠修改器、Lucky Patcher 等已安装即上报（清单里按包名声明了 queries） */
     static final String[] MEMTOOL = {"catch_.me_.if_.you_.can_", "cn.maocai.gamekiller", "cn.maocai.gameki11er", "com.cih.game_cih", "com.cih.gamecih", "com.cih.gamecih2", "org.sbtools.gamehack", "com.huluxia.gametools", "com.chelpus.lackypatch", "com.dimonvideo.luckypatcher", "com.android.vending.billing.InAppBillingService.LACK", "com.android.vending.billing.InAppBillingService.LOCK", "com.android.vending.billing.InAppBillingService.CLON", "com.xmodgame", "com.zhangkongapp.joke.bamenshenqi"};
+
+    /** 脚本 / 连点器（GM-096）：按键精灵、触动精灵、叉叉助手、自动精灵、各类自动连点器等已安装即命中 D22；云端特征 autoclick 可追加 */
+    static final String[] ACLICK = {"com.cyjh.mobileanjian", "com.cyjh.mobileanjianen", "com.touchsprite.android", "com.xxAssistant", "com.zdanjian.zdanjian", "com.truedevelopersstudio.automatictap.autoclicker"};
+
+    static void autoClickerCheck() {
+        if (app == null || det("autoClicker") == null) return;
+        android.content.pm.PackageManager pm = app.getPackageManager();
+        for (String p : plus(ACLICK, "autoclick")) {
+            try {
+                pm.getPackageInfo(p, 0);
+                hit("D22", "autoClicker", p);
+                return;
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /**
+     * 触摸来源（GM-096）：无障碍 dispatchGesture 生成的手势（FLAG_IS_GENERATED_GESTURE）、adb / 脚本注入的事件（工具类型 UNKNOWN 或设备号 ≤ 0）不是真实手指；
+     * 有 root 直接写内核输入设备的脚本与真实触摸无法区分（只能靠已安装脚本工具检测与服务端行为分析）；
+     * 包一层 Window.Callback 只观察、不改变分发
+     */
+    static void watchTouches(final Activity act) {
+        if (det("autoClicker") == null) return;
+        try {
+            final android.view.Window w = act.getWindow();
+            final android.view.Window.Callback orig = w.getCallback();
+            if (orig == null || java.lang.reflect.Proxy.isProxyClass(orig.getClass())) return;
+            Object px = java.lang.reflect.Proxy.newProxyInstance(G.class.getClassLoader(), new Class<?>[] {android.view.Window.Callback.class}, new java.lang.reflect.InvocationHandler() {
+                public Object invoke(Object o, java.lang.reflect.Method m, Object[] a) throws Throwable {
+                    if (a != null && a.length == 1 && a[0] instanceof android.view.MotionEvent && "dispatchTouchEvent".equals(m.getName())) {
+                        android.view.MotionEvent e = (android.view.MotionEvent) a[0];
+                        if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) {
+                            if ((e.getFlags() & 0x8) != 0) hit("D22", "autoClicker", "a11y-gesture");
+                            // 真实触摸屏事件工具类型为 FINGER / STYLUS；adb input、Instrumentation / MotionEvent.obtain 合成的事件为 UNKNOWN（Android 10 的 input 命令会借用真实设备号，不能只看设备号）
+                            else if (e.getToolType(0) == android.view.MotionEvent.TOOL_TYPE_UNKNOWN || e.getDeviceId() <= 0) hit("D22", "autoClicker", "injected-touch");
+                            else dbg("touch real");
+                        }
+                    }
+                    try {
+                        return m.invoke(orig, a);
+                    } catch (java.lang.reflect.InvocationTargetException ite) {
+                        throw ite.getCause();
+                    }
+                }
+            });
+            w.setCallback((android.view.Window.Callback) px);
+        } catch (Throwable ignored) {
+        }
+    }
 
     static void memoryToolCheck() {
         if (app == null || det("memoryTool") == null) return;
@@ -705,6 +766,7 @@ public final class G {
                 synchronized (live) {
                     live.add(act);
                 }
+                watchTouches(act);
                 JSONObject sc = det("screenCapture");
                 if (sc != null && sc.optBoolean("protectWindows")) act.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
                 JSONObject hj = L.cfg.optJSONObject("hijack");
@@ -779,6 +841,7 @@ public final class G {
                 usbDebugCheck();
                 remoteControlCheck();
                 memoryToolCheck();
+                autoClickerCheck();
                 cloudPhoneCheck();
                 nativeCheck();
                 pullPolicy();
@@ -937,6 +1000,7 @@ public final class G {
                 }
                 // 新特征立即复查一遍
                 memoryToolCheck();
+                autoClickerCheck();
                 remoteControlCheck();
                 injectionCheck();
                 flush(5000);

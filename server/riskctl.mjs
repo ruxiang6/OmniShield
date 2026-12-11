@@ -17,7 +17,7 @@ const DEFAULT = {
   mediumScore: 40
 }
 const DISRUPT = new Set(['warn', 'block', 'exit'])
-const CRITICAL = new Set(['root', 'jailbreak', 'injection', 'hook', 'fridaPort', 'emulator', 'memoryTool', 'cloudPhone', 'multiOpen', 'integrity', 'resign', 'debugger', 'speed', 'remoteControl'])
+const CRITICAL = new Set(['root', 'jailbreak', 'injection', 'hook', 'fridaPort', 'emulator', 'memoryTool', 'cloudPhone', 'multiOpen', 'integrity', 'resign', 'debugger', 'speed', 'remoteControl', 'autoClicker'])
 const LEVEL = { low: 0, medium: 1, high: 2 }
 
 export function createRiskCtl({ readJson, writeJson, event, revokeDevice, isRevoked, deviceInfo = () => null, now = () => Date.now(), fetchImpl = globalThis.fetch }) {

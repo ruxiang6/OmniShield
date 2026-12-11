@@ -500,7 +500,8 @@ export async function hardenApk(input, policy, opts = {}) {
     {
       const REMOTE = ['com.teamviewer.quicksupport.market', 'com.teamviewer.host.market', 'com.anydesk.anydeskandroid', 'com.oray.sunlogin', 'com.oray.sunlogin.control', 'youqu.android.todesk', 'com.rustdesk.rustdesk', 'com.splashtop.streamer.csrs', 'com.splashtop.sos', 'com.awesun.control', 'com.aweray.remotecontrol']
       const MEMTOOL = ['catch_.me_.if_.you_.can_', 'cn.maocai.gamekiller', 'cn.maocai.gameki11er', 'com.cih.game_cih', 'com.cih.gamecih', 'com.cih.gamecih2', 'org.sbtools.gamehack', 'com.huluxia.gametools', 'com.chelpus.lackypatch', 'com.dimonvideo.luckypatcher', 'com.android.vending.billing.InAppBillingService.LACK', 'com.android.vending.billing.InAppBillingService.LOCK', 'com.android.vending.billing.InAppBillingService.CLON', 'com.xmodgame', 'com.zhangkongapp.joke.bamenshenqi']
-      const q = [...((P.detections.remoteControl?.action || 'ignore') !== 'ignore' ? REMOTE : []), ...((P.detections.memoryTool?.action || 'ignore') !== 'ignore' ? MEMTOOL : [])].filter((p) => !mf.includes(`"${p}"`))
+      const ACLICK = ['com.cyjh.mobileanjian', 'com.cyjh.mobileanjianen', 'com.touchsprite.android', 'com.xxAssistant', 'com.zdanjian.zdanjian', 'com.truedevelopersstudio.automatictap.autoclicker']
+      const q = [...((P.detections.remoteControl?.action || 'ignore') !== 'ignore' ? REMOTE : []), ...((P.detections.memoryTool?.action || 'ignore') !== 'ignore' ? MEMTOOL : []), ...((P.detections.autoClicker?.action || 'ignore') !== 'ignore' ? ACLICK : [])].filter((p) => !mf.includes(`"${p}"`))
       if (q.length) mf = mf.replace(/(<application\b)/, `<queries>\n${q.map((p) => `        <package android:name="${p}"/>`).join('\n')}\n    </queries>\n    $1`)
     }
     if (/android:appComponentFactory/.test(tag) && !/xmlns:tools=/.test(mf)) void 0
