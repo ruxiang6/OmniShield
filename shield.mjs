@@ -14,6 +14,7 @@
  *   node shield.mjs channel <已加固.apk> [--channels ...] [--out-dir 目录]  出渠道包（不重新加固）；不给 --channels 则读出包内渠道号
  *   node shield.mjs ndk-obf <C/C++ 源码目录> [--out 目录]  安卓 NDK 源码混淆（编译前：字符串加密、平坦化、虚假控制流、指令替换）
  *   node shield.mjs kit --out 目录 [--key 32位十六进制] [--sm4-key 32位十六进制] [--module-key 模块签名私钥.pem] [--platforms android,c,harmony,ios,web]
+ *   node shield.mjs mtls --out 目录 [--hosts 域名,IP] [--client 包名,...]   风控通道双向认证：生成客户端 CA、服务端证书、应用客户端证书（E-08）
  *   node shield.mjs sign-module <模块文件> --key module-sign-private.pem --name 模块名 --version 版本号 [--bundle 包名] [--expires-days 天数]
  *                                                安全组件包：按应用生成密钥白盒表 + 各端安全键盘 SDK（密钥只出现在 server/wb-key.hex）
  *   node shield.mjs prepare [--root 目录]         桌面端：对编译产物 out/ 加固（build.mjs 自动调用）
@@ -211,6 +212,19 @@ try {
       const outp = resolve(opt('out', file + '.slbsig'))
       writeFileSync(outp, m)
       log.ok(`模块已签名 → ${outp}（随模块一起下发，客户端用 SLBModuleVerifier / ModuleVerifier 校验后再加载）`)
+      break
+    }
+    case 'mtls': {
+      // 风控通道双向认证（E-08）证书：shield mtls --out 目录 [--hosts 域名,IP] [--client 包名,...]
+      const out = resolve(opt('out', 'mtls'))
+      const { initMtls, issueClient } = await import('./core/mtls.mjs')
+      const m = initMtls(out, String(opt('hosts', 'localhost,127.0.0.1')).split(',').filter(Boolean))
+      log.ok(`客户端 CA：${m.clientCa}（服务端 config.json 的 tls.clientCa；或 nginx ssl_client_certificate）`)
+      log.ok(`服务端证书：${m.serverCert} / ${m.serverKey}（自建 / 测试用；正式环境可换成正式证书）；客户端信任用 ${m.serverCa}（policy.server.ca）`)
+      for (const name of String(opt('client', '')).split(',').filter(Boolean)) {
+        const c = issueClient(out, name)
+        log.ok(`应用 ${name} 的客户端证书：安卓 policy.server.clientCert = { "p12": "${c.p12}", "pass": "${c.pass}" }；鸿蒙用 ${c.cert} + ${c.key}`)
+      }
       break
     }
     case 'prepare':

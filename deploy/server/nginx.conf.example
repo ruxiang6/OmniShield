@@ -6,6 +6,16 @@ server {
     ssl_certificate_key /etc/ssl/shield/privkey.pem;
     client_max_body_size 2g;          # 允许上传大安装包
     proxy_read_timeout 900s;          # 大包加固可能需要几分钟
+    # 风控通道双向认证（可选，E-08）：客户端接口 /api/v1/ 必须出示由客户端 CA 签发的证书；控制台与加固工具页不要求
+    # 证书由 `node shield.mjs mtls --out 目录 --client 包名` 生成；此时服务端 config.json 不配 tls（由 nginx 校验）
+    # ssl_client_certificate /etc/ssl/shield/client-ca.crt;
+    # ssl_verify_client optional;
+    # location /api/v1/ {
+    #     if ($ssl_client_verify != SUCCESS) { return 403; }
+    #     proxy_pass http://127.0.0.1:8790;
+    #     proxy_set_header X-Forwarded-For $remote_addr;
+    #     proxy_set_header X-Client-Cert-CN $ssl_client_s_dn_cn;
+    # }
     location / {
         proxy_pass http://127.0.0.1:8790;
         proxy_set_header Host $host;

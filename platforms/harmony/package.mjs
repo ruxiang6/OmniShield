@@ -200,7 +200,11 @@ export async function hardenHarmonyPackage(input, policy, opts = {}) {
       const { sign } = deveco()
       out = resolve(opts.out || input.replace(/\.(hap|hsp)$/i, '-signed.$1'))
       const r = spawnSync(java(), ['-jar', sign, 'sign-app', '-mode', 'localSign', '-keyAlias', opts.keyAlias || '', '-keyPwd', opts.keyPass || '', '-appCertFile', resolve(opts.cert), '-profileFile', resolve(opts.profile), '-inFile', input, '-signAlg', 'SHA256withECDSA', '-keystoreFile', resolve(opts.p12), '-keystorePwd', opts.p12Pass || '', '-outFile', out], { encoding: 'utf8' })
-      add(r.status === 0 ? 'ok' : 'error', 'resign', r.status === 0 ? `已用客户证书重新签名：${out}` : `重签名失败：${(r.stdout + r.stderr).slice(-200)}`)
+      // 签完立即验签：口令 / 证书 / 描述文件不匹配时 sign-app 有时仍返回 0，以 verify-app 结果为准；失败不留产物
+      const v = r.status === 0 && existsSync(out) ? spawnSync(java(), ['-jar', sign, 'verify-app', '-inFile', out, '-outCertChain', join(work, 'v.cer'), '-outProfile', join(work, 'v.p7b')], { encoding: 'utf8' }) : null
+      const ok = !!v && v.status === 0 && !/fail|error/i.test(v.stdout + v.stderr)
+      if (!ok) rmSync(out, { force: true })
+      add(ok ? 'ok' : 'error', 'resign', ok ? `已用客户证书重新签名：${out}（hap-sign-tool verify-app 验签通过）` : `重签名失败：${((v ? v.stdout + v.stderr : r.stdout + r.stderr) || '').trim().split('\n').slice(-2).join(' ').slice(-200)}`)
     }
     add('warn', 'advice', '华为规则禁止对已编译的 .abc 加壳 / 改写：安装包模式只做检测与重签名。要达到字符串加密 + 控制流平坦化 + 名称混淆，请上传鸿蒙工程 zip 走源码模式加固（会自动开启 ArkGuard），并在 AppGallery Connect 开启应用加密')
     const errors = findings.filter((x) => x.level === 'error').length

@@ -99,3 +99,16 @@ curl -s -H "Authorization: Bearer $TOKEN" -o app-shield.apk https://shield.examp
 `config.json` 加 `"saas": { "enabled": true, "codeWebhook": "https://你的邮件或短信网关", "trialJobs": 3, "trialMaxMB": 50, "dailyJobs": 50, "maxMB": 1024, "retentionDays": 180, "scanCmd": "clamscan --no-summary {file}" }`。
 用户接口 `/api/saas/register | verify | login | me | realname | apikey | jobs`；管理接口 `/api/admin/saas/accounts | review | suspend | blocklist`。
 合规（YD/T 3474）：实名（企业 + 统一社会信用代码，管理员审核）、加固前哈希黑名单与扫描器、每次提交 / 完成写审计（原包与产物 SHA-256），原包按 retentionDays 保留。
+
+## 风控通道双向认证（可选）
+
+客户端上报与策略拉取（`/api/v1/*`）可以要求客户端证书，防止伪造客户端直接调用接口：
+
+1. 生成证书：`node shield.mjs mtls --out mtls --hosts 你的域名 --client 应用包名`（客户端 CA、服务端证书、应用客户端证书）。
+2. 服务端二选一：
+   - 直接由本服务做 TLS：`config.json` 加 `"tls": { "cert": "mtls/server.crt", "key": "mtls/server.key", "clientCa": "mtls/client-ca.crt" }`（路径相对数据目录或写绝对路径）；
+   - 放在 nginx 后面：按 `nginx.conf.example` 里注释掉的 `ssl_client_certificate` / `ssl_verify_client` / `location /api/v1/` 配置，由 nginx 校验。
+3. 加固策略（鸿蒙用 PEM：`"clientCert": { "cert": "mtls/包名.crt", "key": "mtls/包名.key" }`，需 API 11 及以上设备）：安卓 `"server": { "url": "https://…", "ca": "mtls/server-ca.crt", "clientCert": { "p12": "mtls/包名.p12", "pass": "生成时给的口令" } }`。客户端证书随加密配置打进安装包，只信任 `ca` 指定的服务端 CA。
+
+控制台、管理接口和加固工具页不要求客户端证书。回归测试：`test/android-mtls.mjs`（服务端 4 项 + 安卓端到端 2 项）。
+

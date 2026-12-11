@@ -820,15 +820,62 @@ public final class G {
         }
     }
 
+    private static javax.net.ssl.SSLSocketFactory tlsF;
+
+    /**
+     * 风控通道 TLS（E-08）：配置了客户端证书（mtlsP12）时做双向认证；配置了服务端 CA（ca）时只信任该 CA 签发的服务端证书。
+     * 都没配置返回 null（用系统默认信任）
+     */
+    static synchronized javax.net.ssl.SSLSocketFactory tls(JSONObject server) {
+        if (tlsF != null) return tlsF;
+        String p12 = server.optString("mtlsP12", ""), ca = server.optString("ca", "");
+        if (p12.isEmpty() && ca.isEmpty()) return null;
+        try {
+            javax.net.ssl.KeyManager[] km = null;
+            if (!p12.isEmpty()) {
+                char[] pw = server.optString("mtlsPass", "").toCharArray();
+                java.security.KeyStore ks = java.security.KeyStore.getInstance("PKCS12");
+                ks.load(new java.io.ByteArrayInputStream(android.util.Base64.decode(p12, 0)), pw);
+                javax.net.ssl.KeyManagerFactory kmf = javax.net.ssl.KeyManagerFactory.getInstance(javax.net.ssl.KeyManagerFactory.getDefaultAlgorithm());
+                kmf.init(ks, pw);
+                km = kmf.getKeyManagers();
+            }
+            javax.net.ssl.TrustManager[] tm = null;
+            if (!ca.isEmpty()) {
+                java.security.KeyStore ts = java.security.KeyStore.getInstance(java.security.KeyStore.getDefaultType());
+                ts.load(null, null);
+                int i = 0;
+                for (java.security.cert.Certificate x : java.security.cert.CertificateFactory.getInstance("X.509").generateCertificates(new java.io.ByteArrayInputStream(ca.getBytes("UTF-8")))) ts.setCertificateEntry("ca" + i++, x);
+                javax.net.ssl.TrustManagerFactory tmf = javax.net.ssl.TrustManagerFactory.getInstance(javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm());
+                tmf.init(ts);
+                tm = tmf.getTrustManagers();
+            }
+            javax.net.ssl.SSLContext ctx = javax.net.ssl.SSLContext.getInstance("TLS");
+            ctx.init(km, tm, null);
+            tlsF = ctx.getSocketFactory();
+            return tlsF;
+        } catch (Throwable e) {
+            dbg("tls " + e);
+            return null;
+        }
+    }
+
     static JSONObject call(String api, JSONObject body, int timeout) {
         try {
             JSONObject server = L.cfg.optJSONObject("server");
-            if (server == null || server.optString("url").isEmpty() || app == null) return null;
+            if (server == null || server.optString("url").isEmpty() || app == null) {
+                dbg("call " + api + " skipped: server=" + (server != null) + " app=" + (app != null));
+                return null;
+            }
             String nonce = L.hex(L.sha256((System.nanoTime() + "|" + Math.random()).getBytes())).substring(0, 32);
             body.put("buildId", L.cfg.optString("buildId")).put("nonce", nonce).put("ts", System.currentTimeMillis()).put("device", device())
                     .put("platform", "android").put("arch", Build.SUPPORTED_ABIS[0]).put("appVersion", app.getPackageManager().getPackageInfo(app.getPackageName(), 0).versionName)
                     .put("measure", new JSONObject().put("cert", L.certHex)).put("channel", L.channel);
             HttpURLConnection c = (HttpURLConnection) new URL(server.getString("url").replaceAll("/$", "") + api).openConnection();
+            if (c instanceof javax.net.ssl.HttpsURLConnection) {
+                javax.net.ssl.SSLSocketFactory f = tls(server);
+                if (f != null) ((javax.net.ssl.HttpsURLConnection) c).setSSLSocketFactory(f);
+            }
             c.setConnectTimeout(timeout);
             c.setReadTimeout(timeout);
             c.setRequestMethod("POST");
@@ -853,6 +900,7 @@ public final class G {
             JSONObject data = new JSONObject(raw);
             return nonce.equals(data.optString("nonce")) ? data : null;
         } catch (Throwable e) {
+            dbg("call " + api + " " + e);
             return null;
         }
     }

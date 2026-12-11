@@ -1,6 +1,8 @@
 // 鸿蒙 ArkTS 运行时防护（生成到 entry 模块 src/main/ets/slbshield/SlbGuard.ets，再与业务代码一起变换）。
 // 只用 API 10 起就有的 @ohos.* 接口，兼容 compatibleSdkVersion 4.0.0(10) 的工程。
 // 遵守华为 K 类规则：只检测、不 hook 系统库、不动态加载代码。
+import { existsSync, readFileSync } from 'fs'
+
 const ACTIONS = { ignore: 0, log: 1, report: 2, warn: 3, block: 4, exit: 5 }
 export const DETS = ['debugger', 'injection', 'root', 'emulator', 'resign', 'usbDebug', 'screenCapture', 'proxy', 'vpn', 'screenShare', 'accessibility', 'multiOpen', 'integrity', 'speed', 'cloudPhone']
 
@@ -14,6 +16,11 @@ export function harmonyGuard(policy, buildId) {
   const srv = policy.server || {}
   const url = (srv.url || '').replace(/\/$/, '')
   const ecPub = srv.serverEcPublicKey || ''
+  // 双向认证（E-08）：客户端证书 / 私钥（PEM）与只信任的服务端 CA，写进生成的源码（源码加固时与其它字符串一起加密）
+  const pem = (f) => (f && existsSync(f) ? readFileSync(f, 'utf8') : '')
+  const mtlsCert = pem(srv.clientCert?.cert)
+  const mtlsKey = pem(srv.clientCert?.key)
+  const caPem = pem(srv.ca)
   const allowA11y = (H.detections?.accessibility?.allow || []).map(String)
   const hijack = H.hijack !== false
   const clip = H.clipboardClear === true
@@ -106,6 +113,9 @@ export class SlbGuard {
   private static queue: SlbEvent[] = [];
   private static server: string = ${q(url)};
   private static ecPub: string = ${q(ecPub)};
+  private static mtlsCert: string = ${q(mtlsCert)};
+  private static mtlsKey: string = ${q(mtlsKey)};
+  private static caPem: string = ${q(caPem)};
   private static buildId: string = ${q(buildId)};
   private static fp: string = '';
   private static devId: string = '';
@@ -445,18 +455,35 @@ export class SlbGuard {
     } catch (e) {
     }
     const req: http.HttpRequest = http.createHttp();
+    // 双向认证：证书 / 私钥 / 服务端 CA 只在请求期间写进应用私有目录的临时文件（http 模块只接受文件路径），请求结束即删除
+    const tmp: string = SlbGuard.ctx !== undefined && (SlbGuard.mtlsCert.length > 0 || SlbGuard.caPem.length > 0) ? SlbGuard.ctx.filesDir + '/.slbt' + b.nonce.substring(0, 12) : '';
     try {
       const hd: Record<string, string> = {};
       hd['content-type'] = 'application/json';
-      const resp: http.HttpResponse = await req.request(SlbGuard.server + api, {
+      const opt: http.HttpRequestOptions = {
         method: http.RequestMethod.POST,
         header: hd,
         extraData: JSON.stringify(b),
         connectTimeout: 8000,
         readTimeout: 8000,
         expectDataType: http.HttpDataType.STRING
-      });
+      };
+      if (tmp.length > 0) {
+        fs.mkdirSync(tmp);
+        if (SlbGuard.caPem.length > 0) {
+          SlbGuard.writeText(tmp + '/ca.pem', SlbGuard.caPem);
+          opt.caPath = tmp + '/ca.pem';
+        }
+        if (SlbGuard.mtlsCert.length > 0 && SlbGuard.mtlsKey.length > 0) {
+          SlbGuard.writeText(tmp + '/c.pem', SlbGuard.mtlsCert);
+          SlbGuard.writeText(tmp + '/k.pem', SlbGuard.mtlsKey);
+          const cc: http.ClientCert = { certPath: tmp + '/c.pem', keyPath: tmp + '/k.pem', certType: http.CertType.PEM };
+          opt.clientCert = cc;
+        }
+      }
+      const resp: http.HttpResponse = await req.request(SlbGuard.server + api, opt);
       req.destroy();
+      SlbGuard.rmTmp(tmp);
       if (resp.responseCode !== 200) {
         return undefined;
       }
@@ -474,6 +501,7 @@ export class SlbGuard {
       const d: SlbData = JSON.parse(w.raw) as SlbData;
       return d.nonce === b.nonce ? d : undefined;
     } catch (e) {
+      SlbGuard.rmTmp(tmp);
       SlbGuard.log('server error ' + JSON.stringify(e));
       try {
         req.destroy();
@@ -643,6 +671,22 @@ export class SlbGuard {
           SlbGuard.quit();
         }
       }
+    }
+  }
+
+  private static writeText(path: string, text: string): void {
+    const h: fs.File = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+    fs.writeSync(h.fd, text);
+    fs.closeSync(h);
+  }
+
+  private static rmTmp(dir: string): void {
+    if (dir.length === 0) {
+      return;
+    }
+    try {
+      fs.rmdirSync(dir);
+    } catch (e) {
     }
   }
 

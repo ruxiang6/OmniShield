@@ -445,7 +445,13 @@ export async function hardenApk(input, policy, opts = {}) {
       detections: P.detections,
       hijack: P.hijack || null,
       messages: policy.runtime.messages,
-      server: { url: policy.server.url || '', ecPub: policy.server.serverEcPublicKey || '' },
+      server: {
+        url: policy.server.url || '',
+        ecPub: policy.server.serverEcPublicKey || '',
+        // 双向认证（E-08）：客户端证书（PKCS12）与只信任的服务端 CA，随配置一起加密存放
+        ...(policy.server.clientCert?.p12 ? { mtlsP12: readFileSync(policy.server.clientCert.p12).toString('base64'), mtlsPass: policy.server.clientCert.pass || '' } : {}),
+        ...(policy.server.ca ? { ca: readFileSync(policy.server.ca, 'utf8') } : {})
+      },
       // 仅测试构建：检测结果与失败原因写进 logcat（标签 SLBShield），方便排查误报
       debug: !!opts.debug,
       // AAB 模式：最终 APK 由 Play / bundletool 拆分生成，文件组成不确定，不做全文件清单（签名证书绑定照常）

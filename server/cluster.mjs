@@ -11,11 +11,12 @@ import { join } from 'path'
 import { fileURLToPath } from 'url'
 import { canonical, edSign } from '../core/util.mjs'
 import { translateDetections } from './riskctl.mjs'
+import { createServerFor, clientCert } from './tls.mjs'
 
 export async function startCluster({ port = 8790, data, token, workers = 4 } = {}) {
   const { start } = await import('./server.mjs')
   const DATA = data || process.env.SHIELD_DATA || join(fileURLToPath(new URL('..', import.meta.url)), 'server-data')
-  const inner = await start({ port: 0, data: DATA, token, host: '127.0.0.1' })
+  const inner = await start({ port: 0, data: DATA, token, host: '127.0.0.1', plain: true })
   const up = inner.address().port
   cluster.setupPrimary({ exec: fileURLToPath(import.meta.url), silent: false })
   let snap = JSON.stringify(inner.snapshot())
@@ -107,8 +108,17 @@ function runWorker() {
     r.on('error', () => send(res, 502, { error: 'upstream' }))
     req.pipe(r)
   }
-  const srv = http.createServer((req, res) => {
+  let wcfg = null
+  try {
+    wcfg = JSON.parse(readFileSync(join(process.env.SHIELD_DATA, 'config.json'), 'utf8'))
+  } catch {}
+  const srv = createServerFor(wcfg, process.env.SHIELD_DATA, (req, res) => {
     const path = req.url.split('?')[0]
+    // 双向认证：客户端接口在前置工作进程校验客户端证书（内部上游端口是纯 HTTP）
+    if (path.startsWith('/api/v1/') && !clientCert(req, wcfg).ok) {
+      req.resume()
+      return send(res, 403, { error: 'client-cert' })
+    }
     if (req.method !== 'POST' || (path !== '/api/v1/risk' && path !== '/api/v1/policy')) return proxy(req, res)
     const ip = req.socket.remoteAddress
     if (limited(ip)) {

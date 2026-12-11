@@ -24,6 +24,7 @@ import { listBuilds, loadBuild, saveBuild, BUILDS_DIR } from '../core/build-reco
 import { stats as hardenStats, history } from '../core/report.mjs'
 
 import { createRiskCtl, translateDetections, consistency } from './riskctl.mjs'
+import { createServerFor, clientCert } from './tls.mjs'
 import { createStore } from './store.mjs'
 import { createSaas } from './saas.mjs'
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -36,7 +37,7 @@ const STRICT = {
 }
 const SHIELD = join(HERE, '..')
 
-export async function start({ port = 8790, data, local = false, token, host, quiet = false } = {}) {
+export async function start({ port = 8790, data, local = false, token, host, quiet = false, plain = false } = {}) {
   const DATA = data || process.env.SHIELD_DATA || join(SHIELD, 'server-data')
   mkdirSync(join(DATA, 'jobs'), { recursive: true })
   const F = (n) => join(DATA, n)
@@ -363,7 +364,9 @@ export async function start({ port = 8790, data, local = false, token, host, qui
   }
 
   // ── 路由 ────────────────────────────────────
-  const server = http.createServer(async (req, res) => {
+  // plain：多进程模式的内部上游端口（只监听 127.0.0.1），TLS 与客户端证书由前置工作进程负责
+  const tlsCfg = plain ? null : cfg
+  const server = createServerFor(tlsCfg, DATA, async (req, res) => {
     const u = new URL(req.url, 'http://x')
     const path = u.pathname
     try {
@@ -378,6 +381,12 @@ export async function start({ port = 8790, data, local = false, token, host, qui
       }
       // 客户端接口
       if (path.startsWith('/api/v1/')) {
+        // 双向认证：配了 tls.clientCa 时，客户端接口必须出示该 CA 签发的客户端证书
+        const cc = clientCert(req, tlsCfg)
+        if (!cc.ok) {
+          req.resume()
+          return send(res, 403, { error: 'client-cert', reason: cc.reason })
+        }
         if (req.method !== 'POST') return send(res, 405, { error: 'method' })
         if (limited(ipOf(req))) return send(res, 429, { error: 'rate' })
         req.body = JSON.parse((await readBody(req)).toString('utf8') || '{}')
