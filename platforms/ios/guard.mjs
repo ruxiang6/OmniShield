@@ -398,8 +398,15 @@ static void __slbg_integrity_${id}(void) {
 }
 static void __slbg_resign_${id}(void) {
   NSString *want = @${q(team)};
-  if (want.length == 0) return;
   NSString *p = [[NSBundle mainBundle] pathForResource:@"embedded" ofType:@"mobileprovision"];
+  /* 分发方式（GM-101）：声明为 App Store 分发时，包里不应有 embedded.mobileprovision（App Store / TestFlight 下发的包没有）；
+     出现即为企业签 / 开发签 / Ad Hoc 重新分发（破解包、二次分发常见），按描述文件类型标出 */
+  if (${policy.ios?.distribution === 'appstore' ? 1 : 0} && p) {
+    NSString *ps = [[NSString alloc] initWithData:[NSData dataWithContentsOfFile:p] encoding:NSISOLatin1StringEncoding] ?: @"";
+    NSString *kind = [ps containsString:@"<key>ProvisionsAllDevices</key>"] ? @"enterprise" : [ps rangeOfString:@"<key>get-task-allow</key>\\\\s*<true/>" options:NSRegularExpressionSearch].location != NSNotFound ? @"development" : [ps containsString:@"<key>ProvisionedDevices</key>"] ? @"adhoc" : @"provisioned";
+    __slbg_hit_${id}(4, [@"dist:" stringByAppendingString:kind]);
+  }
+  if (want.length == 0) return;
   if (!p) return;
   NSString *s = [[NSString alloc] initWithData:[NSData dataWithContentsOfFile:p] encoding:NSISOLatin1StringEncoding];
   NSRange r = [s rangeOfString:@"<key>TeamIdentifier</key>"];
@@ -855,6 +862,12 @@ enum ${name} {
 
     fileprivate static func resign() {
         let want = ${q(team)}
+        // 分发方式（GM-101）：声明为 App Store 分发时出现 embedded.mobileprovision 即为企业签 / 开发签 / Ad Hoc 重新分发
+        if ${policy.ios?.distribution === 'appstore' ? 'true' : 'false'}, let p = Bundle.main.path(forResource: "embedded", ofType: "mobileprovision"), let d = FileManager.default.contents(atPath: p) {
+            let ps = String(data: d, encoding: .isoLatin1) ?? ""
+            let kind = ps.contains("<key>ProvisionsAllDevices</key>") ? "enterprise" : ps.range(of: "<key>get-task-allow</key>\\\\s*<true/>", options: .regularExpression) != nil ? "development" : ps.contains("<key>ProvisionedDevices</key>") ? "adhoc" : "provisioned"
+            hit(4, "dist:" + kind)
+        }
         guard !want.isEmpty, let p = Bundle.main.path(forResource: "embedded", ofType: "mobileprovision"), let d = FileManager.default.contents(atPath: p),
               let s = String(data: d, encoding: .isoLatin1), let r = s.range(of: "<key>TeamIdentifier</key>") else { return }
         let rest = s[r.upperBound...]
