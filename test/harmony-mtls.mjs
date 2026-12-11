@@ -89,7 +89,7 @@ const withCert = build('withcert', true)
 const g1 = withCert ? await run(withCert) : null
 const genSrc = withCert ? find(join(W, 'out-withcert'), (p) => /SlbGuard\.ets$/.test(p)).map((p) => readFileSync(p, 'utf8')).join('') : ''
 check('鸿蒙：带客户端证书的加固版经双向认证上报到服务端', !!withCert && !!g1, g1 ? `${g1.code} ${g1.name} ${g1.detail || ''}` : withCert ? '未收到' : '加固失败')
-check('客户端私钥不以明文出现在加固后的源码里（随源码字符串加密）', !!withCert && !genSrc.includes('BEGIN EC PRIVATE KEY') && !genSrc.includes('BEGIN PRIVATE KEY'))
+check('客户端私钥不以明文出现在加固后的源码里（随源码字符串加密）', !!withCert && !/BEGIN (EC )?PRIVATE/.test(genSrc.replace(/\s+/g, ' ')))
 h('uninstall', bundle)
 h('fport', 'rm', `tcp:${port}`, `tcp:${port}`)
 srv.close()
