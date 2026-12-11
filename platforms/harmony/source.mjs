@@ -1,11 +1,11 @@
 // 鸿蒙 ArkTS 源码工程加固：复制工程 → 基线编译 → 注入运行时防护 → 逐文件变换 → hvigor 编译（出错自动回滚再编）→ 开启 ArkGuard → 产物复检
 // 遵守华为规则：不加壳、不改 .abc、不 hook 系统库、不动态加载代码；只在编译前改写源码（源到源）。
 import { spawnSync, execFileSync } from 'child_process'
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'fs'
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'fs'
 import { basename, dirname, join, relative, resolve } from 'path'
 import { tmpdir } from 'os'
 import { fileURLToPath } from 'url'
-import { createCipheriv, createHmac } from 'crypto'
+import { createCipheriv, createHash, createHmac } from 'crypto'
 import { SHIELD_VERSION, log, rand } from '../../core/util.mjs'
 import { writeReport } from '../../core/report.mjs'
 import { buildDir, saveBuild } from '../../core/build-record.mjs'
@@ -318,6 +318,24 @@ export function componentAudit(root, outDir) {
   return { count: list.length, warns, file: join(outDir, 'slb-sbom.json') }
 }
 
+/** 防护所在模块的资源文件清单：rawfile（含子目录）与 base/media（不含分层图标 json）；最多 200 个、单个 8 MB 以内 */
+function resManifest(modDir, P) {
+  if (P.resourceIntegrity === false) return []
+  const out = []
+  const raw = join(modDir, 'src', 'main', 'resources', 'rawfile')
+  for (const p of (existsSync(raw) ? findFiles(raw, () => true) : []).sort()) {
+    if (statSync(p).size > 8 << 20) continue
+    out.push(['r', relative(raw, p).replace(/\\/g, '/'), createHash('sha256').update(readFileSync(p)).digest('hex')])
+  }
+  const media = join(modDir, 'src', 'main', 'resources', 'base', 'media')
+  if (existsSync(media)) for (const f of readdirSync(media).sort()) {
+    const p = join(media, f)
+    if (!statSync(p).isFile() || /\.json$/i.test(f) || statSync(p).size > 8 << 20) continue
+    out.push(['m', f.replace(/\.[^.]+$/, ''), createHash('sha256').update(readFileSync(p)).digest('hex')])
+  }
+  return out.slice(0, 200)
+}
+
 function injectGuard(root, policy, buildId) {
   const em = entryModule(root)
   if (!em || !em.ability) return null
@@ -544,6 +562,13 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
   // 数据保护辅助（每次加固随机内嵌秘密）：首选项透明加密（E-01）、证书 / 密钥文件加密（C-08）。用到的模块各放一份，业务文件只改调用处
   const secret = rand(32)
   const rawEnc = P.certEncrypt !== false ? encryptRawCerts(outDir, secret, P, cfiles0(outDir)) : []
+  // 资源文件清单（C-05）：rawfile 加密之后的最终内容，写进防护代码（之后随源码字符串加密）
+  if (guardRel) {
+    const gf = files.find((f) => f.rel === guardRel)
+    const man = resManifest(join(outDir, guardRel).split('/src/main/ets/')[0], P)
+    if (gf) gf.src = gf.src.replace("'__SLB_RESMAN__'", JSON.stringify(JSON.stringify(man)))
+    if (man.length) log.ok(`资源文件完整性清单：${man.length} 个（rawfile ${man.filter((x) => x[0] === 'r').length}、media ${man.filter((x) => x[0] === 'm').length}），运行期逐个比对 SHA-256`)
+  }
   if (P.prefsEncrypt !== false || rawEnc.length) {
     const helper = readFileSync(join(HERE, 'helpers', 'SlbData.ts'), 'utf8').replace('__SECRET__', [...secret].join(', ')).replace('__RAWBOUND__', P.fingerprint ? 'true' : 'false')
     const made = new Set()

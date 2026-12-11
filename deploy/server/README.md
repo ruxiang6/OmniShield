@@ -108,7 +108,7 @@ curl -s -H "Authorization: Bearer $TOKEN" -o app-shield.apk https://shield.examp
 2. 服务端二选一：
    - 直接由本服务做 TLS：`config.json` 加 `"tls": { "cert": "mtls/server.crt", "key": "mtls/server.key", "clientCa": "mtls/client-ca.crt" }`（路径相对数据目录或写绝对路径）；
    - 放在 nginx 后面：按 `nginx.conf.example` 里注释掉的 `ssl_client_certificate` / `ssl_verify_client` / `location /api/v1/` 配置，由 nginx 校验。
-3. 加固策略（鸿蒙用 PEM：`"clientCert": { "cert": "mtls/包名.crt", "key": "mtls/包名.key" }`，需 API 11 及以上设备）：安卓 `"server": { "url": "https://…", "ca": "mtls/server-ca.crt", "clientCert": { "p12": "mtls/包名.p12", "pass": "生成时给的口令" } }`。客户端证书随加密配置打进安装包，只信任 `ca` 指定的服务端 CA。
+3. 加固策略（iOS 与安卓相同用 p12；鸿蒙用 PEM：`"clientCert": { "cert": "mtls/包名.crt", "key": "mtls/包名.key" }`，需 API 11 及以上设备）：安卓 `"server": { "url": "https://…", "ca": "mtls/server-ca.crt", "clientCert": { "p12": "mtls/包名.p12", "pass": "生成时给的口令" } }`。客户端证书随加密配置打进安装包，只信任 `ca` 指定的服务端 CA。
 
 控制台、管理接口和加固工具页不要求客户端证书。回归测试：`test/android-mtls.mjs`（服务端 4 项 + 安卓端到端 2 项）。
 

@@ -1,6 +1,7 @@
 // iOS / macOS 运行时防护代码生成（Objective-C 与 Swift 两版，检测项与处置动作一致）。
 // 生成的代码会先合并进宿主文件，再与业务代码一起做字符串加密 / 平坦化，所以防护代码里的字符串（检测特征）同样不以明文出现。
 import { randomBytes } from 'crypto'
+import { existsSync, readFileSync } from 'fs'
 
 const ACTIONS = { ignore: 0, log: 1, report: 2, warn: 3, block: 4, exit: 5 }
 const DETS = ['debugger', 'injection', 'jailbreak', 'fridaPort', 'resign', 'screenCapture', 'hook', 'swizzle', 'proxy', 'screenshot', 'mirror', 'mockLocation', 'integrity']
@@ -21,6 +22,16 @@ export function objcGuard(policy, buildId, extra = {}) {
   const interval = policy.runtime.intervalSeconds || 15
   const q = (s) => JSON.stringify(s)
   const ecB = Buffer.from(policy.server?.serverEcPublicKey || '', 'base64')
+  // 双向认证（E-08）：客户端证书（PKCS12）、口令、只信任的服务端 CA（DER），用随机掩码打散成字节数组写进代码
+  const mt = (() => {
+    const c = policy.server?.clientCert
+    const p12 = c?.p12 && existsSync(c.p12) ? readFileSync(c.p12) : null
+    const caPem = policy.server?.ca && existsSync(policy.server.ca) ? readFileSync(policy.server.ca, 'utf8') : ''
+    const caDer = caPem ? Buffer.from((caPem.match(/-----BEGIN CERTIFICATE-----([\s\S]+?)-----END CERTIFICATE-----/) || ['', ''])[1].replace(/\s+/g, ''), 'base64') : Buffer.alloc(0)
+    const k = randomBytes(1)[0] | 1
+    const arr = (b) => (b.length ? [...b].map((x) => '0x' + (x ^ k).toString(16)).join(',') : '0')
+    return { k, p12: p12 ? arr(p12) : '0', p12n: p12 ? p12.length : 0, pw: arr(Buffer.from(p12 ? c.pass || '' : '')), pwn: p12 ? Buffer.byteLength(c.pass || '') : 0, ca: arr(caDer), can: caDer.length }
+  })()
   const srv = policy.server?.url && ecB.length >= 65 ? { url: policy.server.url.replace(/\/$/, ''), ecRaw: [...ecB.subarray(ecB.length - 65)].map((x) => '0x' + x.toString(16)).join(','), buildId } : {}
   return `
 
@@ -109,6 +120,51 @@ static NSString *__slbg_dev_${id}(void) {
   for (int i = 0; i < 16; i++) [x appendFormat:@"%02x", h[i]];
   return dev = x;
 }
+/* 风控通道 TLS（E-08）：配了服务端 CA 时只信任它；配了客户端证书时出示（双向认证）。都没配用系统默认 */
+static const uint8_t __slbg_p12_${id}[] = {${mt.p12}}, __slbg_pw_${id}[] = {${mt.pw}}, __slbg_ca_${id}[] = {${mt.ca}};
+static NSData *__slbg_unmask_${id}(const uint8_t *b, size_t n) {
+  NSMutableData *d = [NSMutableData dataWithLength:n];
+  uint8_t *o = d.mutableBytes;
+  for (size_t i = 0; i < n; i++) o[i] = b[i] ^ ${mt.k};
+  return d;
+}
+@interface __SlbTls_${id} : NSObject <NSURLSessionDelegate>
+@end
+@implementation __SlbTls_${id}
+- (void)URLSession:(NSURLSession *)s didReceiveChallenge:(NSURLAuthenticationChallenge *)c completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))done {
+  NSString *m = c.protectionSpace.authenticationMethod;
+  if ([m isEqualToString:NSURLAuthenticationMethodServerTrust] && ${mt.can} > 0) {
+    SecTrustRef t = c.protectionSpace.serverTrust;
+    SecCertificateRef ca = SecCertificateCreateWithData(NULL, (__bridge CFDataRef)__slbg_unmask_${id}(__slbg_ca_${id}, ${mt.can}));
+    bool ok = false;
+    if (ca && t) {
+      SecTrustSetAnchorCertificates(t, (__bridge CFArrayRef)@[ (__bridge id)ca ]);
+      SecTrustSetAnchorCertificatesOnly(t, true);
+      ok = SecTrustEvaluateWithError(t, NULL);
+    }
+    if (ca) CFRelease(ca);
+    if (ok) done(NSURLSessionAuthChallengeUseCredential, [NSURLCredential credentialForTrust:t]);
+    else done(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
+    return;
+  }
+  if ([m isEqualToString:NSURLAuthenticationMethodClientCertificate] && ${mt.p12n} > 0) {
+    NSString *pw = [[NSString alloc] initWithData:__slbg_unmask_${id}(__slbg_pw_${id}, ${mt.pwn}) encoding:NSUTF8StringEncoding];
+    CFArrayRef items = NULL;
+    OSStatus st = SecPKCS12Import((__bridge CFDataRef)__slbg_unmask_${id}(__slbg_p12_${id}, ${mt.p12n}), (__bridge CFDictionaryRef)@{(__bridge id)kSecImportExportPassphrase : pw ?: @""}, &items);
+    if (st == errSecSuccess && items && CFArrayGetCount(items) > 0) {
+      NSDictionary *it = ((__bridge NSArray *)items)[0];
+      SecIdentityRef idn = (__bridge SecIdentityRef)it[(__bridge id)kSecImportItemIdentity];
+      NSURLCredential *cr = idn ? [NSURLCredential credentialWithIdentity:idn certificates:nil persistence:NSURLCredentialPersistenceNone] : nil;
+      CFRelease(items);
+      if (cr) {
+        done(NSURLSessionAuthChallengeUseCredential, cr);
+        return;
+      }
+    } else if (items) CFRelease(items);
+  }
+  done(NSURLSessionAuthChallengePerformDefaultHandling, nil);
+}
+@end
 static NSDictionary *__slbg_call_${id}(NSString *api, NSDictionary *extra, double timeout) {
   uint8_t r[16];
   arc4random_buf(r, 16);
@@ -131,7 +187,7 @@ static NSDictionary *__slbg_call_${id}(NSString *api, NSDictionary *extra, doubl
   dispatch_semaphore_t sem = dispatch_semaphore_create(0);
   NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
   cfg.connectionProxyDictionary = @{}; /* 不走系统代理 */
-  NSURLSession *ss = [NSURLSession sessionWithConfiguration:cfg];
+  NSURLSession *ss = (${mt.p12n} > 0 || ${mt.can} > 0) ? [NSURLSession sessionWithConfiguration:cfg delegate:[__SlbTls_${id} new] delegateQueue:nil] : [NSURLSession sessionWithConfiguration:cfg];
   [[ss dataTaskWithRequest:q completionHandler:^(NSData *d, NSURLResponse *rs, NSError *e) { out = d; dispatch_semaphore_signal(sem); }] resume];
   dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC)));
   [ss finishTasksAndInvalidate];

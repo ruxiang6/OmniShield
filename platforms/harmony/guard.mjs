@@ -116,6 +116,8 @@ export class SlbGuard {
   private static mtlsCert: string = ${q(mtlsCert)};
   private static mtlsKey: string = ${q(mtlsKey)};
   private static caPem: string = ${q(caPem)};
+  /** 资源文件清单（C-05）：加固时写入 [类型 r=rawfile / m=media, 名称, SHA-256]；占位符未替换时不校验 */
+  private static resMan: string = '__SLB_RESMAN__';
   private static buildId: string = ${q(buildId)};
   private static fp: string = '';
   private static devId: string = '';
@@ -158,6 +160,7 @@ export class SlbGuard {
     // 运行期完整性（D-17）：启动后与之后每隔一段时间复检签名指纹与安装包文件
     setTimeout((): void => {
       SlbGuard.integrity();
+      SlbGuard.resources();
     }, 4000);
     // 窗口在 onCreate 之后才创建：稍后再开隐私模式 / 监听截屏
     setTimeout((): void => {
@@ -177,6 +180,7 @@ export class SlbGuard {
       if (SlbGuard.ticks % ${Math.max(1, Math.round(600 / interval))} === 0) {
         SlbGuard.resign();
         SlbGuard.integrity();
+        SlbGuard.resources();
         SlbGuard.cloud();
       }
       if (SlbGuard.server.length > 0) {
@@ -255,6 +259,40 @@ export class SlbGuard {
       }
     } catch (e) {
       SlbGuard.log('clone error ' + JSON.stringify(e));
+    }
+  }
+
+  /** 资源文件逐个校验（C-05）：rawfile / media 的内容哈希与加固时记录的一致；被替换或删除即按 integrity 处置（不依赖首次运行基线） */
+  static async resources(): Promise<void> {
+    if (SlbGuard.act(12) === 0 || SlbGuard.ctx === undefined || SlbGuard.resMan.charAt(0) !== '[') {
+      return;
+    }
+    try {
+      const list: string[][] = JSON.parse(SlbGuard.resMan) as string[][];
+      const rm = SlbGuard.ctx.resourceManager;
+      for (let i = 0; i < list.length; i++) {
+        const it: string[] = list[i];
+        let data: Uint8Array;
+        try {
+          data = it[0] === 'r' ? await rm.getRawFileContent(it[1]) : await rm.getMediaByName(it[1]);
+        } catch (e) {
+          SlbGuard.hit(12, 'res-missing:' + it[1]);
+          continue;
+        }
+        const md: cryptoFramework.Md = cryptoFramework.createMd('SHA256');
+        await md.update({ data: data });
+        const d: Uint8Array = (await md.digest()).data;
+        let hx: string = '';
+        for (let k = 0; k < d.length; k++) {
+          hx += (d[k] < 16 ? '0' : '') + d[k].toString(16);
+        }
+        if (hx !== it[2]) {
+          SlbGuard.hit(12, 'res-changed:' + it[1]);
+        }
+      }
+      SlbGuard.log('resources checked ' + list.length);
+    } catch (e) {
+      SlbGuard.log('resources error ' + JSON.stringify(e));
     }
   }
 
