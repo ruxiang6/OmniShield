@@ -70,7 +70,7 @@ for (const api of apis) {
     const a = runSelftest(W)
     const out = W + '-shield'
     rmSync(out, { recursive: true, force: true })
-    const r = spawnSync(process.execPath, [join(SHIELD, 'shield.mjs'), 'harden', W, '--out', out], { encoding: 'utf8', maxBuffer: 64 << 20 })
+    const r = spawnSync(process.execPath, [join(SHIELD, 'shield.mjs'), 'harden', W, '--out', out, ...(process.env.MX_POLICY ? ['--policy', process.env.MX_POLICY] : [])], { encoding: 'utf8', maxBuffer: 64 << 20 })
     row.harden = r.status === 0
     row.rollback = (r.stdout.match(/自动退回 (\d+) 处/g) || []).map((x) => +x.match(/\d+/)[0]).reduce((x, y) => x + y, 0)
     const c = row.harden ? runSelftest(out) : null

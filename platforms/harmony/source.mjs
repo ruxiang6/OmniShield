@@ -16,6 +16,7 @@ import { lex as cLex } from '../../core/c-obfuscate/lex.mjs'
 const HERE = dirname(fileURLToPath(import.meta.url))
 import { harmonyGuard } from './guard.mjs'
 import { generate as wbGenerate } from '../../core/kits/whitebox/whitebox.mjs'
+import { memberRename, applyEdits } from './members.mjs'
 import { unzipTo } from '../../core/cli.mjs'
 
 const DEVECO = process.env.DEVECO_HOME || '/Applications/DevEco-Studio.app/Contents'
@@ -601,6 +602,27 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
   log.ok(`ArkTS 源文件 ${files.length} 个（oh_modules / 测试目录已跳过）${cfiles.length ? `；C/C++ 原生源文件 ${cfiles.length} 个` : ''}` + (guardRel ? `；运行时防护注入 ${guardRel}` : ''))
   const samples = [...new Set(files.flatMap((f) => [...f.src.matchAll(/'([^'\\\n$]{8,40})'/g)].map((m) => m[1])).filter((s) => !/^[@.\/]|^(app|sys)\.|\.(png|jpg|json|ets)$/.test(s) && !/^\s|\s\+\s|\s$/.test(s)))].slice(0, 200)
 
+  // 成员方法名混淆（ArkGuard 保留的 @Builder / 与系统 API 同名的方法）：只改能证明所有引用都在本类内的方法，新名与原名等长
+  const memberExclude = new Set()
+  let memberCount = 0
+  const memberFiles = files.filter((f) => /\/src\/main\/ets\//.test(f.path) && !/\/slbshield\//.test(f.path) && f.path !== (guardRel && join(outDir, guardRel)))
+  for (const f of memberFiles) {
+    f.orig = f.src
+    const mj = join(f.path.slice(0, f.path.indexOf('/src/main/ets/')), 'src', 'main', 'module.json5')
+    f.lib = existsSync(mj) && /"type"\s*:\s*"(har|shared)"/.test(readFileSync(mj, 'utf8'))
+  }
+  const applyMembers = () => {
+    if (P.memberRename === false) return
+    const { result, count } = memberRename(arkts(), memberFiles.map((f) => ({ path: f.path, src: f.orig, lib: f.lib })), { sdkRoot: join(DEVECO, 'sdk'), exclude: memberExclude })
+    memberCount = count
+    for (const f of memberFiles) {
+      const r = result.get(f.path)
+      f.src = r ? applyEdits(f.orig, r.edits) : f.orig
+      f.memberRenames = r ? r.renames : {}
+    }
+  }
+  applyMembers()
+
   // 硬编码密钥白盒化（E-05）：每个模块一个密钥库（HAR / HSP 不能跨模块相对引用），每次加固随机白盒密钥
   const vaults = new Map()
   if (P.keyProtect !== false) {
@@ -657,7 +679,7 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
       f.table = r.table
       f.keyRefs = r.keyRefs || []
       f.lines = r.lines
-      f.renames = r.renames
+      f.renames = { ...r.renames, ...(f.memberRenames || {}) }
       f.funcs = r.funcs
       writeFileSync(f.path, r.code)
       for (const k of Object.keys(totals)) totals[k] += r.stats[k] || 0
@@ -682,6 +704,22 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
     if (result.ok) break
     for (const e of result.errors.slice(0, 4)) log.info(`  ${relative(outDir, e.file)}:${e.line}: ${e.msg.slice(0, 140)}`)
     let learned = 0
+    // 编译错误涉及改名后的成员名 → 该成员退回原名，重新计算改名
+    let memberBack = false
+    for (const e of result.errors) {
+      const f = memberFiles.find((x) => x.real === e.file)
+      const line = f ? (readFileSync(f.path, 'utf8').split('\n')[e.line - 1] || '') + ' ' + e.msg : e.msg
+      for (const fm of memberFiles) for (const [nn, on] of Object.entries(fm.memberRenames || {})) if (new RegExp('\\b' + nn + '\\b').test(line) && !memberExclude.has(on)) {
+        memberExclude.add(on)
+        memberBack = true
+      }
+    }
+    if (memberBack) {
+      if (attempt >= 12) throw new Error(`编译失败且无法自动回滚：\n${result.tail}`)
+      log.warn(`编译未通过，退回 ${memberExclude.size} 个成员方法名后重试`)
+      applyMembers()
+      continue
+    }
     for (const e of result.errors) {
       const cf = cfiles.find((x) => x.real === e.file)
       if (cf) {
@@ -795,6 +833,7 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
       if (!list.length) return [{ level: 'info', id: 'keys', msg: '硬编码密钥：未发现（检查 convertKey / importKeyItem 的密钥数据，以及名字含 key / secret / salt / token、值像密钥的常量）' }]
       return [{ level: 'ok', id: 'keys', msg: `硬编码密钥白盒化（E-05，免改源码）：${list.length} 处改为白盒保护存放、用到时才还原（表里没有密钥，每次加固随机）：${list.slice(0, 12).map((w) => `${relative(outDir, w.file)}:${w.line}（${w.kind === 'b' ? '字节' : '字符串'} ${w.len} 字节，${w.why.startsWith('name:') ? '命名 ' + w.why.slice(5) : '传入 ' + w.why}）`).join('；')}${list.length > 12 ? ' 等' : ''}` }]
     })(),
+    { level: memberCount ? 'ok' : 'info', id: 'members', msg: `成员方法名混淆：${memberCount} 个方法改为随机名（ArkGuard 保留的 @Builder 方法与系统 API 同名方法中，能证明只在本类内引用的部分；字符串里出现过、接口里声明过、可能覆写的都不改）${memberExclude.size ? `；编译验证退回 ${memberExclude.size} 个` : ''}` },
     { level: 'ok', id: 'deep', msg: `深度混淆：局部名称（参数 / 变量 / 局部函数）改名 ${totals.renamed} 个，整数常量改写 ${totals.numbers} 处，位运算表达式改写 ${totals.mba} 处，加减乘改写 ${totals.arith} 处（只改写可证明为数值的表达式）${(P.stringExclude || []).length ? `；字符串加密排除规则 ${P.stringExclude.length} 条（正则）` : ''}` },
     ...(cfiles.length ? [{ level: 'ok', id: 'native', msg: `C/C++ 原生代码（${cfiles.length} 个文件）：字符串加密 ${ctotals.strings} 处，控制流平坦化 ${ctotals.cff} 段 / ${ctotals.cffStmts} 条语句（最小 2 条语句切块），虚假控制流 ${ctotals.op} 处，位运算指令替换 ${ctotals.subst} 处（运行时 volatile 密钥对，编译器无法折回）` }] : []),
     { level: excluded ? 'warn' : 'ok', id: 'rollback', msg: `编译验证 ${attempt} 次，自动回滚 ${excluded} 处` },
