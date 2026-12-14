@@ -593,7 +593,7 @@
     "subst": true,
     "_weave": "检测因子织入：entry 模块每个文件随机挑 N 个业务函数入口插入节流检测（0 关闭）",
     "weave": 2,
-    "_deep": "深度混淆：rename = 局部参数 / 变量 / 局部函数改随机名；numbers = 整数常量改写为异或表达式；expressions = 位运算改写为等价混合布尔算术；stringExclude = 不参与字符串加密的正则（如 [\"^https://cdn\\\\.\", \"^[A-Z_]+$\"]）",
+    "_deep": "深度混淆：rename = 局部参数 / 变量 / 局部函数改随机名；numbers = 整数常量改写为异或表达式；expressions = 位运算改写为等价混合布尔算术 + 可证明为数值的加减乘改写为等价取负形式（IEEE 754 逐位精确，字符串拼接不动）；stringExclude = 不参与字符串加密的正则（如 [\"^https://cdn\\\\.\", \"^[A-Z_]+$\"]）",
     "rename": true,
     "numbers": true,
     "expressions": true,

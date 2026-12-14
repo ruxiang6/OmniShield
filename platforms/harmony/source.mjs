@@ -606,7 +606,7 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
   let result
   for (;;) {
     attempt++
-    totals = { strings: 0, cff: 0, cffStmts: 0, op: 0, renamed: 0, numbers: 0, mba: 0, rdb: 0, prefs: 0, raw: 0, woven: 0 }
+    totals = { strings: 0, cff: 0, cffStmts: 0, op: 0, renamed: 0, numbers: 0, mba: 0, arith: 0, rdb: 0, prefs: 0, raw: 0, woven: 0 }
     for (const f of files) {
       if (f.skip) {
         writeFileSync(f.path, f.src)
@@ -737,7 +737,7 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
     ...(totals.woven ? [{ level: 'ok', id: 'weave', msg: `检测因子织入：${totals.woven} 个业务函数入口插入节流的环境检测（调试 / 注入 / Root 等，3 秒内最多一次），去掉启动处的一次调用也绕不过` }] : []),
     ...(totals.prefs ? [{ level: 'ok', id: 'prefs', msg: `首选项加密：${totals.prefs} 处 getPreferences 接入，键名改为 HMAC、值用 ChaCha20 + HMAC 加密（密钥绑定签名指纹 + 构建内嵌秘密 + 每文件随机盐），旧明文值首次读取时转为密文` }] : []),
     ...(totals.rdb ? [{ level: 'ok', id: 'rdb', msg: `本地数据库加密：${totals.rdb} 处 getRdbStore 接入，新建的关系型数据库自动开启系统加密（HUKS 管理密钥）；已存在的明文库保持原样（系统不支持原地转换）` }] : []),
-    { level: 'ok', id: 'deep', msg: `深度混淆：局部名称（参数 / 变量 / 局部函数）改名 ${totals.renamed} 个，整数常量改写 ${totals.numbers} 处，位运算表达式改写 ${totals.mba} 处${(P.stringExclude || []).length ? `；字符串加密排除规则 ${P.stringExclude.length} 条（正则）` : ''}` },
+    { level: 'ok', id: 'deep', msg: `深度混淆：局部名称（参数 / 变量 / 局部函数）改名 ${totals.renamed} 个，整数常量改写 ${totals.numbers} 处，位运算表达式改写 ${totals.mba} 处，加减乘改写 ${totals.arith} 处（只改写可证明为数值的表达式）${(P.stringExclude || []).length ? `；字符串加密排除规则 ${P.stringExclude.length} 条（正则）` : ''}` },
     ...(cfiles.length ? [{ level: 'ok', id: 'native', msg: `C/C++ 原生代码（${cfiles.length} 个文件）：字符串加密 ${ctotals.strings} 处，控制流平坦化 ${ctotals.cff} 段 / ${ctotals.cffStmts} 条语句（最小 2 条语句切块），虚假控制流 ${ctotals.op} 处，位运算指令替换 ${ctotals.subst} 处（运行时 volatile 密钥对，编译器无法折回）` }] : []),
     { level: excluded ? 'warn' : 'ok', id: 'rollback', msg: `编译验证 ${attempt} 次，自动回滚 ${excluded} 处` },
     { level: 'ok', id: 'arkguard', msg: arkguard === true ? 'ArkGuard 已开启（-compact -remove-log -enable-toplevel-obfuscation）' : arkguard === 'existing' ? '工程已有 ArkGuard 配置，保持原样' : '未开启 ArkGuard' }

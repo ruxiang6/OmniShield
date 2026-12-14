@@ -478,6 +478,137 @@ function deepEdits(ts, sf, src, fns, ex, opts, stats, fnOf) {
     }
     v(sf)
   }
+  // 加减乘（A-10）：只改写两边都能证明是 number 的表达式（+ 可能是字符串拼接，类型不明一律不动）。
+  // 改写只用取负，IEEE 754 下逐位精确（含 -0 / NaN / Infinity），且保持 A 先于 B 求值：
+  //   A + B → A - (-B) | -((-A) - B)；A - B → A + (-B) | -((-A) + B)；A * B → -(A * (-B)) | -((-A) * B) | (-A) * (-B)
+  if (opts.expressions !== false && opts.arith !== false) {
+    const NUM = ts.SyntaxKind.NumberKeyword
+    const ARITH = new Set([ts.SyntaxKind.PlusToken, ts.SyntaxKind.MinusToken, ts.SyntaxKind.AsteriskToken])
+    const NUMOPS = new Set([ts.SyntaxKind.MinusToken, ts.SyntaxKind.AsteriskToken, ts.SyntaxKind.SlashToken, ts.SyntaxKind.PercentToken, ts.SyntaxKind.AsteriskAsteriskToken])
+    const isBlockScope = (a) => ts.isBlock(a) || ts.isSourceFile(a) || ts.isModuleBlock(a) || ts.isCaseClause(a) || ts.isDefaultClause(a)
+    // 名称 → 最近的声明（块作用域 / 函数参数 / for 初始化）；找不到返回 null
+    const declOf = (id) => {
+      const name = id.text
+      for (let a = id.parent; a; a = a.parent) {
+        if (isFn(a)) {
+          const p = a.parameters?.find((x) => ts.isIdentifier(x.name) && x.name.text === name)
+          if (p) return p
+        }
+        if ((ts.isForStatement(a) || ts.isForOfStatement(a) || ts.isForInStatement(a)) && a.initializer && ts.isVariableDeclarationList(a.initializer)) {
+          const d = a.initializer.declarations.find((x) => ts.isIdentifier(x.name) && x.name.text === name)
+          if (d) return ts.isForStatement(a) ? d : null // for-of / for-in 的变量类型取决于被遍历对象
+        }
+        if (ts.isCatchClause(a) && a.variableDeclaration && ts.isIdentifier(a.variableDeclaration.name) && a.variableDeclaration.name.text === name) return null
+        if (isBlockScope(a)) {
+          const list = a.statements || []
+          for (const st of list) {
+            if (ts.isVariableStatement(st)) {
+              const d = st.declarationList.declarations.find((x) => ts.isIdentifier(x.name) && x.name.text === name)
+              if (d) return d
+            }
+            if ((ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st) || ts.isEnumDeclaration(st)) && st.name?.text === name) return null
+          }
+        }
+      }
+      return null // 导入、全局对象等：类型未知
+    }
+    const declNum = (d, depth) => {
+      if (!d) return false
+      if (ts.isParameter(d)) return !d.questionToken && !d.dotDotDotToken && d.type?.kind === NUM
+      if (ts.isVariableDeclaration(d)) {
+        if (d.type) return d.type.kind === NUM
+        return !!d.initializer && isNum(d.initializer, depth + 1)
+      }
+      return false
+    }
+    // this.x：所在类 / struct 里声明为 number 的属性（非可选）
+    const thisPropNum = (pa) => {
+      const name = pa.name.text
+      for (let a = pa.parent; a; a = a.parent) {
+        if (ts.isArrowFunction(a)) continue
+        if (ts.isClassDeclaration(a) || a.kind === ts.SyntaxKind.StructDeclaration) {
+          const m = a.members.find((x) => ts.isPropertyDeclaration(x) && ts.isIdentifier(x.name) && x.name.text === name)
+          return !!m && !m.questionToken && (m.type ? m.type.kind === NUM : !!m.initializer && ts.isNumericLiteral(m.initializer))
+        }
+        if (ts.isFunctionDeclaration(a) || ts.isFunctionExpression(a)) return false // 普通函数里的 this 不是类实例
+      }
+      return false
+    }
+    const isNum = (e, depth = 0) => {
+      if (depth > 8) return false
+      if (ts.isNumericLiteral(e)) return true
+      if (ts.isParenthesizedExpression(e)) return isNum(e.expression, depth)
+      if (ts.isPrefixUnaryExpression(e)) return [ts.SyntaxKind.MinusToken, ts.SyntaxKind.PlusToken].includes(e.operator) && isNum(e.operand, depth)
+      if (ts.isBinaryExpression(e)) {
+        const k = e.operatorToken.kind
+        if (k === ts.SyntaxKind.PlusToken || NUMOPS.has(k)) return isNum(e.left, depth) && isNum(e.right, depth)
+        return false
+      }
+      if (ts.isIdentifier(e)) return declNum(declOf(e), depth)
+      if (ts.isPropertyAccessExpression(e) && e.expression.kind === ts.SyntaxKind.ThisKeyword && ts.isIdentifier(e.name)) return thisPropNum(e)
+      return false
+    }
+    // 叶子只允许无副作用、不含字符串的操作数（与位运算同一规则），保证内部只有深度混淆的细粒度编辑
+    const leafOk = (e) => ts.isIdentifier(e) || ts.isNumericLiteral(e) || (ts.isPropertyAccessExpression(e) && (e.expression.kind === ts.SyntaxKind.ThisKeyword || leafOk(e.expression))) || (ts.isParenthesizedExpression(e) && treeOk(e.expression)) || (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.MinusToken && leafOk(e.operand))
+    const treeOk = (e) => (ts.isBinaryExpression(e) && (ARITH.has(e.operatorToken.kind) || NUMOPS.has(e.operatorToken.kind)) ? treeOk(e.left) && treeOk(e.right) : leafOk(e))
+    const banned = (n) => {
+      for (let a = n.parent; a; a = a.parent) {
+        if (ts.isDecorator(a) || ts.isEnumDeclaration(a) || ts.isCaseClause(a) || ts.isTypeNode(a) || ts.isParameter(a)) return true
+        // ArkUI 的 build() 与 @Builder / @Styles 等装饰函数：组件声明语法受编译器限制，不动
+        if ((ts.isMethodDeclaration(a) || ts.isFunctionDeclaration(a)) && ((ts.getDecorators?.(a) || []).length || (a.parent?.kind === ts.SyntaxKind.StructDeclaration && a.name?.getText() === 'build'))) return true
+      }
+      return false
+    }
+    const overlaps = (s, e) => composite.some((c) => c.start < e && s < c.end)
+    const pick = (a) => a[randomBytes(1)[0] % a.length]
+    let pending = []
+    const splice = (x) => {
+      const inner = fine.filter((e) => e.start >= x.getStart() && e.end <= x.end)
+      pending.push(...inner) // 改写成功后才标记为已并入（否则这些细粒度编辑会丢失）
+      let out = ''
+      let pos = x.getStart()
+      for (const e of inner.sort((p, q) => p.start - q.start)) {
+        out += src.slice(pos, e.start) + e.text
+        pos = e.end
+      }
+      return `(${out + src.slice(pos, x.end)})`
+    }
+    let count = 0
+    // 递归生成改写文本：可改写的二元节点换形式，其余节点原样（并入细粒度编辑）
+    const gen = (e) => {
+      if (ts.isParenthesizedExpression(e)) return `(${gen(e.expression)})`
+      if (ts.isBinaryExpression(e) && ARITH.has(e.operatorToken.kind) && isNum(e.left) && isNum(e.right)) {
+        const A = gen(e.left)
+        const B = gen(e.right)
+        count++
+        const k = e.operatorToken.kind
+        if (k === ts.SyntaxKind.PlusToken) return pick([`(${A} - (-${B}))`, `(-((-${A}) - ${B}))`])
+        if (k === ts.SyntaxKind.MinusToken) return pick([`(${A} + (-${B}))`, `(-((-${A}) + ${B}))`])
+        return pick([`(-(${A} * (-${B})))`, `(-((-${A}) * ${B}))`, `((-${A}) * (-${B}))`])
+      }
+      if (ts.isBinaryExpression(e)) return `(${gen(e.left)} ${e.operatorToken.getText()} ${gen(e.right)})`
+      return splice(e)
+    }
+    const v = (n) => {
+      if (ts.isBinaryExpression(n) && ARITH.has(n.operatorToken.kind) && treeOk(n) && isNum(n.left) && isNum(n.right)) {
+        const fn = fnOf(n.getStart())
+        const off = fn && (ex.noAll.has(fn.key) || ex.noCff.has(fn.key) || ex.noCff.has(`ari:${fn.key}`))
+        if (!off && !banned(n) && !overlaps(n.getStart(), n.end) && !fine.some((e) => e.start < n.end && n.getStart() < e.end && !(e.start >= n.getStart() && e.end <= n.end))) {
+          const before = count
+          pending = []
+          const text = gen(n)
+          if (count > before) {
+            pending.forEach((e) => (e.inComposite = true))
+            composite.push({ start: n.getStart(), end: n.end, text, ari: fn?.key || '' })
+            stats.arith = (stats.arith || 0) + (count - before)
+          }
+          return
+        }
+      }
+      ts.forEachChild(n, v)
+    }
+    v(sf)
+  }
   return { fine, composite, renames }
 }
 

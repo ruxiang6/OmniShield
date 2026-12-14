@@ -192,8 +192,39 @@ async function chain(): Promise<string> {
   return `${a},${b},${all.join('+')}`;
 }
 
+// 加减乘表达式混淆（A-10）：数值运算会被改写，字符串拼接（+ 两边有字符串）必须保持原样
+class Ledger {
+  balance: number = 1000.5;
+  fee: number = 2.25;
+  tag: string = 'L';
+
+  apply(amount: number, times: number): number {
+    this.balance = this.balance - amount * times + this.fee;
+    return this.balance;
+  }
+
+  memo(n: number): string {
+    return this.tag + n + 1 + '-' + (n + 1);
+  }
+}
+
+function arith(a: number, b: number): string {
+  const c = a * b + a - b;
+  let d: number = c * 3 - -a;
+  const z = -0 * a;
+  const inf = a / 0 + b;
+  const nan = 0 / 0 + a;
+  const fp = 0.1 + 0.2 - 0.3;
+  for (let i = 0; i < 5; i++) {
+    d = d + i * i - 1;
+  }
+  return c + ',' + d + ',' + (1 / z === -Infinity) + ',' + inf + ',' + nan + ',' + fp + ',' + a + '' + b + ',' + ('' + a + b);
+}
+
 export function syncCases(): string[] {
   const out: string[] = [];
+  const lg = new Ledger();
+  out.push('arith=' + arith(3, 4) + '|' + arith(-2.5, 0.75) + '|' + lg.apply(12.5, 3) + '|' + lg.apply(-0.1, 7) + '|' + lg.memo(4));
   out.push('fib=' + fib(30));
   const add = makeAdder(100);
   out.push('closure=' + add(1) + ',' + add(1));
