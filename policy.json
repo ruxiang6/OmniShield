@@ -209,14 +209,15 @@
         "action": "report",
         "toleranceRatio": 0.25
       },
+      "_screenCapture": "protectWindows = 全部窗口开启内容保护（截图 / 录屏 / 共享画面为黑）。默认关：开启后用户自己也截不了图、发不了截图；只给确实需要的应用（如银行登录 / 交易界面）单独开",
       "screenCapture": {
         "action": "ignore",
-        "protectWindows": true
+        "protectWindows": false
       },
-      "_screenShare": "录屏 / 投屏 / 会议共享软件（BK-087）：进程名精确匹配，命中上报 D13；forceProtect = 命中时对全部窗口开启内容保护（screenCapture.protectWindows 默认已开启：录屏 / 截屏 / 共享画面为黑）",
+      "_screenShare": "录屏 / 投屏 / 会议共享软件（BK-087）：进程名精确匹配，命中只上报 D13。forceProtect = 命中时对全部窗口开启内容保护，默认关：会议软件常驻后台，开启后正常截图也会变黑",
       "screenShare": {
         "action": "report",
-        "forceProtect": true,
+        "forceProtect": false,
         "names": [
           "obs",
           "obs64",
@@ -240,8 +241,7 @@
           "screenflow",
           "kap",
           "loom",
-          "quicktime player",
-          "screencapture"
+          "quicktime player"
         ]
       }
     },
