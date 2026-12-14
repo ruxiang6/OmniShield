@@ -116,13 +116,39 @@ export function transformArkTS(src, fileName, ex, opts = {}) {
   const fns = bodies(ts, sf)
   const fnOf = (pos) => fns.filter((f) => pos > f.body.getStart() && pos < f.body.end).sort((a, b) => a.body.end - a.body.getStart() - (b.body.end - b.body.getStart()))[0]
 
-  // 1. 字符串
+  // 0. 硬编码密钥白盒化（E-05，免改源码）：识别出的密钥字面量换成 SlbKeys.s(i) / SlbKeys.b(i)，
+  //    密钥以「白盒 CTR 密文」存放在模块的 SlbKeys.ets 里，用到时才由白盒表还原（表里没有密钥）
   const table = []
   const strEdits = []
+  const keyRefs = []
+  const keyRanges = []
+  let keysUsed = false
+  if (opts.keyVault && opts.keysImport) {
+    ex.keys ??= new Set()
+    for (const k of findKeyNodes(ts, sf)) {
+      const n = k.node
+      const start = n.getStart()
+      const fn = fnOf(start)
+      if (ex.keys.has(start) || (fn && ex.noAll.has(fn.key))) continue
+      if (k.kind === 's' && !replaceable(ts, n)) continue
+      if (strEdits.some((e) => e.start < n.end && start < e.end)) continue
+      const id = opts.keyVault.add(k.kind, k.bytes, { file: fileName, line: sf.getLineAndCharacterOfPosition(start).line + 1, why: k.why })
+      strEdits.push({ start, end: n.end, text: `SlbKeys.${k.kind}(${id})` })
+      keyRefs.push({ id, off: start })
+      keyRanges.push([start, n.end])
+      keysUsed = true
+      stats.keys = (stats.keys || 0) + 1
+    }
+  }
+  const inKey = (p) => keyRanges.some(([s, e]) => p >= s && p < e)
+  opts = { ...opts, inKey }
+
+  // 1. 字符串
   if (opts.strings !== false) {
     const visit = (n) => {
       if (ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) {
         const start = n.getStart()
+        if (inKey(start)) return
         const fn = fnOf(start)
         const excluded = (opts.stringExclude || []).some((re) => re.test(n.text))
         if (!excluded && !ex.strings.has(start) && !(fn && ex.noAll.has(fn.key)) && replaceable(ts, n)) {
@@ -309,6 +335,7 @@ export function transformArkTS(src, fileName, ex, opts = {}) {
   }
   if (table.length || stats.op || rdbUsed) step(injectHelper(ts, code, fileName, tag, table, rdbUsed))
   if (woven && !/import\s*\{[^}]*\bSlbGuard\b/.test(src)) step(`import { SlbGuard } from '${opts.guardImport}';\n` + code)
+  if (keysUsed) step(`import { SlbKeys } from '${opts.keysImport}';\n` + code)
   if (prefsUsed || rawUsed) {
     const names = [prefsUsed ? 'SlbPrefs' : '', rawUsed ? 'SlbRaw' : ''].filter(Boolean).join(', ')
     step(`import { ${names} } from '${opts.prefsImport || opts.rawImport}';\n` + code)
@@ -318,7 +345,7 @@ export function transformArkTS(src, fileName, ex, opts = {}) {
     const nm = f.node.name ? f.node.name.getText() : ''
     if (nm && !(nm in funcs)) funcs[nm] = sf.getLineAndCharacterOfPosition(f.node.getStart()).line + 1
   }
-  return { code, table, stats, tag, lines: lineMap(src, code, anchors), renames: deep.renames, funcs }
+  return { code, table, stats, tag, lines: lineMap(src, code, anchors), renames: deep.renames, funcs, keyRefs }
 }
 
 /**
@@ -437,7 +464,7 @@ function deepEdits(ts, sf, src, fns, ex, opts, stats, fnOf) {
       if (ts.isNumericLiteral(n) && /^(0x[0-9a-f]+|\d+)$/i.test(n.getText())) {
         const val = Number(n.getText())
         const fn = fnOf(n.getStart())
-        if (val >= 2 && val < 0x7fffffff && constOk(n) && !(fn && (ex.noAll.has(fn.key) || ex.noCff.has(`num:${fn.key}`))) && !taken(n.getStart(), n.end)) {
+        if (val >= 2 && val < 0x7fffffff && constOk(n) && !(opts.inKey && opts.inKey(n.getStart())) && !(fn && (ex.noAll.has(fn.key) || ex.noCff.has(`num:${fn.key}`))) && !taken(n.getStart(), n.end)) {
           const b = randomBytes(3).readUIntBE(0, 3) | 1
           fine.push({ start: n.getStart(), end: n.end, text: `(${(val ^ b) >>> 0} ^ ${b})`, num: fn?.key || '' })
           stats.numbers++
@@ -755,6 +782,95 @@ ${rdb ? `  static rdb(ctx: slbCm${tag}.Context, cfg: slbRs${tag}.StoreConfig): s
   for (const s of sf.statements) if (ts.isImportDeclaration(s) || ts.isImportEqualsDeclaration(s)) at = s.end
   const imports = rdb ? `import slbFs${tag} from '@ohos.file.fs';\nimport slbRs${tag} from '@ohos.data.relationalStore';\nimport slbCm${tag} from '@ohos.app.ability.common';\n` : ''
   return imports + code.slice(0, at) + '\n' + helper + code.slice(at)
+}
+
+/**
+ * 找硬编码密钥（E-05）。两类来源：
+ *   1. 汇点：cryptoFramework 的 convertKey / convertKeySync（对称 / 非对称密钥数据）、HUKS 的 importKeyItem / importWrappedKeyItem（inData）
+ *      传进去的数据沿 { data: X }、函数调用参数、本文件的常量 / 类属性回溯，找到字符串字面量或 new Uint8Array([常量…])
+ *   2. 命名：名字含 key / secret / salt / token 的常量或属性，值看起来像密钥材料（16 字节以上、无空白、十六进制 / Base64 / 高熵）
+ * 返回 [{ node, kind: 's' 字符串 | 'b' 字节数组, bytes: Buffer, why }]
+ */
+export function findKeyNodes(ts, sf) {
+  const out = new Map()
+  const SINKS = new Set(['convertKey', 'convertKeySync', 'importKeyItem', 'importWrappedKeyItem'])
+  const add = (node, kind, bytes, why) => {
+    if (!out.has(node.getStart())) out.set(node.getStart(), { node, kind, bytes, why })
+  }
+  const bytesOf = (n) => {
+    if (!ts.isNewExpression(n) || n.expression.getText() !== 'Uint8Array' || n.arguments?.length !== 1 || !ts.isArrayLiteralExpression(n.arguments[0])) return null
+    const els = n.arguments[0].elements
+    if (els.length < 8 || els.length > 512) return null
+    const v = []
+    for (const e of els) {
+      if (!ts.isNumericLiteral(e)) return null
+      const x = Number(e.text)
+      if (!Number.isInteger(x) || x < 0 || x > 255) return null
+      v.push(x)
+    }
+    return Buffer.from(v)
+  }
+  // 同文件内按名字找常量 / 类属性的初始值
+  const decls = new Map()
+  const collect = (n) => {
+    if ((ts.isVariableDeclaration(n) || ts.isPropertyDeclaration(n)) && n.initializer && n.name && ts.isIdentifier(n.name) && !decls.has(n.name.text)) decls.set(n.name.text, n.initializer)
+    ts.forEachChild(n, collect)
+  }
+  collect(sf)
+  const trace = (n, why, depth = 0) => {
+    if (!n || depth > 4) return
+    if (ts.isParenthesizedExpression(n) || ts.isAsExpression(n) || ts.isNonNullExpression?.(n)) return trace(n.expression, why, depth)
+    if (ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) {
+      if (n.text.length >= 8) add(n, 's', Buffer.from(n.text, 'utf8'), why)
+      return
+    }
+    const b = bytesOf(n)
+    if (b) return add(n, 'b', b, why)
+    if (ts.isObjectLiteralExpression(n)) {
+      for (const p of n.properties) if (ts.isPropertyAssignment(p) && /^(data|inData)$/.test(p.name.getText())) trace(p.initializer, why, depth + 1)
+      return
+    }
+    if (ts.isCallExpression(n) || ts.isNewExpression(n)) {
+      if (n.arguments?.length) trace(n.arguments[0], why, depth + 1)
+      return
+    }
+    if (ts.isPropertyAccessExpression(n)) {
+      // x.buffer / this.KEY / Cls.KEY
+      if (decls.has(n.name.text) && (n.expression.kind === ts.SyntaxKind.ThisKeyword || ts.isIdentifier(n.expression))) return trace(decls.get(n.name.text), why, depth + 1)
+      return trace(n.expression, why, depth + 1)
+    }
+    if (ts.isIdentifier(n) && decls.has(n.text)) return trace(decls.get(n.text), why, depth + 1)
+  }
+  const visit = (n) => {
+    if (ts.isCallExpression(n)) {
+      const callee = n.expression
+      const name = ts.isPropertyAccessExpression(callee) ? callee.name.text : ts.isIdentifier(callee) ? callee.text : ''
+      if (SINKS.has(name)) for (const a of n.arguments) trace(a, name)
+    }
+    ts.forEachChild(n, visit)
+  }
+  visit(sf)
+  // 命名规则
+  const KEYNAME = /(^|[_a-z0-9])(key|secret|salt|token)($|[_A-Z0-9])|^(KEY|SECRET|SALT|TOKEN)($|_)|_(KEY|SECRET|SALT|TOKEN)($|_)|(Key|Secret|Salt|Token)$/
+  const entropy = (s) => {
+    const c = {}
+    for (const ch of s) c[ch] = (c[ch] || 0) + 1
+    return -Object.values(c).reduce((a, k) => a + (k / s.length) * Math.log2(k / s.length), 0)
+  }
+  const looksKey = (s) =>
+    s.length >= 16 && s.length <= 256 && !/\s/.test(s) && !/^(https?|wss?|file|internal|resource):/i.test(s) && !/^[a-z_.]+$/.test(s) &&
+    (/^[0-9a-fA-F]{32,}$/.test(s) || (/^[A-Za-z0-9+/=_-]+$/.test(s) && /\d/.test(s) && /[A-Za-z]/.test(s) && entropy(s) >= 3.3))
+  const named = (n) => {
+    if ((ts.isVariableDeclaration(n) || ts.isPropertyDeclaration(n)) && n.initializer && n.name && ts.isIdentifier(n.name) && KEYNAME.test(n.name.text)) {
+      const init = n.initializer
+      if ((ts.isStringLiteral(init) || ts.isNoSubstitutionTemplateLiteral(init)) && looksKey(init.text)) add(init, 's', Buffer.from(init.text, 'utf8'), `name:${n.name.text}`)
+      const b = bytesOf(init)
+      if (b && [16, 24, 32, 48, 64].includes(b.length)) add(init, 'b', b, `name:${n.name.text}`)
+    }
+    ts.forEachChild(n, named)
+  }
+  named(sf)
+  return [...out.values()].sort((a, b) => a.node.getStart() - b.node.getStart())
 }
 
 export function functionAt(src, fileName, offset) {

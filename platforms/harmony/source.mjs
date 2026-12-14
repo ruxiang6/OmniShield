@@ -15,6 +15,7 @@ import { lex as cLex } from '../../core/c-obfuscate/lex.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 import { harmonyGuard } from './guard.mjs'
+import { generate as wbGenerate } from '../../core/kits/whitebox/whitebox.mjs'
 import { unzipTo } from '../../core/cli.mjs'
 
 const DEVECO = process.env.DEVECO_HOME || '/Applications/DevEco-Studio.app/Contents'
@@ -600,20 +601,61 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
   log.ok(`ArkTS 源文件 ${files.length} 个（oh_modules / 测试目录已跳过）${cfiles.length ? `；C/C++ 原生源文件 ${cfiles.length} 个` : ''}` + (guardRel ? `；运行时防护注入 ${guardRel}` : ''))
   const samples = [...new Set(files.flatMap((f) => [...f.src.matchAll(/'([^'\\\n$]{8,40})'/g)].map((m) => m[1])).filter((s) => !/^[@.\/]|^(app|sys)\.|\.(png|jpg|json|ets)$/.test(s) && !/^\s|\s\+\s|\s$/.test(s)))].slice(0, 200)
 
+  // 硬编码密钥白盒化（E-05）：每个模块一个密钥库（HAR / HSP 不能跨模块相对引用），每次加固随机白盒密钥
+  const vaults = new Map()
+  if (P.keyProtect !== false) {
+    for (const f of files) {
+      const i = f.path.indexOf('/src/main/ets/')
+      if (i < 0 || /\/slbshield\//.test(f.path)) continue
+      const modRoot = f.path.slice(0, i)
+      if (!vaults.has(modRoot)) {
+        const v = { dir: join(modRoot, 'src', 'main', 'ets', 'slbshield'), wbKey: rand(16), entries: [], index: new Map(), where: new Map() }
+        v.add = (kind, bytes, meta) => {
+          const k = kind + ':' + bytes.toString('hex')
+          if (!v.index.has(k)) {
+            v.index.set(k, v.entries.length)
+            v.entries.push({ kind, bytes, nonce: rand(12) })
+          }
+          const id = v.index.get(k)
+          v.where.set(`${meta.file}:${meta.line}`, { id, kind, len: bytes.length, why: meta.why, file: meta.file, line: meta.line })
+          return id
+        }
+        vaults.set(modRoot, v)
+      }
+      f.vault = vaults.get(modRoot)
+      const r = relative(dirname(f.path), join(f.vault.dir, 'SlbKeys')).replace(/\\/g, '/')
+      f.keysImport = r.startsWith('.') ? r : './' + r
+    }
+  }
+  const writeVaults = () => {
+    for (const v of vaults.values()) {
+      if (!v.entries.length) continue
+      mkdirSync(v.dir, { recursive: true })
+      if (!v.tables) v.tables = wbGenerate(v.wbKey).toString('base64')
+      const blobs = v.entries.map((e) => {
+        const c = createCipheriv('aes-128-ctr', v.wbKey, Buffer.concat([e.nonce, Buffer.alloc(4)]))
+        return `'${e.nonce.toString('hex')}:${Buffer.concat([c.update(e.bytes), c.final()]).toString('hex')}'`
+      })
+      writeFileSync(join(v.dir, 'SlbWb.ets'), readFileSync(join(HERE, '..', '..', 'core', 'kits', 'whitebox', 'runtime', 'WhiteBox.ets'), 'utf8'))
+      writeFileSync(join(v.dir, 'SlbKeys.ets'), slbKeysModule(v.tables, blobs))
+    }
+  }
+
   let attempt = 0
   let ctotals = { strings: 0, cff: 0, cffStmts: 0, op: 0, subst: 0 }
   let totals
   let result
   for (;;) {
     attempt++
-    totals = { strings: 0, cff: 0, cffStmts: 0, op: 0, renamed: 0, numbers: 0, mba: 0, arith: 0, rdb: 0, prefs: 0, raw: 0, woven: 0 }
+    totals = { strings: 0, cff: 0, cffStmts: 0, op: 0, renamed: 0, numbers: 0, mba: 0, arith: 0, keys: 0, rdb: 0, prefs: 0, raw: 0, woven: 0 }
     for (const f of files) {
       if (f.skip) {
         writeFileSync(f.path, f.src)
         continue
       }
-      const r = transformArkTS(f.src, f.path, f.ex, { strings: P.strings !== false, cff: P.cff !== false, op: P.opaque !== false, rename: P.rename !== false, numbers: P.numbers !== false, expressions: P.expressions !== false, stringExclude: (P.stringExclude || []).map((x) => new RegExp(x)), rdbEncrypt: P.rdbEncrypt !== false, prefsImport: f.prefsImport, rawImport: f.rawImport, guardImport: f.guardImport, weave: P.weave ?? 2 })
+      const r = transformArkTS(f.src, f.path, f.ex, { strings: P.strings !== false, cff: P.cff !== false, op: P.opaque !== false, rename: P.rename !== false, numbers: P.numbers !== false, expressions: P.expressions !== false, stringExclude: (P.stringExclude || []).map((x) => new RegExp(x)), rdbEncrypt: P.rdbEncrypt !== false, prefsImport: f.prefsImport, rawImport: f.rawImport, guardImport: f.guardImport, weave: P.weave ?? 2, keyVault: f.vault || null, keysImport: f.keysImport })
       f.table = r.table
+      f.keyRefs = r.keyRefs || []
       f.lines = r.lines
       f.renames = r.renames
       f.funcs = r.funcs
@@ -633,6 +675,7 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
       writeFileSync(f.path, r.code)
       for (const k of Object.keys(ctotals)) ctotals[k] += r.stats[k]
     }
+    writeVaults()
     if (opts.verify === false) break
     log.info(`第 ${attempt} 次编译验证…（ArkTS 字符串 ${totals.strings} 处，平坦化 ${totals.cff} 段 / ${totals.cffStmts} 条语句，虚假控制流 ${totals.op} 处${cfiles.length ? `；C/C++ 字符串 ${ctotals.strings} 处，平坦化 ${ctotals.cff} 段，虚假控制流 ${ctotals.op} 处，指令替换 ${ctotals.subst} 处` : ''}）`)
     result = buildAll(outDir)
@@ -668,6 +711,16 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
       if (!f) continue
       const code = readFileSync(f.path, 'utf8')
       const line = code.split('\n')[e.line - 1] || ''
+      const krefs = [...line.matchAll(/SlbKeys\.[sb]\((\d+)\)/g)].map((m) => +m[1])
+      if (krefs.length && f.keyRefs?.length) {
+        const hitK = f.keyRefs.filter((k) => krefs.includes(k.id))
+        if (hitK.length) {
+          f.ex.keys ??= new Set()
+          hitK.forEach((k) => f.ex.keys.add(k.off))
+          learned++
+          continue
+        }
+      }
       const refs = [...line.matchAll(/SLB_[0-9a-f]+\.s\((\d+)\)/g)].map((m) => ({ i: +m[1], col: m.index + 1, end: m.index + m[0].length + 1 }))
       if (refs.length && f.table) {
         // 只退回出错列上（或其后最近）的那一个字面量；定位不到再退回整行
@@ -737,6 +790,11 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
     ...(totals.woven ? [{ level: 'ok', id: 'weave', msg: `检测因子织入：${totals.woven} 个业务函数入口插入节流的环境检测（调试 / 注入 / Root 等，3 秒内最多一次），去掉启动处的一次调用也绕不过` }] : []),
     ...(totals.prefs ? [{ level: 'ok', id: 'prefs', msg: `首选项加密：${totals.prefs} 处 getPreferences 接入，键名改为 HMAC、值用 ChaCha20 + HMAC 加密（密钥绑定签名指纹 + 构建内嵌秘密 + 每文件随机盐），旧明文值首次读取时转为密文` }] : []),
     ...(totals.rdb ? [{ level: 'ok', id: 'rdb', msg: `本地数据库加密：${totals.rdb} 处 getRdbStore 接入，新建的关系型数据库自动开启系统加密（HUKS 管理密钥）；已存在的明文库保持原样（系统不支持原地转换）` }] : []),
+    ...(() => {
+      const list = [...vaults.values()].flatMap((v) => [...v.where.values()].filter((w) => v.entries[w.id]))
+      if (!list.length) return [{ level: 'info', id: 'keys', msg: '硬编码密钥：未发现（检查 convertKey / importKeyItem 的密钥数据，以及名字含 key / secret / salt / token、值像密钥的常量）' }]
+      return [{ level: 'ok', id: 'keys', msg: `硬编码密钥白盒化（E-05，免改源码）：${list.length} 处改为白盒保护存放、用到时才还原（表里没有密钥，每次加固随机）：${list.slice(0, 12).map((w) => `${relative(outDir, w.file)}:${w.line}（${w.kind === 'b' ? '字节' : '字符串'} ${w.len} 字节，${w.why.startsWith('name:') ? '命名 ' + w.why.slice(5) : '传入 ' + w.why}）`).join('；')}${list.length > 12 ? ' 等' : ''}` }]
+    })(),
     { level: 'ok', id: 'deep', msg: `深度混淆：局部名称（参数 / 变量 / 局部函数）改名 ${totals.renamed} 个，整数常量改写 ${totals.numbers} 处，位运算表达式改写 ${totals.mba} 处，加减乘改写 ${totals.arith} 处（只改写可证明为数值的表达式）${(P.stringExclude || []).length ? `；字符串加密排除规则 ${P.stringExclude.length} 条（正则）` : ''}` },
     ...(cfiles.length ? [{ level: 'ok', id: 'native', msg: `C/C++ 原生代码（${cfiles.length} 个文件）：字符串加密 ${ctotals.strings} 处，控制流平坦化 ${ctotals.cff} 段 / ${ctotals.cffStmts} 条语句（最小 2 条语句切块），虚假控制流 ${ctotals.op} 处，位运算指令替换 ${ctotals.subst} 处（运行时 volatile 密钥对，编译器无法折回）` }] : []),
     { level: excluded ? 'warn' : 'ok', id: 'rollback', msg: `编译验证 ${attempt} 次，自动回滚 ${excluded} 处` },
@@ -771,4 +829,66 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
   }
   log.info(`报告：${writeReport({ kind: 'harmony-source', version: SHIELD_VERSION, buildId, createdAt: rec.createdAt, target: basename(input), ok: true, errors: 0, warns: findings.filter((x) => x.level === 'warn').length, ms: Date.now() - t0, findings })}`)
   return { rec, result, outDir }
+}
+
+/** 模块的密钥库：白盒表（Base64）+ 各密钥的白盒 CTR 密文；用到时才还原，不缓存明文 */
+function slbKeysModule(tablesB64, blobs) {
+  return `// SLB-Shield 硬编码密钥白盒化（自动生成，每次加固不同）：表里没有密钥，密钥以白盒 CTR 密文存放，用到时才还原
+import util from '@ohos.util';
+import { WhiteBox } from './SlbWb';
+
+const T: string = '${tablesB64}';
+const E: string[] = [${blobs.join(', ')}];
+let wb: WhiteBox | null = null;
+
+function hex(s: string): Uint8Array {
+  const out = new Uint8Array(s.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(s.substring(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function raw(i: number): Uint8Array {
+  if (wb === null) {
+    wb = new WhiteBox(new util.Base64Helper().decodeSync(T));
+  }
+  const p: string[] = E[i].split(':');
+  return wb.ctr(hex(p[0]), hex(p[1]));
+}
+
+function utf8(b: Uint8Array): string {
+  let s = '';
+  let i = 0;
+  while (i < b.length) {
+    const c = b[i++];
+    let cp = c;
+    if (c >= 0xf0) {
+      cp = ((c & 7) << 18) | ((b[i] & 63) << 12) | ((b[i + 1] & 63) << 6) | (b[i + 2] & 63);
+      i += 3;
+    } else if (c >= 0xe0) {
+      cp = ((c & 15) << 12) | ((b[i] & 63) << 6) | (b[i + 1] & 63);
+      i += 2;
+    } else if (c >= 0xc0) {
+      cp = ((c & 31) << 6) | (b[i] & 63);
+      i += 1;
+    }
+    s += String.fromCodePoint(cp);
+  }
+  b.fill(0);
+  return s;
+}
+
+export class SlbKeys {
+  /** 字节数组密钥（每次返回新数组，调用方用完可自行 fill(0)） */
+  static b(i: number): Uint8Array {
+    return raw(i);
+  }
+
+  /** 字符串密钥 */
+  static s(i: number): string {
+    return utf8(raw(i));
+  }
+}
+`
 }

@@ -77,7 +77,10 @@ for (const api of apis) {
     row.items = a ? a.length : 0
     row.diff = a && c ? a.filter((x, i) => x !== c[i] && !/^diskcheck=/.test(x)).length : -1
     row.disk = c ? (c.find((x) => x.startsWith('diskcheck=')) || '') : ''
-    rmSync(out, { recursive: true, force: true })
+    // 调试：MX_SHOW=正则 打印原版 / 加固版的指定项；MX_KEEP=1 保留加固产物（便于检查包内是否残留明文）
+    if (process.env.MX_SHOW && a && c) for (const [t, l] of [['原版', a], ['加固', c]]) for (const x of l.filter((y) => new RegExp(process.env.MX_SHOW).test(y))) console.log(`  ${t} ${x}`)
+    if (process.env.MX_KEEP) console.log(`  保留加固产物 ${out}`)
+    else rmSync(out, { recursive: true, force: true })
   }
   rmSync(W, { recursive: true, force: true })
   row.sec = Math.round((Date.now() - t0) / 1000)

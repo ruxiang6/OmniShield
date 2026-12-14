@@ -1,3 +1,5 @@
+import cryptoFramework from '@ohos.security.cryptoFramework';
+import util from '@ohos.util';
 // 加固正确性自检用例：覆盖常见 ArkTS 语言特性，返回每项结果，加固前后必须完全一致
 export enum Level {
   LOW = 1,
@@ -276,8 +278,41 @@ export function syncCases(): string[] {
   return out;
 }
 
+// 硬编码密钥（E-05）：加固后密钥改为白盒保护存放，密文 / MAC 必须与原版逐字节一致
+const AES_KEY: string = 'SLBk3y-Te5t-2026';
+const MAC_KEY = new Uint8Array([0x5a, 0x11, 0x92, 0x3c, 0x7e, 0x01, 0xff, 0x40, 0x23, 0x88, 0x9d, 0x6b, 0x10, 0xc4, 0x57, 0xe2]);
+
+function toHex(b: Uint8Array): string {
+  let s = '';
+  for (let i = 0; i < b.length; i++) {
+    s += (b[i] < 16 ? '0' : '') + b[i].toString(16);
+  }
+  return s;
+}
+
+async function keyCases(): Promise<string> {
+  const enc = new util.TextEncoder();
+  const gen = cryptoFramework.createSymKeyGenerator('AES128');
+  const key = await gen.convertKey({ data: enc.encodeInto(AES_KEY) });
+  const cipher = cryptoFramework.createCipher('AES128|ECB|PKCS7');
+  await cipher.init(cryptoFramework.CryptoMode.ENCRYPT_MODE, key, null);
+  const ct = await cipher.doFinal({ data: enc.encodeInto('转账 100.00 元 to 6222') });
+  const mgen = cryptoFramework.createSymKeyGenerator('HMAC');
+  const mkey = await mgen.convertKey({ data: MAC_KEY });
+  const mac = cryptoFramework.createMac('SHA256');
+  await mac.init(mkey);
+  await mac.update({ data: enc.encodeInto('ORD-7|9999') });
+  const tag = await mac.doFinal();
+  return toHex(ct.data) + '/' + toHex(tag.data).substring(0, 32);
+}
+
 export async function asyncCases(): Promise<string[]> {
   const out: string[] = [];
+  try {
+    out.push('keys=' + await keyCases());
+  } catch (e) {
+    out.push('keys=ERR ' + (e as Error).message);
+  }
   out.push('async=' + await chain());
   try {
     await Promise.reject<number>(new Error('rej'));
