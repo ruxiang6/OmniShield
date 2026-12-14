@@ -44,6 +44,7 @@ import util from '@ohos.util';
 import notificationManager from '@ohos.notificationManager';
 import systemDateTime from '@ohos.systemDateTime';
 import pasteboard from '@ohos.pasteboard';
+import socket from '@ohos.net.socket';
 import sensor from '@ohos.sensor';
 import camera from '@ohos.multimedia.camera';
 import batteryInfo from '@ohos.batteryInfo';
@@ -728,12 +729,53 @@ export class SlbGuard {
     }
   }
 
+  /** /proc 下的文件大小报告为 0，readTextSync 会读出空串：按块读到文件结束（内容是 ASCII） */
   private static read(path: string): string {
+    let fd: number = -1;
+    let out: string = '';
     try {
-      return fs.readTextSync(path);
+      fd = fs.openSync(path, fs.OpenMode.READ_ONLY).fd;
+      const buf: ArrayBuffer = new ArrayBuffer(16384);
+      for (let i: number = 0; i < 1024; i++) {
+        const n: number = fs.readSync(fd, buf);
+        if (n <= 0) {
+          break;
+        }
+        const u: Uint8Array = new Uint8Array(buf, 0, n);
+        for (let k: number = 0; k < n; k += 2048) {
+          out += String.fromCharCode(...Array.from(u.subarray(k, Math.min(n, k + 2048))));
+        }
+      }
     } catch (e) {
-      return '';
+      return out;
+    } finally {
+      if (fd >= 0) {
+        try {
+          fs.closeSync(fd);
+        } catch (e2) {
+        }
+      }
     }
+    return out;
+  }
+
+  private static probing: boolean = false;
+
+  /** 本机端口有服务在监听（能连上）即命中；异步，不阻塞检测 */
+  private static portProbe(port: number): void {
+    if (SlbGuard.probing) {
+      return;
+    }
+    SlbGuard.probing = true;
+    const sk: socket.TCPSocket = socket.constructTCPSocketInstance();
+    sk.connect({ address: { address: '127.0.0.1', port: port, family: 1 }, timeout: 800 }).then(() => {
+      SlbGuard.hit(1, 'port:' + port);
+      sk.close();
+      SlbGuard.probing = false;
+    }).catch(() => {
+      sk.close().catch(() => {});
+      SlbGuard.probing = false;
+    });
   }
 
   private static exists(path: string): boolean {
@@ -760,11 +802,33 @@ export class SlbGuard {
     SlbGuard.tracer();
     const maps: string = SlbGuard.read('/proc/self/maps').toLowerCase();
     const libs: string[] = ['frida', 'gum-js', 'gadget', 'xposed', 'substrate', 'libinject', 'hook', 'lspd', 'lsposed', 'riru', 'zygisk', 'dobby', 'sandhook', 'linjector'].concat(SlbGuard.sigs.inject !== undefined ? SlbGuard.sigs.inject : []);
-    for (let k: number = 0; k < libs.length; k++) {
-      if (maps.indexOf(libs[k]) >= 0) {
-        SlbGuard.hit(1, libs[k]);
-        break;
+    // 只看可能被放进来的映射文件（/data、memfd、/tmp、存储目录）的文件名；系统分区与参数区（如 hook_param 安全标签）不参与，避免误报
+    const seen: Set<string> = new Set<string>();
+    const lines: string[] = maps.split('\\n');
+    let found: string = '';
+    for (let n: number = 0; n < lines.length && found.length === 0; n++) {
+      const sp: number = lines[n].indexOf('/');
+      if (sp < 0) {
+        continue;
       }
+      const path: string = lines[n].substring(sp).trim();
+      if (seen.has(path)) {
+        continue;
+      }
+      seen.add(path);
+      if (!(path.startsWith('/data/') || path.startsWith('/memfd:') || path.startsWith('/tmp') || path.indexOf('/storage/') >= 0)) {
+        continue;
+      }
+      const base: string = path.substring(path.lastIndexOf('/') + 1);
+      for (let k: number = 0; k < libs.length; k++) {
+        if (base.indexOf(libs[k]) >= 0) {
+          found = libs[k] + ':' + base;
+          break;
+        }
+      }
+    }
+    if (found.length > 0) {
+      SlbGuard.hit(1, found);
     }
     // Frida 线程名（注入后会在本进程里起 gum-js-loop / gmain 等线程）
     try {
@@ -778,11 +842,8 @@ export class SlbGuard {
       }
     } catch (e) {
     }
-    // Frida 默认端口 27042（0x69A2）处于监听状态
-    const tcp: string = (SlbGuard.read('/proc/net/tcp') + SlbGuard.read('/proc/net/tcp6')).toUpperCase();
-    if (tcp.indexOf(':69A2 00000000:0000 0A') >= 0 || tcp.indexOf(':69A2 00000000000000000000000000000000:0000 0A') >= 0) {
-      SlbGuard.hit(1, 'port:27042');
-    }
+    // Frida 默认端口 27042 处于监听状态：应用读不了 /proc/net/tcp（无权限），改为尝试连接本机端口
+    SlbGuard.portProbe(27042);
     const su: string[] = ['/system/bin/su', '/system/xbin/su', '/vendor/bin/su', '/sbin/su', '/data/local/tmp/su', '/system/xbin/daemonsu', '/data/adb/magisk', '/data/adb/ksu', '/data/adb/ap', '/data/adb/modules', '/system/app/Superuser', '/data/local/tmp/frida-server'].concat(SlbGuard.sigs.rootfiles !== undefined ? SlbGuard.sigs.rootfiles : []);
     for (let k: number = 0; k < su.length; k++) {
       if (SlbGuard.exists(su[k])) {
