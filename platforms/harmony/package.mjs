@@ -8,6 +8,7 @@ import { basename, dirname, join, resolve } from 'path'
 import { log } from '../../core/util.mjs'
 import { writeReport } from '../../core/report.mjs'
 import { unzipTo } from '../../core/cli.mjs'
+import { privacyScan } from './compliance.mjs'
 
 const SENSITIVE_PERMS = ['ohos.permission.LOCATION', 'ohos.permission.APPROXIMATELY_LOCATION', 'ohos.permission.LOCATION_IN_BACKGROUND', 'ohos.permission.CAMERA', 'ohos.permission.MICROPHONE', 'ohos.permission.READ_CONTACTS', 'ohos.permission.WRITE_CONTACTS', 'ohos.permission.READ_CALENDAR', 'ohos.permission.READ_MESSAGES', 'ohos.permission.READ_CALL_LOG', 'ohos.permission.READ_IMAGEVIDEO', 'ohos.permission.READ_MEDIA', 'ohos.permission.WRITE_MEDIA', 'ohos.permission.ACCESS_BLUETOOTH', 'ohos.permission.READ_HEALTH_DATA', 'ohos.permission.APP_TRACKING_CONSENT', 'ohos.permission.GET_INSTALLED_BUNDLE_LIST']
 
@@ -56,6 +57,7 @@ function inspectHap(file, policy, work, add) {
   const { disasm } = deveco()
   const abcs = walk(dir).filter((f) => f.endsWith('.abc'))
   const secretRe = (policy.scan?.secretPatterns || []).map((p) => new RegExp(p))
+  const abcTexts = []
   for (const abc of abcs) {
     const rel = abc.slice(dir.length + 1)
     if (!disasm) {
@@ -69,6 +71,7 @@ function inspectHap(file, policy, work, add) {
       continue
     }
     const t = readFileSync(txt, 'utf8')
+    abcTexts.push(t)
     const strings = [...t.matchAll(/lda\.str "((?:[^"\\]|\\.)*)"/g)].map((x) => x[1])
     const uniq = [...new Set(strings)]
     const urls = uniq.filter((s) => /^https?:\/\/[^\s]{6,}/.test(s))
@@ -93,9 +96,37 @@ function inspectHap(file, policy, work, add) {
     const sec = (policy.scan?.secretPatterns || []).some((p) => new RegExp(p).test(s)) || /(password|secret|api[_-]?key)\s*["':=]+\s*["']?[^\s"']{6,}/i.test(s)
     if (hit.length || sec) add('warn', 'rawfile', `${name}/${f.slice(dir.length + 1)}：资源文件里有${hit.length ? ` 明文 HTTP 地址 ${hit.length} 个` : ''}${sec ? ' 疑似密钥 / 口令' : ''}`)
   }
+  // 隐私合规（权限理由 / 超范围申请 / 个人信息接口与启动即调用 / 第三方 SDK / 明文流量 / 隐私政策）
+  if (policy.privacy !== false) {
+    const res = (existsSync(join(dir, 'resources')) ? walk(join(dir, 'resources')) : []).filter((x) => /\.json$/i.test(x) && statSync(x).size < 1 << 20).map((x) => ({ path: x.slice(dir.length + 1), text: readFileSync(x, 'utf8') }))
+    const soNames = walk(dir).filter((f) => f.endsWith('.so')).map((f) => basename(f))
+    for (const x of privacyScan({ name, module: m, abcTexts, resources: res, soNames })) add(x.level, x.id, x.msg)
+  }
   // 原生库（无源码 SO）检测
   for (const so of walk(dir).filter((f) => f.endsWith('.so'))) for (const x of inspectSo(so, policy)) add(x.level, x.id, `${name}/${so.slice(dir.length + 1)}：${x.msg}`)
   return { app, mod }
+}
+
+/** 单个 HAP 的隐私合规检测（源码模式加固完成后对产物调用）：返回 [{ level, id, msg }] */
+export function privacyOfHap(file, policy = {}) {
+  const work = mkdtempSync(join(tmpdir(), 'shield-priv-'))
+  try {
+    unzipTo(file, work)
+    const mj = join(work, 'module.json')
+    if (!existsSync(mj)) return []
+    const { disasm } = deveco()
+    if (!disasm) return [{ level: 'warn', id: 'privacy', msg: '本机没有 DevEco SDK 的 ark_disasm，跳过隐私合规检测' }]
+    const abcTexts = []
+    for (const abc of walk(work).filter((f) => f.endsWith('.abc'))) {
+      const txt = `${abc}.txt`
+      spawnSync(disasm, [abc, txt], { encoding: 'utf8' })
+      if (existsSync(txt)) abcTexts.push(readFileSync(txt, 'utf8'))
+    }
+    const res = (existsSync(join(work, 'resources')) ? walk(join(work, 'resources')) : []).filter((x) => /\.json$/i.test(x) && statSync(x).size < 1 << 20).map((x) => ({ path: x.slice(work.length + 1), text: readFileSync(x, 'utf8') }))
+    return privacyScan({ name: basename(file), module: JSON.parse(readFileSync(mj, 'utf8')), abcTexts, resources: res, soNames: walk(work).filter((f) => f.endsWith('.so')).map((f) => basename(f)) })
+  } finally {
+    rmSync(work, { recursive: true, force: true })
+  }
 }
 
 const READELF = () =>

@@ -19,6 +19,7 @@ import { generate as wbGenerate } from '../../core/kits/whitebox/whitebox.mjs'
 import { memberRename, applyEdits } from './members.mjs'
 import { typeInfo } from './types.mjs'
 import { napiProtect } from './napi.mjs'
+import { privacyOfHap } from './package.mjs'
 import { unzipTo } from '../../core/cli.mjs'
 
 const DEVECO = process.env.DEVECO_HOME || '/Applications/DevEco-Studio.app/Contents'
@@ -907,6 +908,8 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
   if (result?.haps?.length) {
     const c = abcCheck(result.haps[0], samples)
     findings.push({ level: c.hits.length ? 'warn' : 'ok', id: 'abc', msg: `产物复检：${c.abcFiles} 个 .abc 中抽查 ${c.checked} 段原文，${c.hits.length ? `仍能找到 ${c.hits.length} 段（多为必须保留字面量的位置）：${c.hits.slice(0, 5).join(' / ')}` : '均未出现'}` })
+    // 隐私合规（权限理由 / 超范围申请 / 个人信息接口与启动即调用 / 第三方 SDK / 明文流量）：加固不改变业务行为，结论供上架与合规评估参考
+    if (P.privacy !== false) for (const h of result.haps) for (const x of privacyOfHap(h, P)) findings.push({ level: x.level === 'ok' ? 'ok' : 'warn', id: x.id, msg: `合规：${x.msg}` })
   }
   for (const x of findings) log[x.level === 'warn' ? 'warn' : 'ok'](x.msg)
   const rec = { buildId, platform: 'harmony-source', createdAt: new Date().toISOString(), app: { name: basename(input) }, output: outDir, totals, expect: P.fingerprint ? { fingerprint: P.fingerprint } : {}, secrets: {}, platforms: {}, detections: Object.fromEntries(Object.entries(P.detections || {}).filter(([k, v]) => !k.startsWith('_') && v && v.action).map(([k, v]) => [k, v.action])) }
