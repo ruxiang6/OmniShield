@@ -104,6 +104,16 @@ a{color:var(--acc)}
     </div>
   </div>
 
+  <div class="card" id="plugin">
+    <div class="row" style="margin:0"><b>鸿蒙 DevEco 构建插件</b><span class="mut" style="font-size:12px">装进鸿蒙工程后，在 DevEco 里照常构建 release 包，得到的就是加固版（源码不改动）</span></div>
+    <div class="row"><button class="primary" id="plugDl">下载插件包</button><span class="mut" style="font-size:12px">解压后双击「安装到鸿蒙工程」，选择工程根目录即可</span></div>
+    <div class="row hide" id="plugLocal">
+      <input id="plugDir" placeholder="或直接填鸿蒙工程根目录（含 hvigorfile.ts），例如 /Users/me/MyBankApp" style="flex:1;min-width:260px">
+      <button class="ghost" id="plugIn">装进工程</button><button class="ghost" id="plugOut">移除</button>
+    </div>
+    <div id="plugMsg" class="mut" style="font-size:13px"></div>
+  </div>
+
   <div class="card">
     <div class="row" style="margin:0"><b>最近任务</b><span style="flex:1"></span><button class="ghost" id="refresh" style="padding:4px 12px">刷新</button></div>
     <div id="hist" class="mut">—</div>
@@ -266,9 +276,35 @@ async function hist() {
     $('#hist').querySelectorAll('a[data-id]').forEach((a) => (a.onclick = (e) => { e.preventDefault(); download(a.dataset.id, a.dataset.n) }))
   } catch (e) { $('#hist').textContent = e.message }
 }
+async function plugDownload() {
+  $('#plugMsg').textContent = '正在准备插件包…'
+  try {
+    const r = await fetch('/api/admin/hvigor-plugin', { headers: H() })
+    if (r.status === 401) { $('#auth').classList.remove('hide'); throw new Error('需要管理员令牌') }
+    if (!r.ok) throw new Error(`下载失败（${r.status}）`)
+    const name = decodeURIComponent((/filename\*=UTF-8''([^;]+)/.exec(r.headers.get('content-disposition') || '') || [])[1] || 'SLB-Shield-鸿蒙构建插件.zip')
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(await r.blob())
+    a.download = name
+    a.click()
+    $('#plugMsg').innerHTML = `<span class="ok">已下载 ${esc(name)}</span>：解压后双击「安装到鸿蒙工程」，选择工程根目录；之后在 DevEco 里构建 release 包即自动加固`
+  } catch (e) { $('#plugMsg').innerHTML = `<span class="err">${esc(e.message)}</span>` }
+}
+async function plugInstall(remove) {
+  const dir = $('#plugDir').value.trim().replace(/^['"]|['"]$/g, '')
+  if (!dir) { $('#plugMsg').innerHTML = '<span class="err">请填写鸿蒙工程根目录</span>'; return }
+  $('#plugMsg').textContent = remove ? '正在移除…' : '正在装入（复制插件与加固引擎）…'
+  try {
+    const r = await api('/api/admin/hvigor-plugin/install', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ dir, remove }) })
+    $('#plugMsg').innerHTML = r.ok ? `<span class="ok">${esc(r.msg)}</span>` : `<span class="err">${esc(r.error)}</span>`
+  } catch (e) { $('#plugMsg').innerHTML = `<span class="err">${esc(e.message)}</span>` }
+}
+$('#plugDl').onclick = plugDownload
+$('#plugIn').onclick = () => plugInstall(false)
+$('#plugOut').onclick = () => plugInstall(true)
 $('#refresh').onclick = hist
 $('#login').onclick = () => { token = $('#tok').value.trim(); try { sessionStorage.setItem('shield-token', token) } catch {} $('#auth').classList.add('hide'); hist(); loadDirs() }
-fetch('/api/mode').then((r) => r.json()).then((m) => { local = m.local; $('#mode').textContent = m.local ? '本机' : '服务器'; if (!token && !m.local) $('#auth').classList.remove('hide'); hist(); loadDirs() })
+fetch('/api/mode').then((r) => r.json()).then((m) => { local = m.local; $('#mode').textContent = m.local ? '本机' : '服务器'; if (m.local) $('#plugLocal').classList.remove('hide'); if (!token && !m.local) $('#auth').classList.remove('hide'); hist(); loadDirs() })
 </script>
 </body>
 </html>

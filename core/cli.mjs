@@ -176,10 +176,13 @@ export function zipDelete(out, patterns) {
 }
 
 /** 整个目录打包（等同 cd dir && zip -q -r -X out .，不含目录条目）；storeExt：这些后缀不压缩 */
-export function zipDir(dir, out, { store = false, storeExt = [] } = {}) {
+export function zipDir(dir, out, { store = false, storeExt = [], executable = [] } = {}) {
   writeFileSync(out, writeZip(walk(dir).sort().map((p) => {
     const name = posix(relative(dir, p))
-    return newEntry(name, readFileSync(p), store || storeExt.some((x) => name.endsWith(x)))
+    const e = newEntry(name, readFileSync(p), store || storeExt.some((x) => name.endsWith(x)))
+    // executable：这些后缀记为可执行（0755），解压后可直接运行（如 macOS 的 .command）
+    if (executable.some((x) => name.endsWith(x))) e.ext = 0x81ed0000
+    return e
   })))
 }
 

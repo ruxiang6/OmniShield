@@ -25,7 +25,7 @@ function builderCli() {
   throw new Error('找不到 electron-builder：在引擎目录执行 npm install -D electron-builder')
 }
 // 引擎里随客户端发布的内容（测试、构建记录、报告、证书、文档、部署脚本以外）
-const ENGINE = ['shield.mjs', 'policy.json', 'package.json', 'core', 'platforms', 'server', 'vendor', 'lib', 'deploy/client/main.cjs', 'LICENSE']
+const ENGINE = ['shield.mjs', 'policy.json', 'package.json', 'core', 'platforms', 'server', 'vendor', 'lib', 'hvigor-plugin', 'deploy/client/main.cjs', 'LICENSE']
 const T = {
   'mac-arm64': { os: 'darwin', cpu: 'arm64', builder: ['--mac', 'dmg', '--arm64'] },
   'mac-x64': { os: 'darwin', cpu: 'x64', builder: ['--mac', 'dmg', '--x64'] },
@@ -38,6 +38,11 @@ for (const t of targets) {
   const c = T[t]
   if (!c) throw new Error(`未知目标 ${t}（可选：${Object.keys(T).join(', ')}）`)
   const stage = join(HERE, '.stage', t)
+  if (!globalThis.__slbPluginPacked) {
+    // 鸿蒙构建插件包（客户端「下载插件」直接提供）
+    execFileSync(process.execPath, [join(ROOT, 'hvigor-plugin', 'pack.mjs')], { stdio: 'inherit' })
+    globalThis.__slbPluginPacked = true
+  }
   rmSync(stage, { recursive: true, force: true })
   mkdirSync(stage, { recursive: true })
   for (const e of ENGINE) if (existsSync(join(ROOT, e))) cpSync(join(ROOT, e), join(stage, e), { recursive: true, filter: (s) => !/(^|\/)(\.cache|builds|reports|server-data|node_modules)(\/|$)/.test(s.slice(ROOT.length)) })

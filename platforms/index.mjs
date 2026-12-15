@@ -71,7 +71,7 @@ export const DIRECTIONS = {
         if (r.errors) process.exitCode = 1
         return r
       }
-      return (await import('./harmony/source.mjs')).hardenHarmonySource(input, policy, { out, verify: !o.flag('no-verify') })
+      return (await import('./harmony/source.mjs')).hardenHarmonySource(input, policy, { out, verify: !o.flag('no-verify'), baseline: !o.flag('no-baseline') })
     }
   },
   web: {

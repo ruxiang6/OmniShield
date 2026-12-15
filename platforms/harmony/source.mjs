@@ -2,7 +2,7 @@
 // 遵守华为规则：不加壳、不改 .abc、不 hook 系统库、不动态加载代码；只在编译前改写源码（源到源）。
 import { spawnSync, execFileSync } from 'child_process'
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'fs'
-import { basename, dirname, join, relative, resolve } from 'path'
+import { basename, delimiter, dirname, join, relative, resolve } from 'path'
 import { tmpdir } from 'os'
 import { fileURLToPath } from 'url'
 import { createCipheriv, createHash, createHmac } from 'crypto'
@@ -28,11 +28,15 @@ function json5(text) {
   return JSON.parse(noComments.replace(/,(\s*[}\]])/g, '$1').replace(/([{,]\s*)([A-Za-z_$][\w$]*)\s*:/g, '$1"$2":').replace(/'/g, '"'))
 }
 
-const devEnv = () => ({ ...process.env, DEVECO_SDK_HOME: join(DEVECO, 'sdk'), NODE_HOME: join(DEVECO, 'tools', 'node'), PATH: `${join(DEVECO, 'tools', 'node', 'bin')}:${join(DEVECO, 'tools', 'ohpm', 'bin')}:${process.env.PATH}` })
+const WIN = process.platform === 'win32'
+// DevEco 自带的 node / ohpm（Windows：tools\\node\\node.exe、ohpm.bat；macOS / Linux：tools/node/bin/node）
+const DNODE = WIN ? join(DEVECO, 'tools', 'node', 'node.exe') : join(DEVECO, 'tools', 'node', 'bin', 'node')
+const OHPM = join(DEVECO, 'tools', 'ohpm', 'bin', WIN ? 'ohpm.bat' : 'ohpm')
+const devEnv = () => ({ ...process.env, DEVECO_SDK_HOME: join(DEVECO, 'sdk'), NODE_HOME: join(DEVECO, 'tools', 'node'), PATH: [dirname(DNODE), dirname(OHPM), process.env.PATH].join(delimiter) })
 
 /** 安装工程依赖（本地 file: 依赖要先链接进 oh_modules，否则 entry 找不到库模块） */
 function ohpm(dir) {
-  spawnSync(join(DEVECO, 'tools', 'ohpm', 'bin', 'ohpm'), ['install', '--all'], { cwd: dir, env: devEnv(), encoding: 'utf8', maxBuffer: 64 << 20 })
+  spawnSync(OHPM, ['install', '--all'], { cwd: dir, env: devEnv(), shell: WIN, encoding: 'utf8', maxBuffer: 64 << 20 })
 }
 
 /** 工程里的库模块：HAR（type=har）/ HSP（type=shared） */
@@ -71,7 +75,7 @@ function buildAll(dir) {
 
 function hvigor(dir, task = 'assembleHap', module = '') {
   const env = devEnv()
-  const r = spawnSync(join(DEVECO, 'tools', 'node', 'bin', 'node'), [join(DEVECO, 'tools', 'hvigor', 'bin', 'hvigorw.js'), '--mode', 'module', ...(module ? ['-p', `module=${module}`] : []), '-p', 'product=default', '-p', 'buildMode=release', task, '--no-daemon'], { cwd: dir, env, encoding: 'utf8', maxBuffer: 256 << 20 })
+  const r = spawnSync(DNODE, [join(DEVECO, 'tools', 'hvigor', 'bin', 'hvigorw.js'), '--mode', 'module', ...(module ? ['-p', `module=${module}`] : []), '-p', 'product=default', '-p', 'buildMode=release', task, '--no-daemon'], { cwd: dir, env, encoding: 'utf8', maxBuffer: 256 << 20 })
   const out = ((r.stdout || '') + (r.stderr || '')).replace(/\x1b\[[0-9;]*m/g, '')
   const errors = []
   const lines = out.split('\n')
@@ -538,7 +542,7 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
   ohpm(outDir)
   // 属性名混淆的白名单在变换前（原文）分析：变换后字符串已加密，看不到 obj['name'] 这类用法
   const propKeeps = P.propertyObfuscation ? propertyKeeps(outDir) : []
-  if (opts.verify !== false) {
+  if (opts.verify !== false && opts.baseline !== false) {
     const base = buildAll(outDir)
     if (!base.ok) throw new Error(`原工程本身编译失败（与加固无关），请先修复：\n${base.tail}`)
     log.ok('原工程编译通过（基线）')

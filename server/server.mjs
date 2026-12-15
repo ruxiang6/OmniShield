@@ -542,6 +542,30 @@ export async function start({ port = 8790, data, local = false, token, host, qui
           await saveUpload(req, join(F('uploads'), ref), 64 << 20)
           return send(res, 200, { ref })
         }
+        // 鸿蒙构建插件：下载插件包；本地客户端还可一键装进 / 移出指定工程（只在本机模式开放，会写本机磁盘）
+        if (seg[0] === 'hvigor-plugin') {
+          const plug = await import('../hvigor-plugin/lib.mjs')
+          if (req.method === 'POST' && seg[1] === 'install') {
+            if (!local) return send(res, 403, { error: '只有本地客户端可以直接装进工程，请下载插件包后在本机安装' })
+            const b = JSON.parse((await readBody(req)).toString('utf8') || '{}')
+            try {
+              if (b.remove) {
+                plug.uninstall(String(b.dir || ''))
+                return send(res, 200, { ok: true, msg: '已移除：hvigorfile.ts 已还原，slbshield/records 构建记录保留' })
+              }
+              const r = plug.install(String(b.dir || ''))
+              return send(res, 200, { ok: true, msg: `已装入 ${r.home}${r.hvigorfile === 'already' ? '（hvigorfile.ts 已含插件）' : '；hvigorfile.ts 已加入插件（原文件已备份）'}。在 DevEco 里构建 release 包即自动加固。` })
+            } catch (e) {
+              return send(res, 400, { ok: false, error: e.message })
+            }
+          }
+          const { pack } = await import('../hvigor-plugin/pack.mjs')
+          const dist = join(HERE, '..', 'hvigor-plugin', 'dist')
+          let f = existsSync(dist) ? readdirSync(dist).filter((x) => x.endsWith('.zip')).map((x) => join(dist, x)).sort().pop() : null
+          if (!f) f = pack(join(DATA, 'hvigor-plugin'))
+          res.writeHead(200, { 'content-type': 'application/zip', 'content-length': statSync(f).size, 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(basename(f))}` })
+          return createReadStream(f).pipe(res)
+        }
         if (seg[0] === 'jobs') {
           if (req.method === 'POST' && seg[1] === 'auto') return send(res, 200, await autoJob(req, u))
           if (req.method === 'POST' && seg[1] === 'harden') {
