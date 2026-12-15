@@ -18,6 +18,7 @@ import { harmonyGuard } from './guard.mjs'
 import { generate as wbGenerate } from '../../core/kits/whitebox/whitebox.mjs'
 import { memberRename, applyEdits } from './members.mjs'
 import { typeInfo } from './types.mjs'
+import { napiProtect } from './napi.mjs'
 import { unzipTo } from '../../core/cli.mjs'
 
 const DEVECO = process.env.DEVECO_HOME || '/Applications/DevEco-Studio.app/Contents'
@@ -344,12 +345,16 @@ function resManifest(modDir, P) {
   return out.slice(0, 200)
 }
 
+let atomicService = false
 function injectGuard(root, policy, buildId) {
   const em = entryModule(root)
   if (!em || !em.ability) return null
   const gdir = join(em.dir, 'src', 'main', 'ets', 'slbshield')
   mkdirSync(gdir, { recursive: true })
-  writeFileSync(join(gdir, 'SlbGuard.ets'), harmonyGuard(policy, buildId))
+  // 元服务（bundleType: atomicService）：只能使用元服务 API 集，生成元服务版防护
+  const appj = join(root, 'AppScope', 'app.json5')
+  atomicService = existsSync(appj) && /"bundleType"\s*:\s*"atomicService"/.test(readFileSync(appj, 'utf8'))
+  writeFileSync(join(gdir, 'SlbGuard.ets'), harmonyGuard(policy, buildId, { atomic: atomicService }))
   // 需要的普通权限（安装时自动授予）：防截屏 PRIVACY_WINDOW；风险上报 INTERNET；VPN 检测 GET_NETWORK_INFO
   const perms = []
   if (policy.harmony?.detections?.screenCapture?.protectWindows) perms.push('ohos.permission.PRIVACY_WINDOW')
@@ -611,6 +616,11 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
     }
   }
 
+  // ArkTS ↔ C/C++（NAPI）调用层防护：接口名混淆（C 注册 / d.ts / ArkTS 调用处同步）+ 原生侧桥接层 hook 检测与代码段完整性（结果交给防护）
+  const napi = P.native !== false ? napiProtect(outDir, P, files, { ts: arkts(), json5, findFiles, SKIP, guardFile: guardRel ? files.find((f) => f.rel === guardRel) : null, policy, atomic: atomicService }) : { renamed: [], skipped: [], protectedLibs: [], bridged: [] }
+  if (napi.renamed.length) log.ok(`NAPI 接口名混淆：${napi.renamed.map((r) => `${r.lib}（${r.names.length} 个）`).join('、')}，C 注册 / 声明文件 / ArkTS 调用处同步改名`)
+  for (const s of napi.skipped) log.warn(`NAPI 接口名未混淆：${s.lib}——${s.why}`)
+  if (napi.protectedLibs.length) log.ok(`NAPI 桥接层防护：${napi.protectedLibs.join('、')}（napi 导入槽 / 函数入口 / 本库代码段与磁盘比对）${napi.bridged.length ? `；结果接入运行时防护（${napi.bridged.join('、')}）` : ''}`)
   const bound = P.nativeBind !== false && P.native !== false ? nativeBind(outDir, P) : []
   if (bound.length) log.ok(`原生库防盗用：${bound.join('、')}（加载时核对 appId 中的包名，不符即终止）${P.nativeHide !== false ? '；单库模块隐藏符号、去符号表' : ''}`)
   // 原生模块 C/C++（src/main/cpp，第三方目录不处理）：复用 iOS 的 C/C++ 源到源变换（字符串加密 + 平坦化 + 虚假控制流）
@@ -869,6 +879,7 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
   const audit = componentAudit(outDir, outDir)
   const findings = [
     { level: 'ok', id: 'strings', msg: `字符串加密 ${totals.strings} 处` },
+    ...(atomicService ? [{ level: 'info', id: 'atomic', msg: '元服务（atomicService）：已按元服务 API 集生成防护代码。以下检测因系统不向元服务开放相应接口而未启用：防代理、防无障碍滥用、Frida 端口探测、开发者模式、云手机弱特征组合、应用分身、界面劫持通知提醒、风控通道客户端证书；其余检测（调试器、注入库与线程、Root、模拟器、云手机型号、签名与完整性、资源完整性、截屏录屏、变速等）照常' }] : []),
     { level: 'ok', id: 'cff', msg: `控制流平坦化 ${totals.cff} 段 / ${totals.cffStmts} 条语句` },
     { level: 'ok', id: 'opaque', msg: `虚假控制流（不透明谓词）${totals.op} 处` },
     ...(rawEnc.length ? [{ level: 'ok', id: 'cert', msg: `rawfile 加密（证书 / 密钥 + 代码读取的配置 / 数据文件）：${rawEnc.join('、')}（ChaCha20 + HMAC，${P.fingerprint ? '密钥绑定签名指纹，重签名后解不开' : '密钥为构建内嵌秘密'}；${totals.raw} 处读取接口自动解密）` }] : []),
@@ -883,6 +894,7 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
     })(),
     { level: memberCount ? 'ok' : 'info', id: 'members', msg: `成员方法名混淆：${memberCount} 个方法改为随机名（ArkGuard 保留的 @Builder 方法与系统 API 同名方法中，能证明只在本类内引用的部分；字符串里出现过、接口里声明过、可能覆写的都不改）${memberExclude.size ? `；编译验证退回 ${memberExclude.size} 个` : ''}` },
     { level: 'ok', id: 'deep', msg: `深度混淆：局部名称（参数 / 变量 / 局部函数）改名 ${totals.renamed} 个，整数常量改写 ${totals.numbers} 处，位运算表达式改写 ${totals.mba} 处，加减乘改写 ${totals.arith} 处（只改写可证明为数值的表达式）${(P.stringExclude || []).length ? `；字符串加密排除规则 ${P.stringExclude.length} 条（正则）` : ''}` },
+    ...(napi.renamed.length || napi.protectedLibs.length ? [{ level: 'ok', id: 'napi', msg: `NAPI 调用层：${napi.renamed.length ? `接口名混淆 ${napi.renamed.reduce((a, r) => a + r.names.length, 0)} 个（${napi.renamed.map((r) => r.lib).join('、')}；C 注册 / 声明 / ArkTS 调用同步）` : '接口名未混淆'}${napi.skipped.length ? `，${napi.skipped.map((x) => x.lib).join('、')} 因用法无法追踪保留原名` : ''}；桥接层 hook 检测（napi 导入槽指向、napi 函数入口与磁盘比对）+ 本库代码段完整性：${napi.protectedLibs.join('、')}${napi.bridged.length ? '，命中按「注入」处置' : ''}` }] : []),
     ...(cfiles.length ? [{ level: 'ok', id: 'native', msg: `C/C++ 原生代码（${cfiles.length} 个文件）：字符串加密 ${ctotals.strings} 处，控制流平坦化 ${ctotals.cff} 段 / ${ctotals.cffStmts} 条语句（最小 2 条语句切块），虚假控制流 ${ctotals.op} 处，位运算指令替换 ${ctotals.subst} 处（运行时 volatile 密钥对，编译器无法折回）` }] : []),
     { level: excluded ? 'warn' : 'ok', id: 'rollback', msg: `编译验证 ${attempt} 次，自动回滚 ${excluded} 处` },
     { level: 'ok', id: 'arkguard', msg: arkguard === true ? 'ArkGuard 已开启（-compact -remove-log -enable-toplevel-obfuscation）' : arkguard === 'existing' ? '工程已有 ArkGuard 配置，保持原样' : '未开启 ArkGuard' },

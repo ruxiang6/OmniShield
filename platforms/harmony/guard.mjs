@@ -6,7 +6,66 @@ import { existsSync, readFileSync } from 'fs'
 const ACTIONS = { ignore: 0, log: 1, report: 2, warn: 3, block: 4, exit: 5 }
 export const DETS = ['debugger', 'injection', 'root', 'emulator', 'resign', 'usbDebug', 'screenCapture', 'proxy', 'vpn', 'screenShare', 'accessibility', 'multiOpen', 'integrity', 'speed', 'cloudPhone']
 
-export function harmonyGuard(policy, buildId) {
+export function harmonyGuard(policy, buildId, opts = {}) {
+  const code = harmonyGuardCode(policy, buildId)
+  return opts.atomic ? atomicVariant(code) : code
+}
+
+/**
+ * 元服务（bundleType: atomicService）版本：元服务只能使用元服务 API 集，编译器会拒绝其余接口。
+ *   云手机型号识别只用 productModel / brand；跳过「弱特征组合」（传感器列表、充电类型不可用）；跳过应用分身识别（appIndex 不可用，元服务也不支持分身）
+ */
+function atomicVariant(code) {
+  const rep = (a, b) => {
+    if (!code.includes(a)) throw new Error(`元服务防护生成失败：模板中找不到 ${a.slice(0, 60)}`)
+    code = code.replace(a, b)
+  }
+  rep("(deviceInfo.productModel + '|' + deviceInfo.hardwareModel + '|' + deviceInfo.brand + '|' + deviceInfo.manufacture + '|' + deviceInfo.marketName + '|' + deviceInfo.productSeries + '|' + deviceInfo.hardwareProfile + ", "(deviceInfo.productModel + '|' + deviceInfo.brand + ")
+  rep("(deviceInfo.productModel + '|' + deviceInfo.hardwareModel + '|' + deviceInfo.brand).toLowerCase()", "(deviceInfo.productModel + '|' + deviceInfo.brand).toLowerCase()")
+  // 弱特征组合：从读电量开始到传感器回调结束整段换成日志
+  const a = code.indexOf('    const soc: number = ')
+  const b = code.indexOf('    });\n  }\n', a)
+  if (a < 0 || b < 0) throw new Error('元服务防护生成失败：找不到云手机弱特征段')
+  code = code.slice(0, a) + "    SlbGuard.log('cloud weak-features skipped (atomic service)');\n" + code.slice(b + '    });\n'.length)
+  rep('      const info: bundleManager.BundleInfo = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_APPLICATION);\n      const idx: number = info.appInfo.appIndex;', "      const idx: number = 0; // 元服务：appIndex 不可用，也不支持分身\n      SlbGuard.log('clone check skipped (atomic service)');")
+  // 以下接口不在元服务 API 集里（编译器连不会执行的代码也检查，只能整块替换）：
+  //   系统代理查询（防代理）、无障碍服务列表（防无障碍滥用）、TCP 连接（Frida 端口探测）、系统设置读取（开发者模式）、
+  //   发通知（防界面劫持提醒）、HTTP 客户端证书（风控通道双向认证）、abiList（上报的设备信息）
+  const block = (marker, replacement, all = false) => {
+    let n = 0
+    let from = 0
+    for (;;) {
+      const at = code.indexOf(marker, from)
+      if (at < 0) break
+      const open = code.indexOf('{', at + marker.length - 1)
+      let depth = 0
+      let end = -1
+      for (let i = open; i < code.length; i++) {
+        if (code[i] === '{') depth++
+        else if (code[i] === '}' && --depth === 0) {
+          end = i + 1
+          break
+        }
+      }
+      if (end < 0) throw new Error(`元服务防护生成失败：${marker} 括号不配对`)
+      code = code.slice(0, at) + replacement + code.slice(end)
+      from = at + replacement.length // 替换内容里仍含标记：从替换之后继续找，避免死循环
+      n++
+      if (!all) break
+    }
+    if (!n) throw new Error(`元服务防护生成失败：模板中找不到 ${marker}`)
+  }
+  block('if (SlbGuard.act(7) > 0) {', "if (SlbGuard.act(7) > 0) {\n      SlbGuard.log('proxy check skipped (atomic service)');\n    }")
+  block('if (SlbGuard.act(10) > 0) {', "if (SlbGuard.act(10) > 0) {\n      SlbGuard.log('accessibility check skipped (atomic service)');\n    }")
+  block('if (SlbGuard.mtlsCert.length > 0 && SlbGuard.mtlsKey.length > 0) {', "if (SlbGuard.mtlsCert.length > 0) {\n          SlbGuard.log('client cert not supported (atomic service)');\n        }")
+  block('private static portProbe(port: number): void {', "private static portProbe(port: number): void {\n    SlbGuard.log('port probe skipped (atomic service) ' + port);\n  }")
+  block('static devMode(): void {', "static devMode(): void {\n    SlbGuard.log('developer mode check skipped (atomic service)');\n  }")
+  block('if (t === window.WindowEventType.WINDOW_HIDDEN) {', "if (t === window.WindowEventType.WINDOW_HIDDEN) {\n            SlbGuard.log('hijack notice skipped (atomic service)');\n          }", true)
+  rep('b.arch = deviceInfo.abiList;', "b.arch = '';")
+  return code
+}
+
+function harmonyGuardCode(policy, buildId) {
   const H = policy.harmony || {}
   const acts = DETS.map((d) => ACTIONS[H.detections?.[d]?.action ?? 'report'] ?? 2)
   const m = policy.runtime.messages

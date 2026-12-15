@@ -269,6 +269,25 @@ export function transformFile(src, lang, ex, opts = {}) {
   const edits = [] // {start,end,text}
   const strKey = rnd(23)
   const okFoundation = lang === 'swift' ? /^\s*import\s+(Foundation|UIKit|AppKit|SpriteKit|SwiftUI|Cocoa|SceneKit|GameplayKit|MetalKit)\b/m.test(src) : true
+  // 构造函数（__attribute__((constructor))）函数体文本：用于判断文件作用域常量是否在动态初始化之前被读
+  let ctorCache = null
+  const ctorText = () => {
+    if (ctorCache !== null) return ctorCache
+    ctorCache = ''
+    for (const m of L.masked.matchAll(/__attribute__\s*\(\(\s*constructor/g)) {
+      const open = L.masked.indexOf('{', m.index)
+      if (open < 0) continue
+      let d = 0
+      for (let i = open; i < L.masked.length; i++) {
+        if (L.masked[i] === '{') d++
+        else if (L.masked[i] === '}' && --d === 0) {
+          ctorCache += L.masked.slice(open, i + 1) + '\n'
+          break
+        }
+      }
+    }
+    return ctorCache
+  }
   if (opts.strings !== false)
     for (const s of L.strings) {
       if (ex.strings.has(s.start)) continue
@@ -276,8 +295,24 @@ export function transformFile(src, lang, ex, opts = {}) {
       if (ex.noAll.has(body?.key)) continue
       if (lang === 'objc' && s.kind === 'c') {
         // C 字符串：只处理函数体内、不带前缀（L / u / U / u8 / R）、不带用户字面量后缀、没有 \x / 八进制转义的
-        if (opts.cStrings === false || !inBody(s.start)) continue
+        if (opts.cStrings === false) continue
         const before = L.masked.slice(Math.max(0, s.start - 160), s.start)
+        if (!inBody(s.start)) {
+          // C++ 文件作用域的字符串常量（const char *X = "…" / std::string X = "…"）：C++ 允许动态初始化，改为加载时解密；
+          // 解密表是常量初始化，不受静态初始化顺序影响。C 文件要求常量初始化，不处理
+          const st = before.slice(Math.max(before.lastIndexOf(';'), before.lastIndexOf('{'), before.lastIndexOf('}')) + 1)
+          const after0 = L.masked.slice(s.end, s.end + 4)
+          // 只处理内部链接的（static，或 const 限定的命名空间作用域对象）：别的文件在静态初始化期间读不到它；
+          // 被 __attribute__((constructor)) 函数用到的不处理（它可能早于 C++ 动态初始化执行）
+          const vname = (/([A-Za-z_]\w*)\s*=\s*$/.exec(st) || [])[1]
+          const internal = /^\s*static\b/.test(st) || /^\s*(?:const\s+std::string|(?:const\s+)?char\s*\*\s*const)\s/.test(st)
+          if (!opts.cpp || !internal || ctorText().includes(vname) || /\\(x|[0-7])/.test(s.body) || !/^\s*;/.test(after0) || !/^\s*(?:static\s+)?(?:const\s+)?(?:char\s*\*\s*(?:const\s+)?|std::string\s+)[A-Za-z_]\w*\s*=\s*$/.test(st)) continue
+          const idx = ctable.length
+          ctable.push({ val: unescape(s.body, lang), off: s.start })
+          edits.push({ start: s.start, end: s.end, text: `__slb_cs_${tag}(${idx})` })
+          stats.strings++
+          continue
+        }
         const after = L.masked.slice(s.end, s.end + 4)
         if (/[A-Za-z0-9_]$/.test(before) || /^[A-Za-z_]/.test(after) || /\\(x|[0-7])/.test(s.body)) continue
         if (/"\s*$/.test(before) || /^\s*@?"/.test(after)) continue // 相邻字面量拼接
