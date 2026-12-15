@@ -299,10 +299,15 @@ export async function start({ port = 8790, data, local = false, token, host, qui
         writeFileSync(p, b)
       }
       const isRoot = (d) => readdirSync(d).some((f) => f.endsWith('.xcodeproj') || f === 'build-profile.json5' || f === 'settings.gradle' || f === 'settings.gradle.kts' || f === 'app.json' || /\.html?$/i.test(f)) || (existsSync(join(d, 'package.json')) && existsSync(join(d, 'out')))
-      target = isRoot(work) ? work : join(work, readdirSync(work).find((d) => statSync(join(work, d)).isDirectory() && isRoot(join(work, d))) || '')
+      // 混合应用包（同时有安卓与鸿蒙的安装包 / 工程）：整个解压目录交给加固，逐个产物处理
+      const { isBundle } = await import('../platforms/bundle.mjs')
+      if (isBundle(work)) {
+        target = work
+        j.bundle = true
+      } else target = isRoot(work) ? work : join(work, readdirSync(work).find((d) => statSync(join(work, d)).isDirectory() && isRoot(join(work, d))) || '')
     }
     const ext = /\.(apk|ipa|aab|aar|jar|hap|hsp|exe|dmg|appimage|deb)$/i.exec(name)?.[1]
-    const outName = ext ? name.replace(new RegExp(`\\.${ext}$`, 'i'), `-shield.${ext}`) : `${basename(target)}-shield`
+    const outName = ext ? name.replace(new RegExp(`\\.${ext}$`, 'i'), `-shield.${ext}`) : j.bundle ? `${basename(name).replace(/\.zip$/i, '')}-shield` : `${basename(target)}-shield`
     const out = join(dir, 'output', outName)
     mkdirSync(join(dir, 'output'), { recursive: true })
     const args = ['harden', target, '--out', out]
@@ -347,6 +352,8 @@ export async function start({ port = 8790, data, local = false, token, host, qui
     const walk = (d, pre = '') => {
       for (const e of readdirSync(d, { withFileTypes: true })) {
         const p = join(d, e.name)
+        // 符号链接不打包（鸿蒙工程 oh_modules 里是指向目录的链接，读它会 EISDIR；依赖由 ohpm install 重新拉取）
+        if (e.isSymbolicLink()) continue
         if (e.isDirectory()) walk(p, `${pre}${e.name}/`)
         else files[`${pre}${e.name}`] = readFileSync(p)
       }

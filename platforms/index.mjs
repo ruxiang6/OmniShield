@@ -5,6 +5,7 @@ import { execFileSync } from 'child_process'
 import { closeSync, existsSync, openSync, readSync, readdirSync, statSync } from 'fs'
 import { extname, join, resolve } from 'path'
 import { zipList } from '../core/cli.mjs'
+import { hardenBundle, isBundle } from './bundle.mjs'
 
 /** 公共能力（core/）：所有方向都可以用 */
 export const COMMON = [
@@ -148,6 +149,8 @@ export function detect(input) {
     if (ext === '.apk') return { platform: 'android', mode: 'package' }
     if (ext === '.aab') return { platform: 'android', mode: 'package', kind: 'aab' }
     if (['.aar', '.jar'].includes(ext)) return { platform: 'android', mode: 'package', kind: 'sdk' }
+    // 混合应用包：zip 里同时有安卓（.apk / .aab）与鸿蒙（.hap / .hsp / .app 或鸿蒙工程）
+    if (ext === '.zip' && isBundle(input)) return { platform: 'bundle', mode: 'package' }
     // ZIP 格式 SDK（BK-036）：包里有 .jar / .aar / .so 即按安卓 SDK 包处理
     if (ext === '.zip') {
       let names = ''
@@ -161,6 +164,7 @@ export function detect(input) {
     throw new Error(`不认识的安装包格式：${ext}`)
   }
   const has = (f) => existsSync(join(input, f))
+  if (isBundle(input)) return { platform: 'bundle', mode: 'package' }
   // macOS 原生 .app（有 Contents/，且不是 Electron 应用）
   if (input.endsWith('.app') && has('Contents/Info.plist') && !has('Contents/Resources/app.asar')) return { platform: 'desktop', mode: 'package', kind: 'macho' }
   // iOS .app 目录（扁平结构，没有 Contents/）
@@ -180,6 +184,17 @@ export function detect(input) {
 /** 按方向加固一个输入：targets（可选）限定允许的方向，输入不属于所选方向时报错 */
 export async function hardenInput(input, policy, o, targets = null) {
   const d = detect(input)
+  if (d.platform === 'bundle') {
+    // 混合应用：逐个产物按各自方向加固（--out 为输出目录），targets 限定时只要包含安卓或鸿蒙即可
+    if (targets && !targets.some((t) => t === 'android' || t === 'harmony')) throw new Error(`${input} 是混合应用包（安卓 + 鸿蒙），不在本次选择的加固方向里`)
+    const D = { name: '混合应用（安卓 + 鸿蒙）', dir: 'platforms/bundle.mjs' }
+    const hardenOne = (it, dst) => {
+      const di = detect(it.path)
+      const oi = { ...o, opt: (k, def) => (k === 'out' ? dst : o.opt(k, def)), flag: (k) => o.flag(k) }
+      return DIRECTIONS[di.platform].harden(di, it.path, policy, oi)
+    }
+    return { d, D, result: await hardenBundle(input, policy, { out: o.opt('out') && resolve(o.opt('out')), hardenOne }) }
+  }
   const D = DIRECTIONS[d.platform]
   if (targets && !targets.includes(d.platform)) throw new Error(`${input} 识别为「${D.name}」，不在本次选择的加固方向（${targets.map((t) => DIRECTIONS[t].name).join('、')}）里`)
   return { d, D, result: await D.harden(d, input, policy, o) }
