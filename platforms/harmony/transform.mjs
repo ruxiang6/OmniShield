@@ -249,7 +249,8 @@ export function transformArkTS(src, fileName, ex, opts = {}) {
   }
 
   // 1b. 深度混淆：局部名称 / 整数常量 / 位运算表达式（与字符串编辑一样是互不重叠的细粒度编辑）
-  const deep = deepEdits(ts, sf, src, fns, ex, opts, stats, (pos) => fnOf(pos))
+  // 已有的字符串加密 / 接口包装 / 织入编辑位置：加减乘改写的操作数不能覆盖它们（这些编辑不在深度混淆的细粒度编辑里，无法并入）
+  const deep = deepEdits(ts, sf, src, fns, ex, { ...opts, blocked: strEdits.map((e) => [e.start, e.end]) }, stats, (pos) => fnOf(pos))
   for (const e of deep.fine) strEdits.push(e)
   // getRdbStore 包装里复制的第一个参数：若其中的局部名称被改名，复制的文本也要用新名字
   for (const e of strEdits.filter((x) => x.rdbArg)) {
@@ -561,8 +562,10 @@ function deepEdits(ts, sf, src, fns, ex, opts, stats, fnOf) {
       }
       return false
     }
+    const typed = opts.numeric // 编译器类型检查得出的「数值操作数」位置（start:end）；没有时只用本地推断
     const isNum = (e, depth = 0) => {
       if (depth > 8) return false
+      if (typed && typed.has(`${e.getStart()}:${e.end}`)) return true
       if (ts.isNumericLiteral(e)) return true
       if (ts.isParenthesizedExpression(e)) return isNum(e.expression, depth)
       if (ts.isPrefixUnaryExpression(e)) return [ts.SyntaxKind.MinusToken, ts.SyntaxKind.PlusToken].includes(e.operator) && isNum(e.operand, depth)
@@ -576,13 +579,18 @@ function deepEdits(ts, sf, src, fns, ex, opts, stats, fnOf) {
       return false
     }
     // 叶子只允许无副作用、不含字符串的操作数（与位运算同一规则），保证内部只有深度混淆的细粒度编辑
-    const leafOk = (e) => ts.isIdentifier(e) || ts.isNumericLiteral(e) || (ts.isPropertyAccessExpression(e) && (e.expression.kind === ts.SyntaxKind.ThisKeyword || leafOk(e.expression))) || (ts.isParenthesizedExpression(e) && treeOk(e.expression)) || (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.MinusToken && leafOk(e.operand))
+    const blocked = opts.blocked || []
+    // 编译器确认是 number 的任意操作数（调用、下标、属性链…）：内部没有字符串加密等编辑、不与其他组合改写重叠即可作为叶子（只出现一次、求值顺序不变）
+    const freeTyped = (e) => !!typed && typed.has(`${e.getStart()}:${e.end}`) && !blocked.some(([st, en]) => (st >= e.getStart() && st < e.end) || (en > e.getStart() && en <= e.end) || (st === en && st === e.getStart())) && !composite.some((c) => c.start < e.end && e.getStart() < c.end)
+    const leafOk = (e) => freeTyped(e) || ts.isIdentifier(e) || ts.isNumericLiteral(e) || (ts.isPropertyAccessExpression(e) && (e.expression.kind === ts.SyntaxKind.ThisKeyword || leafOk(e.expression))) || (ts.isParenthesizedExpression(e) && treeOk(e.expression)) || (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.MinusToken && leafOk(e.operand))
     const treeOk = (e) => (ts.isBinaryExpression(e) && (ARITH.has(e.operatorToken.kind) || NUMOPS.has(e.operatorToken.kind)) ? treeOk(e.left) && treeOk(e.right) : leafOk(e))
     const banned = (n) => {
-      for (let a = n.parent; a; a = a.parent) {
+      let inArg = false // 是否位于某个调用的参数里（组件构造 / 属性方法的参数是普通表达式）
+      for (let c = n, a = n.parent; a; c = a, a = a.parent) {
         if (ts.isDecorator(a) || ts.isEnumDeclaration(a) || ts.isCaseClause(a) || ts.isTypeNode(a) || ts.isParameter(a)) return true
-        // ArkUI 的 build() 与 @Builder / @Styles 等装饰函数：组件声明语法受编译器限制，不动
-        if ((ts.isMethodDeclaration(a) || ts.isFunctionDeclaration(a)) && ((ts.getDecorators?.(a) || []).length || (a.parent?.kind === ts.SyntaxKind.StructDeclaration && a.name?.getText() === 'build'))) return true
+        if (ts.isCallExpression(a) && a.arguments.includes(c)) inArg = true
+        // ArkUI 的 build() 与 @Builder / @Styles 等装饰函数：组件声明语法受编译器限制；只改写组件 / 属性调用参数里的表达式
+        if ((ts.isMethodDeclaration(a) || ts.isFunctionDeclaration(a)) && ((ts.getDecorators?.(a) || []).length || (a.parent?.kind === ts.SyntaxKind.StructDeclaration && a.name?.getText() === 'build'))) return !(opts.uiArgs !== false && inArg)
       }
       return false
     }
