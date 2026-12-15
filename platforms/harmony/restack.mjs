@@ -47,13 +47,24 @@ export function harmonyRestack(rec, text) {
     if (le && le.renames && le.renames[r]) r = le.renames[r]
     return r
   }
+  // 按名字还原（位置映射不可用时，例如开启了华为官方字节码混淆：调试位置被改写，只剩名字可还原）
+  const byName = (m, fn, key, rel) => {
+    const mod = key.split('|')[0]
+    const src = `${mod}/${rel.replace(/\.ts$/, '.ets')}`
+    const le = lineEntry(src) || lineEntry(rel.replace(/\.ts$/, '.ets'))
+    const name = realName(fn, src, le)
+    const mid = realName(fn, src, null) // 只经名称缓存、未经加固改名表的名字（函数定义行表按它登记）
+    const line = le && le.funcs ? le.funcs[name] || le.funcs[mid] : undefined
+    if (name === fn && !line) return m
+    return line ? `at ${name} (${src}:${line}，函数所在行；字节码混淆后位置信息不可得)` : `at ${name} (${src})`
+  }
   return text.replace(/at\s+([^\s(]+)\s+\(([^()|\s]+\|[^()|\s]+\|[^()|\s]+\|([^():]+\.ts)):(\d+):(\d+)\)/g, (m, fn, key, rel, l, c) => {
     const sc = consumer(key)
-    if (!sc) return m
+    if (!sc) return byName(m, fn, key, rel)
     let p = sc.originalPositionFor({ line: +l, column: Math.max(0, +c - 1) })
     // 行首等位置没有精确映射时取同一行之后最近的映射
     if (!p.line) p = sc.originalPositionFor({ line: +l, column: Math.max(0, +c - 1), bias: SourceMapConsumer.LEAST_UPPER_BOUND })
-    if (!p.line || !p.source) return m
+    if (!p.line || !p.source) return byName(m, fn, key, rel)
     const le = lineEntry(p.source)
     const name = realName(fn, p.source, le)
     // ArkGuard 压缩（-compact）后整个文件在一行，引擎对抛出点只给第 1 列：行号不可得，退回到函数所在行并注明

@@ -445,6 +445,7 @@ const RULES_TEMPLATE = `
 # -keep ./src/main/ets/thirdparty
 `
 
+let bytecodeObf = ''
 function enableArkGuard(root, policy, autoKeeps = []) {
   const em = entryModule(root)
   if (!em) return false
@@ -453,6 +454,16 @@ function enableArkGuard(root, policy, autoKeeps = []) {
   const t = readFileSync(f, 'utf8')
   if (/"?obfuscation"?\s*:/.test(t)) return 'existing'
   const rules = [...(policy.harmony?.arkGuardRules || ['-compact', '-remove-log', '-enable-toplevel-obfuscation'])]
+  // 华为官方字节码混淆（abc 防护）：工程兼容版本 API 13 及以上才可用（API 12 需 beta3），低于时跳过
+  bytecodeObf = ''
+  if (policy.harmony?.bytecodeObfuscation !== false) {
+    const rp = join(root, 'build-profile.json5')
+    const compat = existsSync(rp) ? Math.min(...(json5(readFileSync(rp, 'utf8')).app?.products || [{}]).map((p) => +(/\((\d+)\)/.exec(p.compatibleSdkVersion || '') || [0, 0])[1])) : 0
+    if (compat >= 13) {
+      for (const r of ['-enable-bytecode-obfuscation', '-enable-bytecode-obfuscation-enhanced', '-enable-bytecode-obfuscation-arkui']) if (!rules.includes(r)) rules.push(r)
+      bytecodeObf = 'on'
+    } else bytecodeObf = `skip:${compat}`
+  }
   let keeps = []
   if (policy.harmony?.propertyObfuscation && !rules.includes('-enable-property-obfuscation')) {
     keeps = [...new Set([...autoKeeps, ...(policy.harmony?.keepProperties || [])])]
@@ -874,7 +885,8 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
     { level: 'ok', id: 'deep', msg: `深度混淆：局部名称（参数 / 变量 / 局部函数）改名 ${totals.renamed} 个，整数常量改写 ${totals.numbers} 处，位运算表达式改写 ${totals.mba} 处，加减乘改写 ${totals.arith} 处（只改写可证明为数值的表达式）${(P.stringExclude || []).length ? `；字符串加密排除规则 ${P.stringExclude.length} 条（正则）` : ''}` },
     ...(cfiles.length ? [{ level: 'ok', id: 'native', msg: `C/C++ 原生代码（${cfiles.length} 个文件）：字符串加密 ${ctotals.strings} 处，控制流平坦化 ${ctotals.cff} 段 / ${ctotals.cffStmts} 条语句（最小 2 条语句切块），虚假控制流 ${ctotals.op} 处，位运算指令替换 ${ctotals.subst} 处（运行时 volatile 密钥对，编译器无法折回）` }] : []),
     { level: excluded ? 'warn' : 'ok', id: 'rollback', msg: `编译验证 ${attempt} 次，自动回滚 ${excluded} 处` },
-    { level: 'ok', id: 'arkguard', msg: arkguard === true ? 'ArkGuard 已开启（-compact -remove-log -enable-toplevel-obfuscation）' : arkguard === 'existing' ? '工程已有 ArkGuard 配置，保持原样' : '未开启 ArkGuard' }
+    { level: 'ok', id: 'arkguard', msg: arkguard === true ? 'ArkGuard 已开启（-compact -remove-log -enable-toplevel-obfuscation）' : arkguard === 'existing' ? '工程已有 ArkGuard 配置，保持原样' : '未开启 ArkGuard' },
+    ...(arkguard === true && bytecodeObf ? [bytecodeObf === 'on' ? { level: 'ok', id: 'abc', msg: '方舟字节码混淆（abc 防护，华为官方）：已开启（含增强与 ArkUI 字节码混淆）' } : { level: 'info', id: 'abc', msg: `方舟字节码混淆（abc 防护）：工程兼容版本 API ${bytecodeObf.slice(5)} 低于 13，华为官方不支持，未开启（升到 API 13 及以上即自动开启）` }] : [])
   ]
   for (const har of result?.hars || []) {
     const c = harCheck(har, samples)
@@ -902,6 +914,8 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
     const inProd = (p) => p.replace(/\\/g, '/').includes(`/build/${prod}/`)
     for (const sm of findFiles(outDir, (p) => inProd(p) && p.replace(/\\/g, '/').includes(`@CompileArkTS/esmodule/${bmode}/`) && p.endsWith('sourceMaps.map'))) Object.assign(maps, JSON.parse(readFileSync(sm, 'utf8')))
     for (const nc of findFiles(outDir, (p) => inProd(p) && /[\\/]obfuscation[\\/]nameCache\.json$/.test(p))) Object.assign(names, JSON.parse(readFileSync(nc, 'utf8')))
+    // 华为官方字节码混淆的最终名称缓存（outputs/<目标>/symbol/<模式>/<模块>-nameCache.json）：在源码级缓存之后合并，覆盖同一文件的条目
+    for (const nc of findFiles(outDir, (p) => inProd(p) && p.replace(/\\/g, '/').includes(`/symbol/${bmode}/`) && /-nameCache\.json$/.test(p))) Object.assign(names, JSON.parse(readFileSync(nc, 'utf8')))
     if (!Object.keys(maps).length) log.warn(`没有找到产品 ${prod}（${bmode}）的编译器 sourceMaps，崩溃堆栈只能按加固行号映射还原`)
     writeFileSync(join(hd, 'sourceMaps.json'), JSON.stringify(maps))
     writeFileSync(join(hd, 'nameCache.json'), JSON.stringify(names))

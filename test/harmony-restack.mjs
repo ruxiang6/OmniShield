@@ -54,7 +54,7 @@ const raw = stackOf(hapOf(out))
 const f = join(tmpdir(), 'shield-restack.txt')
 writeFileSync(f, raw)
 const restored = [...execFileSync(process.execPath, [join(SHIELD, 'shield.mjs'), 'restack', id, f], { encoding: 'utf8' }).matchAll(/at\s+(\S+)\s+\([^:]+:(\d+)([^)]*)\)/g)].map(([, n, l, note]) => ({ n, l, note }))
-check('加固版堆栈里函数名被混淆 / 位置为压缩后坐标', /at c\d+|:1:\d+\)/.test(raw), raw.split('\n').filter((x) => x.includes(' at ')).slice(0, 2).join(' | '))
+check('加固版堆栈里函数名被混淆（看不到原函数名）', !/at (validateAmount|computeFee|submitOrder) /.test(raw) && / at /.test(raw), raw.split('\n').filter((x) => x.includes(' at ')).slice(0, 2).join(' | '))
 truth.forEach((t, i) => {
   const [n, l] = t.split(':')
   const x = restored[i] || {}

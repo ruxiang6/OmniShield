@@ -10,12 +10,14 @@
 //     web/slb-kit.js             H5：白盒 + 安全键盘
 //     server/module-sign-private.pem、sign-module.mjs   动态模块（热更新）签名私钥与签名脚本（BK-076，只放发布服务器）
 //     ios/SLBModuleVerifier.{h,m}、安卓 com.slbshield.mod.ModuleVerifier   客户端模块校验（公钥编进源码）
+import { createPublicKey } from 'crypto'
 import { execFileSync } from 'child_process'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs'
 import { dirname, join } from 'path'
 import { fileURLToPath } from 'url'
 import { randomBytes } from 'crypto'
 import { generate } from './whitebox/whitebox.mjs'
+import { generateChannelKeys } from './channel/server/channel.mjs'
 import { generate as generateSM4 } from './whitebox/sm4wb.mjs'
 import { zipAdd } from '../cli.mjs'
 import { moduleKeys, iosSources, javaSource, SERVER_SIGN_JS } from './module/module.mjs'
@@ -133,6 +135,11 @@ export function buildKit({ out, key, sm4Key, moduleKey, platforms = ['android', 
   writeFileSync(join(out, 'server', 'module-sign-private.pem'), mk.privPem, { mode: 0o600 })
   writeFileSync(join(out, 'server', 'module-sign-public.der'), mk.spki)
   writeFileSync(join(out, 'server', 'sign-module.mjs'), SERVER_SIGN_JS)
+  // 通信加密组件（SlbChannel）：沿用已有的通道私钥（换密钥会让已发布的客户端全部连不上），否则新生成
+  const chPem = join(out, 'server', 'channel-private.pem')
+  const chKeys = existsSync(chPem) ? { privateKeyPem: readFileSync(chPem, 'utf8'), publicKeyBase64: createPublicKey(readFileSync(chPem, 'utf8')).export({ type: 'spki', format: 'der' }).toString('base64') } : generateChannelKeys()
+  writeFileSync(chPem, chKeys.privateKeyPem, { mode: 0o600 })
+  copyFileSync(join(HERE, 'channel', 'server', 'channel.mjs'), join(out, 'server', 'channel.mjs'))
   const res = { tables: join(out, 'whitebox', 'wb.bin'), moduleKey: join(out, 'server', 'module-sign-private.pem') }
   if (platforms.includes('android') && t) {
     const jd = join(out, '.build-mod', 'com', 'slbshield', 'mod')
@@ -154,6 +161,8 @@ export function buildKit({ out, key, sm4Key, moduleKey, platforms = ['android', 
     if (p === 'harmony') {
       for (const f of ['WhiteBox.ets', 'WhiteBoxSM4.ets', 'TxSign.ets']) copyFileSync(join(HERE, 'whitebox', 'runtime', f), join(out, p, f))
       copyFileSync(join(HERE, 'gm', 'harmony', 'SlbGm.ets'), join(out, p, 'SlbGm.ets'))
+      copyFileSync(join(HERE, 'channel', 'harmony', 'SlbChannel.ets'), join(out, p, 'SlbChannel.ets'))
+      writeFileSync(join(out, p, 'SlbChannelKey.ets'), `// 通信加密组件的服务端公钥（shield kit 生成；对应私钥在 server/channel-private.pem，只放服务端）\nexport const SLB_CHANNEL_SERVER_KEY: string = '${chKeys.publicKeyBase64}';\n`)
     }
     if (p === 'ios') {
       for (const f of ['slb_whitebox.c', 'slb_whitebox.h', 'slb_whitebox_sm4.c', 'slb_whitebox_sm4.h']) copyFileSync(join(HERE, 'whitebox', 'runtime', f), join(out, p, f))
