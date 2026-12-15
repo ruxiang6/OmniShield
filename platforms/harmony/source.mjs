@@ -17,7 +17,7 @@ const HERE = dirname(fileURLToPath(import.meta.url))
 import { harmonyGuard } from './guard.mjs'
 import { generate as wbGenerate } from '../../core/kits/whitebox/whitebox.mjs'
 import { memberRename, applyEdits } from './members.mjs'
-import { numericOperands } from './types.mjs'
+import { typeInfo } from './types.mjs'
 import { unzipTo } from '../../core/cli.mjs'
 
 const DEVECO = process.env.DEVECO_HOME || '/Applications/DevEco-Studio.app/Contents'
@@ -617,9 +617,13 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
     const mj = join(f.path.slice(0, f.path.indexOf('/src/main/ets/')), 'src', 'main', 'module.json5')
     f.lib = existsSync(mj) && /"type"\s*:\s*"(har|shared)"/.test(readFileSync(mj, 'utf8'))
   }
+  // 编译器类型信息（建在加固前的原文上；成员改名新名与原名等长，位置在改名后仍有效）：数值操作数、名字解析、组件基类成员名
+  const types = P.typeInfo !== false ? typeInfo(memberFiles.map((f) => ({ path: f.path, src: f.orig })), join(DEVECO, 'sdk')) : null
+  if (types) log.ok(`编译器类型信息：${types.count} 处加减乘两边确定为 number；成员引用由编译器解析`)
+  else if (P.typeInfo !== false) log.warn('编译器类型信息不可用，加减乘改写与成员改名退回本地规则')
   const applyMembers = () => {
     if (P.memberRename === false) return
-    const { result, count } = memberRename(arkts(), memberFiles.map((f) => ({ path: f.path, src: f.orig, lib: f.lib })), { sdkRoot: join(DEVECO, 'sdk'), exclude: memberExclude })
+    const { result, count } = memberRename(arkts(), memberFiles.map((f) => ({ path: f.path, src: f.orig, lib: f.lib })), { sdkRoot: join(DEVECO, 'sdk'), exclude: memberExclude, types })
     memberCount = count
     for (const f of memberFiles) {
       const r = result.get(f.path)
@@ -628,11 +632,6 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
     }
   }
   applyMembers()
-
-  // 编译器类型信息：两边都是 number 的加减乘操作数位置（建在加固前的文本上，与变换输入位置一致）
-  const typed = P.typeInfo !== false ? numericOperands(memberFiles.map((f) => ({ path: f.path, src: f.src })), join(DEVECO, 'sdk')) : null
-  if (typed) log.ok(`编译器类型信息：${typed.count} 处加减乘两边确定为 number（用于表达式改写）`)
-  else if (P.typeInfo !== false) log.warn('编译器类型信息不可用，加减乘改写退回本地推断')
 
   // 硬编码密钥白盒化（E-05）：每个模块一个密钥库（HAR / HSP 不能跨模块相对引用），每次加固随机白盒密钥
   const vaults = new Map()
@@ -686,7 +685,7 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
         writeFileSync(f.path, f.src)
         continue
       }
-      const r = transformArkTS(f.src, f.path, f.ex, { strings: P.strings !== false, cff: P.cff !== false, op: P.opaque !== false, rename: P.rename !== false, numbers: P.numbers !== false, expressions: P.expressions !== false, stringExclude: (P.stringExclude || []).map((x) => new RegExp(x)), rdbEncrypt: P.rdbEncrypt !== false, prefsImport: f.prefsImport, rawImport: f.rawImport, guardImport: f.guardImport, weave: P.weave ?? 2, keyVault: f.vault || null, keysImport: f.keysImport, numeric: typed ? typed.byFile.get(f.path) : null })
+      const r = transformArkTS(f.src, f.path, f.ex, { strings: P.strings !== false, cff: P.cff !== false, op: P.opaque !== false, rename: P.rename !== false, numbers: P.numbers !== false, expressions: P.expressions !== false, stringExclude: (P.stringExclude || []).map((x) => new RegExp(x)), rdbEncrypt: P.rdbEncrypt !== false, prefsImport: f.prefsImport, rawImport: f.rawImport, guardImport: f.guardImport, weave: P.weave ?? 2, keyVault: f.vault || null, keysImport: f.keysImport, numeric: types ? types.numeric.get(f.path) : null })
       f.table = r.table
       f.keyRefs = r.keyRefs || []
       f.lines = r.lines

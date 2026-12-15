@@ -41,7 +41,7 @@ function loadSdkNames(sdkRoot) {
 /**
  * files: [{ path, src, lib }]（lib = 库模块文件）；返回 Map(path → { edits: [{start,end,text}], renames: {新名: 原名} })
  */
-export function memberRename(ts, files, { sdkRoot, exclude = new Set() } = {}) {
+export function memberRename(ts, files, { sdkRoot, exclude = new Set(), types = null } = {}) {
   const sdk = loadSdkNames(sdkRoot)
   const parsed = files.map((f) => ({ f, sf: ts.createSourceFile(f.path, f.src, ts.ScriptTarget.Latest, true, f.path.endsWith('.ets') ? (ts.ScriptKind.ETS ?? ts.ScriptKind.TS) : ts.ScriptKind.TS) }))
   const isStruct = (n) => n.kind === ts.SyntaxKind.StructDeclaration
@@ -75,10 +75,13 @@ export function memberRename(ts, files, { sdkRoot, exclude = new Set() } = {}) {
   const containerOf = (n) => {
     for (let a = n.parent; a; a = a.parent) {
       if (isContainer(a)) return a
-      if (ts.isFunctionExpression(a) || ts.isFunctionDeclaration(a) || ts.isClassExpression(a) || ts.isObjectLiteralExpression(a)) return null // this 不再指向本类
+      // this 不再指向本类：普通函数、类表达式、对象字面量里的方法 / 访问器（对象字面量的属性值、箭头函数里 this 仍是本类）
+      if (ts.isFunctionExpression(a) || ts.isFunctionDeclaration(a) || ts.isClassExpression(a)) return null
+      if ((ts.isMethodDeclaration(a) || ts.isGetAccessor(a) || ts.isSetAccessor(a)) && a.parent && ts.isObjectLiteralExpression(a.parent)) return null
     }
     return null
   }
+  const norm = (p) => p.replace(/\\/g, '/')
   const exported = (c) => (ts.getModifiers?.(c) || c.modifiers || []).some((m) => m.kind === ts.SyntaxKind.ExportKeyword || m.kind === ts.SyntaxKind.DefaultKeyword)
   const result = new Map()
   // 新名字与原名等长（不改变文件里其他位置的偏移，自动回滚记录的位置仍然有效），且不与工程 / SDK 里任何名字重复
@@ -99,9 +102,13 @@ export function memberRename(ts, files, { sdkRoot, exclude = new Set() } = {}) {
   }
   let count = 0
   for (const [name, list] of decls) {
-    if (name.length < 3 || exclude.has(name) || LIFECYCLE.has(name) || sdk.has(name) || strings.has(name) || fieldNames.has(name) || sigNames.has(name)) continue
+    if (name.length < 3 || exclude.has(name) || LIFECYCLE.has(name) || strings.has(name) || fieldNames.has(name) || sigNames.has(name)) continue
     const conts = new Set(list.map((d) => d.container))
     const anyClass = list.some((d) => ts.isClassDeclaration(d.container))
+    // 与 SDK 同名：class 的实例可能按结构类型交给系统接口，一律不改；struct（ArkUI 组件）不会作为对象交给系统，
+    // 只需避开组件基类（生命周期、属性方法）里的名字——有编译器信息时用组件基类成员名，没有时退回整个 SDK 名字表
+    if (anyClass ? sdk.has(name) : types ? types.componentBaseNames.has(name) : sdk.has(name)) continue
+    const declKeys = new Map(list.map((d) => [`${norm(d.file.path)}:${d.method.name.getStart()}`, d]))
     if (anyClass && list.length !== 1) continue // class 有多处声明：可能是继承覆写
     if (list.some((d) => d.file.lib && exported(d.container))) continue
     if (list.some((d) => (ts.getModifiers?.(d.method) || d.method.modifiers || []).some((m) => m.kind === ts.SyntaxKind.AbstractKeyword || m.kind === ts.SyntaxKind.OverrideKeyword))) continue
@@ -129,6 +136,15 @@ export function memberRename(ts, files, { sdkRoot, exclude = new Set() } = {}) {
         if (st && ts.isIdentifier(p.expression) && list[0].container.name && p.expression.text === list[0].container.name.text) {
           plan.push({ node, file, cont: list[0].container })
           continue
+        }
+        // obj.method()：由编译器解析到本工程这个方法的声明才算本方法的引用
+        if (types) {
+          const k = types.declOf(file.path, node.getStart())
+          const d = k && declKeys.get(norm(k))
+          if (d) {
+            plan.push({ node, file, cont: d.container })
+            continue
+          }
         }
       }
       ok = false
