@@ -100,7 +100,9 @@ function hvigor(dir, task = 'assembleHap', module = '') {
   })
   const ok = /BUILD SUCCESSFUL/.test(out)
   const haps = ok ? findFiles(dir, (p) => p.endsWith('.hap') && p.includes('/build/')) : []
-  return { ok, errors, haps, tail: ok ? '' : lines.filter((l) => /Error Message|ArkTS:ERROR|error:/.test(l)).slice(0, 10).join('\n') || lines.slice(-20).join('\n') }
+  // LLVM 编译器级混淆（omni-clang）在代码生成阶段出错：错误位置是临时 IR 文件而不是源码，按源码行回退无效，交给调用方整体关闭
+  const llvm = !ok && /omni-clang|LLVM ERROR|error in backend|omni-cc-[^\s/]*\/in\.ll/.test(out)
+  return { ok, errors, haps, llvm, tail: ok ? '' : lines.filter((l) => /Error Message|ArkTS:ERROR|error:|LLVM ERROR/.test(l)).slice(0, 10).join('\n') || lines.slice(-20).join('\n') }
 }
 
 function findFiles(dir, pred, out = []) {
@@ -270,6 +272,46 @@ __attribute__((constructor(101))) void slbBind() {
     out.push(relative(root, dirname(cm)))
   }
   return out
+}
+
+/**
+ * LLVM 编译器级混淆（BK-041 / 046 / 047 / 048）接入鸿蒙原生模块：各 CMakeLists 里的库目标挂编译器启动器 bin/omni-clang，
+ * 仍由 DevEco 自带的 OHOS clang 编译，只是在 IR 层做指令替换 / 基本块分裂 / 虚假控制流 / 控制流间接化后再生成代码。
+ * 与源码级变换（字符串加密、平坦化等，在 .cpp 上做）叠加。harmony.llvmObf: false 关闭；{ passes, ratio, funcs } 调整。
+ * 产物仍是普通 .so（编译期变换，不涉及第三方虚拟机 / 运行时解密）。
+ */
+const LLVM_MARK = '# SLB-Shield：LLVM 编译器级混淆'
+function llvmObfOn(root, P, statsFile) {
+  const o = typeof P.llvmObf === 'object' ? P.llvmObf : {}
+  const passes = String(o.passes || 'sub,split,bcf,ind').replace(/[^\w,]/g, '')
+  const ratio = Math.min(1, Math.max(0.05, +(o.ratio ?? 0.6)))
+  const funcs = String(o.funcs || '').replace(/[^\w*?,.:$]/g, '')
+  const fwd = (x) => x.replace(/\\/g, '/')
+  const omni = fwd(join(HERE, '..', '..', 'bin', 'omni-clang'))
+  const launcher = (cxx) => [fwd(process.execPath), cxx ? omni + '++' : omni, `--omni-obf=${passes}`, `--omni-ratio=${ratio}`, ...(funcs ? [`--omni-funcs=${funcs}`] : []), `--omni-stats=${fwd(statsFile)}`].join(';')
+  const out = []
+  for (const cm of findFiles(root, (p) => /\/src\/main\/cpp\/CMakeLists\.txt$/.test(p) && !SKIP.test(relative(root, p)))) {
+    const txt = readFileSync(cm, 'utf8')
+    if (txt.includes(LLVM_MARK)) continue
+    const libs = [...txt.matchAll(/add_library\s*\(\s*([\w.-]+)\s+(SHARED|STATIC|OBJECT|MODULE)\b/gi)].map((m) => m[1])
+    if (!libs.length) continue
+    let add = `\n${LLVM_MARK}（${passes}，比例 ${ratio}）\n`
+    for (const l of libs) add += `set_target_properties(${l} PROPERTIES C_COMPILER_LAUNCHER "${launcher(false)}" CXX_COMPILER_LAUNCHER "${launcher(true)}")\n`
+    add += `${LLVM_MARK} 结束\n`
+    writeFileSync(cm, txt + add)
+    out.push(relative(root, dirname(cm)))
+  }
+  return out
+}
+function llvmObfOff(root) {
+  for (const cm of findFiles(root, (p) => /\/src\/main\/cpp\/CMakeLists\.txt$/.test(p) && !SKIP.test(relative(root, p)))) {
+    const txt = readFileSync(cm, 'utf8')
+    const a = txt.indexOf('\n' + LLVM_MARK)
+    if (a < 0) continue
+    const endTag = `${LLVM_MARK} 结束\n`
+    const b = txt.indexOf(endTag, a + 1)
+    writeFileSync(cm, txt.slice(0, a) + (b >= 0 ? txt.slice(b + endTag.length) : ''))
+  }
 }
 
 /**
@@ -624,6 +666,11 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
   if (napi.protectedLibs.length) log.ok(`NAPI 桥接层防护：${napi.protectedLibs.join('、')}（napi 导入槽 / 函数入口 / 本库代码段与磁盘比对）${napi.bridged.length ? `；结果接入运行时防护（${napi.bridged.join('、')}）` : ''}`)
   const bound = P.nativeBind !== false && P.native !== false ? nativeBind(outDir, P) : []
   if (bound.length) log.ok(`原生库防盗用：${bound.join('、')}（加载时核对 appId 中的包名，不符即终止）${P.nativeHide !== false ? '；单库模块隐藏符号、去符号表' : ''}`)
+  // LLVM 编译器级混淆（原生模块，叠加在源码级变换之上）
+  const llvmStats = join(tmpdir(), `shield-llvm-${buildId}.jsonl`)
+  rmSync(llvmStats, { force: true })
+  let llvmDirs = P.native !== false && P.llvmObf !== false ? llvmObfOn(outDir, P, llvmStats) : []
+  if (llvmDirs.length) log.ok(`LLVM 编译器级混淆：${llvmDirs.join('、')}（OHOS clang 生成 IR → 指令替换 / 基本块分裂 / 虚假控制流 / 控制流间接化 → 代码生成）`)
   // 原生模块 C/C++（src/main/cpp，第三方目录不处理）：复用 iOS 的 C/C++ 源到源变换（字符串加密 + 平坦化 + 虚假控制流）
   const cfiles = P.native === false ? [] : findFiles(outDir, (p) => /\/src\/main\/cpp\/.+\.(c|cc|cpp|cxx)$/.test(p) && !SKIP.test(relative(outDir, p)) && !/(^|\/)(third[-_]?party|thirdparty|vendor|external|deps)(\/|$)/i.test(relative(outDir, p)))
     .map((p) => ({ path: p, rel: relative(outDir, p), real: realpathSync(p), src: readFileSync(p, 'utf8'), ex: { strings: new Set(), noCff: new Set(), noAll: new Set() } }))
@@ -744,9 +791,17 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
       result = { ok: false, errors: pre.map((e) => ({ ...e, file: realpathSync(e.file) })), tail: pre.slice(0, 5).map((e) => `${e.file}:${e.line}: ${e.msg}`).join('\n') }
     } else {
       log.info(`第 ${attempt} 次编译验证…（ArkTS 字符串 ${totals.strings} 处，平坦化 ${totals.cff} 段 / ${totals.cffStmts} 条语句，虚假控制流 ${totals.op} 处${cfiles.length ? `；C/C++ 字符串 ${ctotals.strings} 处，平坦化 ${ctotals.cff} 段，虚假控制流 ${ctotals.op} 处，指令替换 ${ctotals.subst} 处` : ''}）`)
+      rmSync(llvmStats, { force: true }) // 统计只取最后一轮编译
       result = buildAll(outDir)
     }
     if (result.ok) break
+    if (result.llvm && llvmDirs.length) {
+      if (attempt >= 12) throw new Error(`编译失败且无法自动回滚：\n${result.tail}`)
+      log.warn(`LLVM 编译器级混淆在代码生成阶段出错，原生模块改为只做源码级变换后重试：${result.tail.split('\n')[0].slice(0, 160)}`)
+      llvmObfOff(outDir)
+      llvmDirs = []
+      continue
+    }
     for (const e of result.errors.slice(0, 4)) log.info(`  ${relative(outDir, e.file)}:${e.line}: ${e.msg.slice(0, 140)}`)
     let learned = 0
     const roundKeys = new Set()
@@ -895,6 +950,13 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
     })(),
     { level: memberCount ? 'ok' : 'info', id: 'members', msg: `成员方法名混淆：${memberCount} 个方法改为随机名（ArkGuard 保留的 @Builder 方法与系统 API 同名方法中，能证明只在本类内引用的部分；字符串里出现过、接口里声明过、可能覆写的都不改）${memberExclude.size ? `；编译验证退回 ${memberExclude.size} 个` : ''}` },
     { level: 'ok', id: 'deep', msg: `深度混淆：局部名称（参数 / 变量 / 局部函数）改名 ${totals.renamed} 个，整数常量改写 ${totals.numbers} 处，位运算表达式改写 ${totals.mba} 处，加减乘改写 ${totals.arith} 处（只改写可证明为数值的表达式）${(P.stringExclude || []).length ? `；字符串加密排除规则 ${P.stringExclude.length} 条（正则）` : ''}` },
+    ...(llvmDirs.length ? [(() => {
+      // 同一源文件可能被编译多次（后续 ArkGuard / 库模块编译）：按源文件取最后一条
+      const last = new Map()
+      if (existsSync(llvmStats)) for (const l of readFileSync(llvmStats, 'utf8').split('\n').filter(Boolean)) last.set(JSON.parse(l).src, JSON.parse(l))
+      const t = [...last.values()].reduce((a, r) => ({ files: a.files + 1, funcs: a.funcs + r.funcs, sub: a.sub + r.sub, split: a.split + r.split, bcf: a.bcf + r.bcf, ind: a.ind + r.ind }), { files: 0, funcs: 0, sub: 0, split: 0, bcf: 0, ind: 0 })
+      return { level: 'ok', id: 'llvm', msg: `LLVM 编译器级混淆（OHOS clang，IR 层）：${t.files} 个源文件、${t.funcs} 个函数——指令替换 ${t.sub} 处、基本块分裂 ${t.split} 处、虚假控制流 ${t.bcf} 处、控制流间接化 ${t.ind} 处（叠加在源码级字符串加密 / 平坦化之上；开启间接化时代码生成用 -O0，性能敏感可设 harmony.llvmObf.passes = "sub,split,bcf"）` }
+    })()] : []),
     ...(napi.renamed.length || napi.protectedLibs.length ? [{ level: 'ok', id: 'napi', msg: `NAPI 调用层：${napi.renamed.length ? `接口名混淆 ${napi.renamed.reduce((a, r) => a + r.names.length, 0)} 个（${napi.renamed.map((r) => r.lib).join('、')}；C 注册 / 声明 / ArkTS 调用同步）` : '接口名未混淆'}${napi.skipped.length ? `，${napi.skipped.map((x) => x.lib).join('、')} 因用法无法追踪保留原名` : ''}；桥接层 hook 检测（napi 导入槽指向、napi 函数入口与磁盘比对）+ 本库代码段完整性：${napi.protectedLibs.join('、')}${napi.bridged.length ? '，命中按「注入」处置' : ''}` }] : []),
     ...(cfiles.length ? [{ level: 'ok', id: 'native', msg: `C/C++ 原生代码（${cfiles.length} 个文件）：字符串加密 ${ctotals.strings} 处，控制流平坦化 ${ctotals.cff} 段 / ${ctotals.cffStmts} 条语句（最小 2 条语句切块），虚假控制流 ${ctotals.op} 处，位运算指令替换 ${ctotals.subst} 处（运行时 volatile 密钥对，编译器无法折回）` }] : []),
     { level: excluded ? 'warn' : 'ok', id: 'rollback', msg: `编译验证 ${attempt} 次，自动回滚 ${excluded} 处` },

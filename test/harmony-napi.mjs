@@ -1,6 +1,6 @@
 // 鸿蒙 NAPI 调用层防护实测：工程副本里加原生模块（fixtures/harmony-napi：接口 addNumbers / signOrder / nativeVersion / hookSim）
 //   功能：原版与加固版页面上的原生调用结果逐字一致（默认导入 napi.x 与按名导入 { signOrder } 两种用法）
-//   静态：加固版 .so 与 modules.abc 里不再出现接口名；.so 里的密钥串不再明文
+//   静态：加固版 .so 与 modules.abc 里不再出现接口名；.so 里的密钥串不再明文；LLVM 编译器级混淆后 .so 控制流复杂度对比
 //   检测：加固版正常运行无误报；模拟 inline hook（改系统 libace_napi 中 napi 函数入口）→ native:inline:…；模拟 PLT / GOT hook（改本库 napi_get_value_double 导入槽）→ 防护命中 native:got:…；
 //         尝试改本库代码段 → 系统允许则命中 native:text，系统拒绝（代码签名保护）如实记录
 // 用法：node test/harmony-napi.mjs <鸿蒙工程目录>（需连接鸿蒙模拟器 / 设备）
@@ -77,7 +77,8 @@ const harden = (W) => {
   rmSync(out, { recursive: true, force: true })
   const r = spawnSync(process.execPath, [join(SHIELD, 'shield.mjs'), 'harden', W, '--out', out, '--policy', pol], { encoding: 'utf8', maxBuffer: 64 << 20 })
   if (r.status !== 0) throw new Error(`加固失败：${(r.stdout + r.stderr).slice(-2000)}`)
-  console.log((r.stdout.match(/NAPI[^\n]*/g) || []).map((l) => '  · ' + l).join('\n'))
+  console.log((r.stdout.match(/(NAPI|LLVM)[^\n]*/g) || []).map((l) => '  · ' + l.slice(0, 200)).join('\n'))
+  harden.last = r.stdout
   return out
 }
 const hapOf = (dir) => find(dir, (p) => /\/outputs\//.test(p) && p.endsWith('.hap'))[0]
@@ -109,6 +110,12 @@ const unpack = (dir) => {
   const so = find(d, (p) => p.endsWith('libnapidemo.so'))[0]
   const abc = find(d, (p) => p.endsWith('modules.abc'))[0]
   const r = { so: so ? readFileSync(so).toString('latin1') : '', abc: abc ? readFileSync(abc).toString('latin1') : '' }
+  // 控制流复杂度：反汇编里的间接跳转（br xN）、条件分支与总指令数
+  const OBJ = join(DEVECO, 'sdk/default/openharmony/native/llvm/bin/llvm-objdump')
+  const dis = so && existsSync(OBJ) ? spawnSync(OBJ, ['-d', so], { encoding: 'utf8', maxBuffer: 64 << 20 }).stdout || '' : ''
+  r.ind = (dis.match(/\tbr\tx\d+/g) || []).length
+  r.cond = (dis.match(/\t(b\.\w+|cbn?z|tbn?z)\t/g) || []).length
+  r.insns = (dis.match(/^\s+[0-9a-f]+:\s/gm) || []).length
   rmSync(d, { recursive: true, force: true })
   return r
 }
@@ -131,6 +138,15 @@ const names = ['addNumbers', 'signOrder', 'nativeVersion', 'hookSim']
 check('原版 .so / modules.abc 中接口名明文可见（对照）', names.every((n) => so.so.includes(n)) && names.slice(0, 3).every((n) => so.abc.includes(n)) && so.so.includes('NAPI-SECRET-9931'))
 check('加固版 .so 中接口名与密钥串不再明文出现', sh.so.length > 0 && !names.some((n) => sh.so.includes(n)) && !sh.so.includes('NAPI-SECRET-9931'), names.filter((n) => sh.so.includes(n)).join(',') + (sh.so.includes('NAPI-SECRET-9931') ? ' NAPI-SECRET-9931' : ''))
 check('加固版 modules.abc 中接口名不再出现（ArkTS 调用处同步改名）', sh.abc.length > 0 && !names.some((n) => sh.abc.includes(n)), names.filter((n) => sh.abc.includes(n)).join(','))
+check('LLVM 编译器级混淆生效（报告有统计，.so 间接跳转 / 条件分支 / 指令数明显增加）', /LLVM 编译器级混淆（OHOS clang，IR 层）：\d+ 个源文件/.test(harden.last || '') && sh.ind > so.ind + 20 && sh.cond > so.cond * 2, `间接跳转 ${so.ind} → ${sh.ind}，条件分支 ${so.cond} → ${sh.cond}，指令 ${so.insns} → ${sh.insns}`)
+// LLVM 层出错时整体回退（OMNI_TEST_FAIL 让 omni-clang 模拟代码生成失败）：加固仍成功，原生模块只做源码级变换，结果照常
+{
+  const out = W + '-llvmfail'
+  rmSync(out, { recursive: true, force: true })
+  const r = spawnSync(process.execPath, [join(SHIELD, 'shield.mjs'), 'harden', W, '--out', out, '--no-baseline', '--policy', W + '.json'], { encoding: 'utf8', maxBuffer: 64 << 20, env: { ...process.env, OMNI_TEST_FAIL: '1' } })
+  const lf = r.status === 0 ? run(out, 10) : { summary: '' }
+  check('LLVM 层出错 → 自动关闭 LLVM 混淆重试，加固成功、结果与原版一致', r.status === 0 && /LLVM 编译器级混淆在代码生成阶段出错/.test(r.stdout) && !/LLVM 编译器级混淆（OHOS clang，IR 层）/.test(r.stdout) && lf.summary === o.summary, r.status ? (r.stdout + r.stderr).slice(-300) : lf.summary)
+}
 // 正样本：PLT / GOT hook
 const G = harden(prepare('got', 'got'))
 const g = run(G, 40)
