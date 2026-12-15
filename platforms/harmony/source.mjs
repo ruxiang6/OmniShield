@@ -73,9 +73,10 @@ function buildAll(dir) {
   return { ...r, hars, hsps }
 }
 
+// 构建产品 / 模式：默认 default + release；构建插件按客户本次构建的产品与模式传入（SHIELD_HARMONY_PRODUCT / SHIELD_HARMONY_BUILDMODE）
 function hvigor(dir, task = 'assembleHap', module = '') {
   const env = devEnv()
-  const r = spawnSync(DNODE, [join(DEVECO, 'tools', 'hvigor', 'bin', 'hvigorw.js'), '--mode', 'module', ...(module ? ['-p', `module=${module}`] : []), '-p', 'product=default', '-p', 'buildMode=release', task, '--no-daemon'], { cwd: dir, env, encoding: 'utf8', maxBuffer: 256 << 20 })
+  const r = spawnSync(DNODE, [join(DEVECO, 'tools', 'hvigor', 'bin', 'hvigorw.js'), '--mode', 'module', ...(module ? ['-p', `module=${module}`] : []), '-p', `product=${process.env.SHIELD_HARMONY_PRODUCT || 'default'}`, '-p', `buildMode=${process.env.SHIELD_HARMONY_BUILDMODE || 'release'}`, task, '--no-daemon'], { cwd: dir, env, encoding: 'utf8', maxBuffer: 256 << 20 })
   const out = ((r.stdout || '') + (r.stderr || '')).replace(/\x1b\[[0-9;]*m/g, '')
   const errors = []
   const lines = out.split('\n')
@@ -863,8 +864,13 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
     writeFileSync(join(hd, 'lines.json'), JSON.stringify(lm))
     const maps = {}
     const names = {}
-    for (const sm of findFiles(outDir, (p) => /\/build\/default\/cache\/default\/default@CompileArkTS\/esmodule\/release\/sourceMaps\.map$/.test(p))) Object.assign(maps, JSON.parse(readFileSync(sm, 'utf8')))
-    for (const nc of findFiles(outDir, (p) => /\/obfuscation\/nameCache\.json$/.test(p) && /\/build\//.test(p))) Object.assign(names, JSON.parse(readFileSync(nc, 'utf8')))
+    // 只取本次构建的产品 / 模式下的映射（build/<产品>/cache/<目标>/<目标>@CompileArkTS/esmodule/<模式>/）：多产品工程里其他产品的旧缓存不能混进来
+    const prod = process.env.SHIELD_HARMONY_PRODUCT || 'default'
+    const bmode = process.env.SHIELD_HARMONY_BUILDMODE || 'release'
+    const inProd = (p) => p.replace(/\\/g, '/').includes(`/build/${prod}/`)
+    for (const sm of findFiles(outDir, (p) => inProd(p) && p.replace(/\\/g, '/').includes(`@CompileArkTS/esmodule/${bmode}/`) && p.endsWith('sourceMaps.map'))) Object.assign(maps, JSON.parse(readFileSync(sm, 'utf8')))
+    for (const nc of findFiles(outDir, (p) => inProd(p) && /[\\/]obfuscation[\\/]nameCache\.json$/.test(p))) Object.assign(names, JSON.parse(readFileSync(nc, 'utf8')))
+    if (!Object.keys(maps).length) log.warn(`没有找到产品 ${prod}（${bmode}）的编译器 sourceMaps，崩溃堆栈只能按加固行号映射还原`)
     writeFileSync(join(hd, 'sourceMaps.json'), JSON.stringify(maps))
     writeFileSync(join(hd, 'nameCache.json'), JSON.stringify(names))
   } catch (e) {

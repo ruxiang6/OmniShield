@@ -1,7 +1,8 @@
 {
-  "_说明": "enable：是否加固；buildModes：在哪些构建模式下加固（默认只在 release，运行 / 调试仍是原版，不拖慢开发）；policy：策略文件（slbshield 目录下，可选，不存在则用默认策略）；failOnError：加固失败时构建失败（true，推荐）或输出原包（false）",
+  "_说明": "enable：是否加固；buildModes：在哪些构建模式下加固（默认只在 release，运行 / 调试仍是原版，不拖慢开发）；policy：策略文件（slbshield 目录下，可选，不存在则用默认策略）；failOnError：加固失败时构建失败（true，推荐）或输出原包（false）；keepWork：保留临时加固目录（默认构建结束即删除，里面有源码副本，只在排查问题时打开）",
   "enable": true,
   "buildModes": ["release"],
   "policy": "policy.json",
-  "failOnError": true
+  "failOnError": true,
+  "keepWork": false
 }

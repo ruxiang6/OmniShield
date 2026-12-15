@@ -14,7 +14,7 @@ export function pack(outDir = join(HERE, 'dist')) {
   const stage = join(tmpdir(), 'slbshield-plugin-stage', name)
   rmSync(stage, { recursive: true, force: true })
   mkdirSync(join(stage, 'slbshield'), { recursive: true })
-  for (const f of ['hvigor.ts', 'config.json', '.gitignore']) cpSync(join(HERE, 'slbshield', f), join(stage, 'slbshield', f))
+  for (const f of ['hvigor.ts', 'config.json', '.gitignore', 'restack.mjs']) cpSync(join(HERE, 'slbshield', f), join(stage, 'slbshield', f))
   cpSync(engineDir(), join(stage, 'slbshield', 'engine'), { recursive: true })
   for (const f of ['lib.mjs', 'install.mjs', 'README.md']) cpSync(join(HERE, f), join(stage, f))
   for (const f of ['安装到鸿蒙工程（Mac双击）.command', '从鸿蒙工程移除（Mac双击）.command']) cpSync(join(HERE, 'scripts', f), join(stage, f))

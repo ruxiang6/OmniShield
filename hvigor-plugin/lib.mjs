@@ -28,10 +28,12 @@ export function engineDir() {
   rmSync(out, { recursive: true, force: true })
   mkdirSync(out, { recursive: true })
   for (const k of ENGINE_KEEP) if (existsSync(join(oss, k))) cpSync(join(oss, k), join(out, k), { recursive: true, filter: (s) => !ENGINE_SKIP.test(s.slice(oss.length).replace(/\\/g, '/')) })
-  // 唯一的运行依赖 fflate（纯 JS 的 zip 库，MIT）：随引擎附带，客户机器不用 npm install
-  const ff = [join(SHIELD, 'node_modules', 'fflate'), join(SHIELD, '..', '..', 'node_modules', 'fflate')].find((d) => existsSync(join(d, 'package.json')))
-  if (!ff) throw new Error('找不到 fflate（在仓库根目录 npm install）')
-  for (const k of ['package.json', 'LICENSE', 'lib', 'esm']) if (existsSync(join(ff, k))) cpSync(join(ff, k), join(out, 'node_modules', 'fflate', k), { recursive: true })
+  // 运行依赖（纯 JS，随引擎附带，客户机器不用 npm install）：fflate（zip，MIT）、source-map-js（崩溃堆栈还原，BSD-3）
+  for (const dep of ['fflate', 'source-map-js']) {
+    const d = [join(SHIELD, 'node_modules', dep), join(SHIELD, '..', '..', 'node_modules', dep)].find((x) => existsSync(join(x, 'package.json')))
+    if (!d) throw new Error(`找不到依赖 ${dep}（在仓库根目录 npm install）`)
+    cpSync(d, join(out, 'node_modules', dep), { recursive: true, filter: (s) => !/(^|[\\/])(test|tests|\.github)([\\/]|$)/.test(s.slice(d.length)) })
+  }
   return out
 }
 
@@ -72,6 +74,7 @@ export function install(dir) {
   mkdirSync(home, { recursive: true })
   cpSync(join(HERE, 'slbshield', 'hvigor.ts'), join(home, 'hvigor.ts'))
   cpSync(join(HERE, 'slbshield', '.gitignore'), join(home, '.gitignore'))
+  cpSync(join(HERE, 'slbshield', 'restack.mjs'), join(home, 'restack.mjs'))
   if (!existsSync(join(home, 'config.json'))) cpSync(join(HERE, 'slbshield', 'config.json'), join(home, 'config.json'))
   rmSync(join(home, 'engine'), { recursive: true, force: true })
   cpSync(engine, join(home, 'engine'), { recursive: true })
@@ -91,6 +94,6 @@ export function uninstall(dir) {
     writeFileSync(f, readFileSync(f, 'utf8').replace(IMPORT + '\n', '').replace(/slbShield\(\),?\s*/g, ''))
   }
   const home = join(dir, 'slbshield')
-  for (const k of ['engine', 'hvigor.ts', 'config.json', '.gitignore', 'reports']) rmSync(join(home, k), { recursive: true, force: true })
+  for (const k of ['engine', 'hvigor.ts', 'restack.mjs', 'config.json', '.gitignore', 'reports']) rmSync(join(home, k), { recursive: true, force: true })
   return { home }
 }
