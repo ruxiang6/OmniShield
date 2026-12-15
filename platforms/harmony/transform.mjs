@@ -290,6 +290,30 @@ export function transformArkTS(src, fileName, ex, opts = {}) {
       else flush()
     }
     flush()
+    // 嵌套代码块（if 分支、循环体、try / catch / finally、箭头函数体）里连续 2 条以上的语句也平坦化；内层先生成、再整体嵌进外层
+    if (opts.nestedCff !== false) {
+      const nested = (n) => {
+        if (n !== f.body && (ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isMethodDeclaration(n) || ts.isConstructorDeclaration(n) || ts.isGetAccessor(n) || ts.isSetAccessor(n) || ts.isClassLike(n))) return
+        if (ts.isBlock(n) && n !== f.body) {
+          let r = []
+          const fl = () => {
+            if (r.length >= 2) {
+              blocks.push({ start: r[0].getStart(), end: r.at(-1).end, run: r.slice() })
+              stats.cff++
+              stats.cffStmts += r.length
+            }
+            r = []
+          }
+          for (const s of n.statements) {
+            if (flattenable(ts, s)) r.push(s)
+            else fl()
+          }
+          fl()
+        }
+        ts.forEachChild(n, nested)
+      }
+      ts.forEachChild(f.body, nested)
+    }
   }
 
   // 应用编辑并记录锚点 [输出偏移, 原文偏移, 是否逐字对应]（用于生成行号映射，还原崩溃堆栈）
@@ -311,21 +335,23 @@ export function transformArkTS(src, fileName, ex, opts = {}) {
   }
   const final = []
   const used = new Set()
-  for (const b of blocks) {
-    if (!b.run) {
-      final.push(b)
-      continue
-    }
+  // 先生成小的（内层）状态机，外层的每条语句把已生成的内层状态机、虚假分支插入、细粒度编辑一并并入
+  const runs = blocks.filter((b) => b.run).sort((x, y) => x.end - x.start - (y.end - y.start))
+  for (const b of runs) {
     const piece = (s) => {
-      const inner = [...composite, ...strEdits.filter((e) => !e.inComposite)].filter((e) => e.start >= s.getStart() && e.end <= s.end)
-      inner.forEach((e) => used.add(e))
-      return { ...apply(src.slice(s.getStart(), s.end), s.getStart(), inner), orig: s.getStart() }
+      const inner = [...composite, ...strEdits.filter((e) => !e.inComposite), ...blocks.filter((x) => x !== b && !used.has(x) && x.text !== undefined && x.start >= s.getStart() && x.end <= s.end)]
+        .filter((e) => e.start >= s.getStart() && e.end <= s.end && !used.has(e))
+      // 去掉被更大编辑完全包含的编辑（它们已在那个编辑的文本里）
+      const top = inner.filter((e) => !inner.some((o) => o !== e && o.start <= e.start && o.end >= e.end && (o.start < e.start || o.end > e.end) && o.run))
+      top.forEach((e) => used.add(e))
+      inner.forEach((e) => { if (blocks.some((o) => o.run && o !== e && top.includes(o) && o.start <= e.start && o.end >= e.end)) used.add(e) })
+      return { ...apply(src.slice(s.getStart(), s.end), s.getStart(), top), orig: s.getStart() }
     }
-    const cf = emitCff(b.run.map(piece))
+    const cf = emitCff(b.run.map(piece), tag)
     b.text = cf.text
     b.anchors = cf.anchors
-    final.push(b)
   }
+  for (const b of blocks) if (!used.has(b) && b.text !== undefined) final.push(b)
   for (const e of [...composite, ...strEdits.filter((x) => !x.inComposite)]) if (!used.has(e) && !blocks.some((b) => b.run && e.start >= b.start && e.end <= b.end)) final.push(e)
   const ap = apply(src, 0, final)
   let code = ap.out
@@ -334,7 +360,7 @@ export function transformArkTS(src, fileName, ex, opts = {}) {
     anchors = shiftAnchors(anchors, code, next)
     code = next
   }
-  if (table.length || stats.op || rdbUsed) step(injectHelper(ts, code, fileName, tag, table, rdbUsed))
+  if (table.length || stats.op || stats.cff || rdbUsed) step(injectHelper(ts, code, fileName, tag, table, rdbUsed))
   if (woven && !/import\s*\{[^}]*\bSlbGuard\b/.test(src)) step(`import { SlbGuard } from '${opts.guardImport}';\n` + code)
   if (keysUsed) step(`import { SlbKeys } from '${opts.keysImport}';\n` + code)
   if (prefsUsed || rawUsed) {
@@ -508,7 +534,7 @@ function deepEdits(ts, sf, src, fns, ex, opts, stats, fnOf) {
   }
   // 加减乘（A-10）：只改写两边都能证明是 number 的表达式（+ 可能是字符串拼接，类型不明一律不动）。
   // 改写只用取负，IEEE 754 下逐位精确（含 -0 / NaN / Infinity），且保持 A 先于 B 求值：
-  //   A + B → A - (-B) | -((-A) - B)；A - B → A + (-B) | -((-A) + B)；A * B → -(A * (-B)) | -((-A) * B) | (-A) * (-B)
+  //   A + B → A - (-B) 及其多重取负；A - B → A + (-B) 及其多重取负；A * B → -(A * (-B)) | -((-A) * B) | (-A) * (-B)（乘法符号规则含 ±0 精确）
   if (opts.expressions !== false && opts.arith !== false) {
     const NUM = ts.SyntaxKind.NumberKeyword
     const ARITH = new Set([ts.SyntaxKind.PlusToken, ts.SyntaxKind.MinusToken, ts.SyntaxKind.AsteriskToken])
@@ -617,8 +643,9 @@ function deepEdits(ts, sf, src, fns, ex, opts, stats, fnOf) {
         const B = gen(e.right)
         count++
         const k = e.operatorToken.kind
-        if (k === ts.SyntaxKind.PlusToken) return pick([`(${A} - (-${B}))`, `(-((-${A}) - ${B}))`])
-        if (k === ts.SyntaxKind.MinusToken) return pick([`(${A} + (-${B}))`, `(-((-${A}) + ${B}))`])
+        // 加减只用按定义精确的形式（x - y ≡ x + (-y)，-(-x) ≡ x）；-((-a) - b) 之类在结果为 0 时会得到 -0，不能用
+        if (k === ts.SyntaxKind.PlusToken) return pick([`(${A} - (-${B}))`, `((-(-${A})) - (-${B}))`, `(${A} - (-(-(-${B}))))`])
+        if (k === ts.SyntaxKind.MinusToken) return pick([`(${A} + (-${B}))`, `((-(-${A})) + (-${B}))`, `(${A} + (-(-(-${B}))))`])
         return pick([`(-(${A} * (-${B})))`, `(-((-${A}) * ${B}))`, `((-${A}) * (-${B}))`])
       }
       if (ts.isBinaryExpression(e)) return `(${gen(e.left)} ${e.operatorToken.getText()} ${gen(e.right)})`
@@ -691,7 +718,7 @@ function lineMap(src, code, anchors) {
   return out
 }
 
-function emitCff(pieces) {
+function emitCff(pieces, tag) {
   const stmts = pieces.map((p) => p.out)
   const K = r31()
   const st = stmts.map(() => r31())
@@ -716,7 +743,9 @@ function emitCff(pieces) {
     add(`${i ? '\n' : ''}        case ${c.v}: {\n          `, pc.orig)
     for (const [o, g, x] of pc.anchors) anchors.push([text.length + o, g, x])
     text += c.s
-    add(`\n          ${v} = ${c.next};\n          break;\n        }`, pc.orig)
+    // 下一个状态 = 当前状态 ⊕ 差值 + 恒为 0 的数论表达式（运行时变化的状态参与计算，静态分析须先证明其恒为 0）
+    const cur = st[stmts.indexOf(c.s)]
+    add(tag ? `\n          ${v} = (${v} ^ ${(cur ^ c.next) >>> 0}) + ${tag}.z(${r31()});\n          break;\n        }` : `\n          ${v} = ${c.next};\n          break;\n        }`, pc.orig)
   })
   add(`\n        default: {\n          ${v} = ${END};\n          break;\n        }\n      }\n    }`, pieces[pieces.length - 1].orig)
   return { text, anchors }
@@ -724,41 +753,127 @@ function emitCff(pieces) {
 
 /** 辅助类放在最后一个 import 之后（class 不提升，必须在模块顶层代码使用之前定义） */
 function injectHelper(ts, code, fileName, tag, table, rdb = false) {
-  const key = [...randomBytes(17)]
+  const R = () => randomBytes(4).readUInt32BE(0) & 0x7fffffff
+  // 字符串加密（每个文件随机选算法）：每个字符串一条独立密钥流，种子 = (序号+1)×乘数 ⊕ 盐；盐拆成三份、运行时才合成
+  const sa = R()
+  const sb = R()
+  const sc = R()
+  const salt = ((sa ^ sb) + Math.imul(sc, 3)) >>> 0
+  const mul = R() | 1
+  const gen = randomBytes(1)[0] % 3 // 0 xorshift32；1 线性同余（取高 16 位）；2 mulberry32
+  const mix = randomBytes(1)[0] % 2 // 0 异或；1 模 65536 加
+  const om = R() & 0xfffffff
+  const lm = R() & 0xffff
+  const step = (x) => {
+    if (gen === 0) {
+      x ^= x << 13
+      x ^= x >>> 17
+      x ^= x << 5
+      x >>>= 0
+      return [x, x & 0xffff]
+    }
+    if (gen === 1) {
+      x = (Math.imul(x, 1664525) + 1013904223) >>> 0
+      return [x, x >>> 16]
+    }
+    x = (x + 0x6d2b79f5) >>> 0
+    let t = Math.imul(x ^ (x >>> 15), x | 1)
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+    return [x, ((t ^ (t >>> 14)) >>> 0) & 0xffff]
+  }
   const data = []
   const off = []
   const len = []
   table.forEach((t, i) => {
-    off.push(data.length)
-    len.push(t.val.length)
-    for (let j = 0; j < t.val.length; j++) data.push(t.val.charCodeAt(j) ^ key[(j * 13 + i) % key.length])
+    off.push((data.length ^ om) >>> 0)
+    len.push((t.val.length ^ lm) >>> 0)
+    let x = (Math.imul(i + 1, mul) ^ salt) >>> 0 || 0x6d2b79f5
+    for (let j = 0; j < t.val.length; j++) {
+      let k
+      ;[x, k] = step(x)
+      const c = t.val.charCodeAt(j)
+      data.push(mix === 0 ? c ^ k : (c - k) & 0xffff)
+    }
   })
+  const stepSrc = [
+    `x ^= x << 13;\n      x ^= x >>> 17;\n      x ^= x << 5;\n      x = x >>> 0;\n      const k: number = x & 0xffff;`,
+    `x = (Math.imul(x, 1664525) + 1013904223) >>> 0;\n      const k: number = x >>> 16;`,
+    `x = (x + 0x6d2b79f5) >>> 0;\n      let t: number = Math.imul(x ^ (x >>> 15), x | 1);\n      t = t ^ (t + Math.imul(t ^ (t >>> 7), t | 61));\n      const k: number = ((t ^ (t >>> 14)) >>> 0) & 0xffff;`
+  ][gen]
+  const mixSrc = mix === 0 ? `${tag}.d[o + j] ^ k` : `(${tag}.d[o + j] + k) & 0xffff`
+  // 虚假分支：4 种数论恒等式按调用处轮换（恒为假），判断用的状态每次调用都变化，工具无法当作常量折叠
+  const ord = [0, 1, 2, 3].sort(() => randomBytes(1)[0] - 128)
+  const preds = [
+    `((x * x * x - x) % 3) !== 0`,
+    `(7 * y * y - 1) === x * x`,
+    `(((x | 1) * (x | 1)) & 7) !== 1`,
+    `((x * (x + 1) * (x + 2)) % 6) !== 0`
+  ]
+  const zeros = [`(x * x * x - x) % 3`, `(x * (x + 1)) & 1`, `(((x | 1) * (x | 1)) & 7) - 1`, `(x * (x + 1) * (x + 2)) % 6`]
+  // 垃圾代码：每个文件随机生成一段运算，结果写进无副作用的变量
+  const ops = ['a = (Math.imul(a, %d) + %d) & 0x7fffffff;', 'a = a ^ ((a << %s) & 0x7fffffff);', 'a = (a + (a >>> %s) + %d) & 0x7fffffff;', 'b = (b + a * %s) % 2147483647;', 'a = a % %d + b;']
+  const junk = Array.from({ length: 3 + (randomBytes(1)[0] % 3) }, () => {
+    const o = ops[randomBytes(1)[0] % ops.length]
+    return o.replace(/%d/g, () => String((R() % 9973) + 3)).replace(/%s/g, () => String((randomBytes(1)[0] % 11) + 1))
+  }).join('\n      ')
   const helper = `
-/* SLB-Shield：字符串加密 + 不透明谓词（自动生成） */
+/* SLB-Shield：字符串加密 + 不透明谓词（自动生成，每个文件不同） */
 class ${tag} {
   private static d: number[] = [${data.join(', ')}];
   private static o: number[] = [${off.join(', ')}];
   private static l: number[] = [${len.join(', ')}];
-  private static k: number[] = [${key.join(', ')}];
-  private static m: Map<number, string> = new Map<number, string>();
-  private static seed: number = (Date.now() ^ 0x5bd1e995) & 0x7fffffff;
+  private static p1: number = ${sa};
+  private static p2: number = ${sb};
+  private static p3: number = ${sc};
+  private static q: number = (Date.now() ^ ${R()}) & 0x7fffffff;
+  private static w: number = 0;
+  private static salt(): number {
+    return ((${tag}.p1 ^ ${tag}.p2) + Math.imul(${tag}.p3, 3)) >>> 0;
+  }
   static s(i: number): string {
-    const c: string | undefined = ${tag}.m.get(i);
-    if (c !== undefined) {
-      return c;
+    const o: number = (${tag}.o[i] ^ ${om}) >>> 0;
+    const n: number = (${tag}.l[i] ^ ${lm}) >>> 0;
+    let x: number = (Math.imul(i + 1, ${mul}) ^ ${tag}.salt()) >>> 0;
+    if (x === 0) {
+      x = 0x6d2b79f5;
     }
     let r: string = '';
-    const o: number = ${tag}.o[i];
-    const n: number = ${tag}.l[i];
     for (let j: number = 0; j < n; j++) {
-      r += String.fromCharCode(${tag}.d[o + j] ^ ${tag}.k[(j * 13 + i) % ${tag}.k.length]);
+      ${stepSrc}
+      r += String.fromCharCode(${mixSrc});
     }
-    ${tag}.m.set(i, r);
     return r;
   }
+  private static next(k: number): number {
+    ${tag}.q = (Math.imul(${tag}.q, 1103515245) + 12345 + k) & 0x7fffffff;
+    return (${tag}.q & 0x3ff) + 2;
+  }
   static op(k: number): boolean {
-    const x: number = (${tag}.seed ^ k) & 0xffff;
-    return ((x * (x + 1)) & 1) === 1;
+    const x: number = ${tag}.next(k);
+    const y: number = x ^ 0x2a5;
+    switch (k & 3) {
+      case ${ord[0]}:
+        return ${preds[0]};
+      case ${ord[1]}:
+        return ${preds[1]};
+      case ${ord[2]}:
+        return ${preds[2]};
+      default:
+        return ${preds[3]};
+    }
+  }
+  static z(k: number): number {
+    const x: number = ${tag}.next(k);
+    switch (k & 3) {
+      case ${ord[1]}:
+        return ${zeros[0]};
+      case ${ord[2]}:
+        return ${zeros[1]};
+      case ${ord[3]}:
+        return ${zeros[2]};
+      default:
+        return ${zeros[3]};
+    }
   }
 ${rdb ? `  static rdb(ctx: slbCm${tag}.Context, cfg: slbRs${tag}.StoreConfig): slbRs${tag}.StoreConfig {
     if (cfg.encrypt === undefined) {
@@ -775,13 +890,12 @@ ${rdb ? `  static rdb(ctx: slbCm${tag}.Context, cfg: slbRs${tag}.StoreConfig): s
     return cfg;
   }
 ` : ''}  static junk(k: number): void {
-    let a: number = k;
-    for (let i: number = 0; i < (a & 7); i++) {
-      a = (a * 31 + i) & 0x7fffffff;
+    let a: number = k & 0x7fffffff;
+    let b: number = ${tag}.w;
+    for (let i: number = 0; i < ((a & 3) + 1); i++) {
+      ${junk}
     }
-    if (a === 0x5a5a5a5a) {
-      throw new Error();
-    }
+    ${tag}.w = (a ^ b) & 0xffff;
   }
 }
 `

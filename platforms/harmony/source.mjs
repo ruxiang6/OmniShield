@@ -673,6 +673,10 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
     }
   }
 
+  // 类型预检基线：加固前已有的类型诊断（文件 + 消息），预检只把加固后新出现的当作问题
+  const preKey = (e) => `${realpathSync(e.file)}|${e.msg}`
+  const preBase = types ? new Set(types.check(new Map(files.map((f) => [f.path, f.src]))).map(preKey)) : null
+  let preRounds = 0
   let attempt = 0
   let ctotals = { strings: 0, cff: 0, cffStmts: 0, op: 0, subst: 0 }
   let totals
@@ -685,7 +689,7 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
         writeFileSync(f.path, f.src)
         continue
       }
-      const r = transformArkTS(f.src, f.path, f.ex, { strings: P.strings !== false, cff: P.cff !== false, op: P.opaque !== false, rename: P.rename !== false, numbers: P.numbers !== false, expressions: P.expressions !== false, stringExclude: (P.stringExclude || []).map((x) => new RegExp(x)), rdbEncrypt: P.rdbEncrypt !== false, prefsImport: f.prefsImport, rawImport: f.rawImport, guardImport: f.guardImport, weave: P.weave ?? 2, keyVault: f.vault || null, keysImport: f.keysImport, numeric: types ? types.numeric.get(f.path) : null })
+      const r = transformArkTS(f.src, f.path, f.ex, { strings: P.strings !== false, cff: P.cff !== false, op: P.opaque !== false, rename: P.rename !== false, numbers: P.numbers !== false, expressions: P.expressions !== false, stringExclude: (P.stringExclude || []).map((x) => new RegExp(x)), rdbEncrypt: P.rdbEncrypt !== false, prefsImport: f.prefsImport, rawImport: f.rawImport, guardImport: f.guardImport, weave: P.weave ?? 2, keyVault: f.vault || null, keysImport: f.keysImport, numeric: types ? types.numeric.get(f.path) : null, nestedCff: P.nestedCff !== false })
       f.table = r.table
       f.keyRefs = r.keyRefs || []
       f.lines = r.lines
@@ -709,11 +713,21 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
     }
     writeVaults()
     if (opts.verify === false) break
-    log.info(`第 ${attempt} 次编译验证…（ArkTS 字符串 ${totals.strings} 处，平坦化 ${totals.cff} 段 / ${totals.cffStmts} 条语句，虚假控制流 ${totals.op} 处${cfiles.length ? `；C/C++ 字符串 ${ctotals.strings} 处，平坦化 ${ctotals.cff} 段，虚假控制流 ${ctotals.op} 处，指令替换 ${ctotals.subst} 处` : ''}）`)
-    result = buildAll(outDir)
+    // 类型预检（几秒）：变换引入的类型错误先在内存里退回，不占真编译的轮次
+    const pre = preBase && preRounds < 20 ? types.check(new Map(files.map((f) => [f.path, readFileSync(f.path, 'utf8')]))).filter((e) => !preBase.has(preKey(e))) : []
+    if (pre.length) {
+      preRounds++
+      attempt--
+      log.info(`类型预检第 ${preRounds} 轮：变换引入 ${pre.length} 个类型错误，先在内存中退回相应变换`)
+      result = { ok: false, errors: pre.map((e) => ({ ...e, file: realpathSync(e.file) })), tail: pre.slice(0, 5).map((e) => `${e.file}:${e.line}: ${e.msg}`).join('\n') }
+    } else {
+      log.info(`第 ${attempt} 次编译验证…（ArkTS 字符串 ${totals.strings} 处，平坦化 ${totals.cff} 段 / ${totals.cffStmts} 条语句，虚假控制流 ${totals.op} 处${cfiles.length ? `；C/C++ 字符串 ${ctotals.strings} 处，平坦化 ${ctotals.cff} 段，虚假控制流 ${ctotals.op} 处，指令替换 ${ctotals.subst} 处` : ''}）`)
+      result = buildAll(outDir)
+    }
     if (result.ok) break
     for (const e of result.errors.slice(0, 4)) log.info(`  ${relative(outDir, e.file)}:${e.line}: ${e.msg.slice(0, 140)}`)
     let learned = 0
+    const roundKeys = new Set()
     // 编译错误涉及改名后的成员名 → 该成员退回原名，重新计算改名
     let memberBack = false
     for (const e of result.errors) {
@@ -770,7 +784,9 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
         }
       }
       const refs = [...line.matchAll(/SLB_[0-9a-f]+\.s\((\d+)\)/g)].map((m) => ({ i: +m[1], col: m.index + 1, end: m.index + m[0].length + 1 }))
-      if (refs.length && f.table) {
+      // 类型收窄类错误（可能为 undefined / null、使用前未赋值）由平坦化打断收窄引起，与这一行上的加密字符串无关：直接退回所在函数的平坦化
+      const narrowing = /possibly '(undefined|null)'|is possibly (undefined|null)|used before being assigned|Object is possibly/.test(e.msg)
+      if (refs.length && f.table && !narrowing) {
         // 只退回出错列上（或其后最近）的那一个字面量；定位不到再退回整行
         const hit = refs.find((r) => e.col >= r.col && e.col <= r.end) || refs.find((r) => r.col >= e.col)
         ;(hit ? [hit] : refs).forEach((r) => f.table[r.i] && f.ex.strings.add(f.table[r.i].off))
@@ -782,8 +798,19 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
       for (let k = 0; k < e.line - 1; k++) off += lines[k].length + 1
       const fn = functionAt(code, f.path, off + e.col - 1)
       if (fn) {
-        if (!f.ex.noCff.has(fn.key)) f.ex.noCff.add(fn.key)
-        else f.ex.noAll.add(fn.key)
+        // 函数标识取自加固后的代码，其中函数名 / 参数名可能已被改成随机名：先还原成原名，才能与变换时的标识对上
+        const un = (x) => (f.renames && f.renames[x]) || x
+        const m = /^([^@]*)@([^:]*):(.*)$/.exec(fn.key)
+        const key = m ? `${un(m[1])}@${m[2]}:${m[3] ? m[3].split(',').map(un).join(',') : ''}` : fn.key
+        // 同一轮里同一函数的多个错误只升级一次（先关平坦化，下一轮仍报错再关该函数全部变换，再不行才整个文件不处理）
+        if (roundKeys.has(f.path + '|' + key)) {
+          learned++
+          continue
+        }
+        roundKeys.add(f.path + '|' + key)
+        if (!f.ex.noCff.has(key)) f.ex.noCff.add(key)
+        else if (!f.ex.noAll.has(key)) f.ex.noAll.add(key)
+        else f.skip = true
       } else f.skip = true
       learned++
     }

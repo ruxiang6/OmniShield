@@ -20,6 +20,7 @@ export function typeInfo(files, sdkRoot) {
       ...ts.convertCompilerOptionsFromJson(cfg.compilerOptions, E).options,
       noEmit: true,
       skipLibCheck: true,
+      strict: true, // 与 ArkTS 编译器一致（严格空值检查等），类型预检才能发现「可能为 undefined」这类问题
       types: [],
       baseUrl: SDK,
       paths: { '@ohos.*': ['api/@ohos.*'], '@kit.*': ['kits/@kit.*'], '@arkts.*': ['arkts/@arkts.*'], '*': ['api/*'] }
@@ -94,7 +95,26 @@ export function typeInfo(files, sdkRoot) {
       }
       for (const n of ['BaseCustomComponent', 'CustomComponent', 'CustomComponentV2']) collect(n)
     }
-    return { numeric, count, declOf, componentBaseNames }
+    // 4. 类型预检：给定文件的新文本（加固后），返回这些文件里的语义错误（文件、行、列、消息）。
+    //    编译前用它找出变换引入的类型错误（例如平坦化打断了类型收窄），在内存里退回，省去多轮真编译
+    const check = (newText) => {
+      const h = ts.createCompilerHost(options)
+      const g = h.getSourceFile.bind(h)
+      h.getSourceFile = (name, lang, ...rest) => (newText.has(name) ? ts.createSourceFile(name, newText.get(name), lang, true, name.endsWith('.ets') ? (ts.ScriptKind.ETS ?? ts.ScriptKind.TS) : ts.ScriptKind.TS) : g(name, lang, ...rest))
+      const p2 = ts.createProgram({ rootNames: [...newText.keys(), ...comps], options, host: h })
+      const out = []
+      for (const name of newText.keys()) {
+        const sf = p2.getSourceFile(name)
+        if (!sf) continue
+        for (const d of p2.getSemanticDiagnostics(sf)) {
+          if (d.start === undefined) continue
+          const lc = sf.getLineAndCharacterOfPosition(d.start)
+          out.push({ file: name, line: lc.line + 1, col: lc.character + 1, msg: ts.flattenDiagnosticMessageText(d.messageText, ' ') })
+        }
+      }
+      return out
+    }
+    return { numeric, count, declOf, componentBaseNames, check }
   } catch (e) {
     return null
   }
