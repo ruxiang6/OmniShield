@@ -46,6 +46,17 @@ export async function hardenIosPackage(input, policy, opts = {}) {
     if (sls.some((s) => s.encrypted)) throw new Error('这是 App Store 加密过的 IPA（FairPlay），无法加固：请提供开发 / 企业 / Ad Hoc 导出的未加密包')
     log.ok(`${info.CFBundleIdentifier}  ${info.CFBundleShortVersionString || ''}  切片：${sls.map((s) => `${s.arch}/${s.platform}`).join('、')}`)
 
+    // 隐私合规检测（加固前、对原包）：个人信息接口与用途说明、IDFA / ATT、第三方 SDK、隐私清单、ATS、隐私政策文案
+    if (policy.privacy !== false) {
+      const { iosPrivacyScan, collectIosApp } = await import('./privacy.mjs')
+      try {
+        for (const x of iosPrivacyScan({ name: basename(input), ...collectIosApp(app, plist) })) findings.push({ level: x.level === 'error' ? 'warn' : x.level, id: x.id, msg: `合规：${x.msg}` })
+        findings.push({ level: 'ok', id: 'privacy-shield', msg: '合规：SLB-Shield 注入的运行时防护库不使用需声明原因的 API（文件存在性检查用 access，不读文件时间戳），不新增隐私清单申报项' })
+      } catch (e) {
+        findings.push({ level: 'warn', id: 'privacy', msg: `隐私合规检测未完成：${e.message}` })
+      }
+    }
+
     // 0. 代码虚拟化（BK-050，ios.vmp.include = 函数名通配）：arm64 切片里选中函数翻译成虚拟指令，解释器编进防护库
     let vmC = null
     const vpats = (policy.ios?.vmp?.include || []).map(globPattern)

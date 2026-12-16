@@ -267,6 +267,17 @@ export async function hardenApk(input, policy, opts = {}) {
     for (const r of [...risky].slice(0, 30)) F.add('warn', 'dex-strings', `原 DEX ${r}（加固后已加密，但建议从源码中移除）`)
     if (risky.size > 30) F.add('warn', 'dex-strings', `……共 ${risky.size} 条`)
 
+    // 隐私合规检测（加固前、对原 DEX）：个人信息接口、启动即收集、超范围权限、第三方 SDK、明文流量、隐私政策文案
+    if (policy.privacy !== false) {
+      const { androidPrivacyScan } = await import('./privacy.mjs')
+      const resFiles = []
+      const resDir = join(dec, 'res')
+      if (existsSync(resDir)) for (const d of readdirSync(resDir).filter((x) => /^(xml|values(-zh.*)?)$/.test(x))) for (const f of readdirSync(join(resDir, d)).filter((x) => x.endsWith('.xml'))) resFiles.push({ path: `res/${d}/${f}`, text: readFileSync(join(resDir, d, f), 'utf8') })
+      const soNames = existsSync(join(dec, 'lib')) ? readdirSync(join(dec, 'lib')).flatMap((a) => (statSync(join(dec, 'lib', a)).isDirectory() ? readdirSync(join(dec, 'lib', a)) : [])) : []
+      const targetSdk = +(/targetSdkVersion:\s*'?(\d+)/.exec(yml)?.[1] || 0)
+      for (const x of androidPrivacyScan({ name: basename(input), manifest: mf, dexes, resFiles, soNames: [...new Set(soNames)], targetSdk })) F.add(x.level === 'error' ? 'warn' : x.level, x.id, `合规：${x.msg}`)
+    }
+
     // DEX 字符串加密：业务代码的字符串常量改为「密文 + 解密调用」（dump 出 DEX 也看不到原文）
     let dexStats = null
     let helperApp = null

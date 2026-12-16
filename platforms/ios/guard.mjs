@@ -290,8 +290,8 @@ static void __slbg_checks_${id}(void) {
   if (getenv([@"DYLD_INSERT_LIBRARIES" UTF8String])) __slbg_hit_${id}(1, @"env");
 #if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
   for (NSString *p in [@[${JB_PATHS.map((s) => '@' + q(s)).join(', ')}] arrayByAddingObjectsFromArray:__slbg_sigfiles_${id} ?: @[]]) {
-    struct stat st;
-    if (stat(p.UTF8String, &st) == 0) { __slbg_hit_${id}(2, p); break; }
+    /* 只判断是否存在：access() 不属于苹果隐私清单的「需声明原因的 API」（stat 属于文件时间戳类，越狱检测不在允许的原因里） */
+    if (access(p.UTF8String, F_OK) == 0) { __slbg_hit_${id}(2, p); break; }
   }
   NSString *probe = [@"/private/" stringByAppendingString:[[NSUUID UUID] UUIDString]];
   if ([@"x" writeToFile:probe atomically:NO encoding:NSUTF8StringEncoding error:nil]) { [[NSFileManager defaultManager] removeItemAtPath:probe error:nil]; __slbg_hit_${id}(2, @"sandbox"); }
@@ -445,8 +445,7 @@ static void __slbg_plugins_${id}(void) {
                      @"/Library/MobileSubstrate/DynamicLibraries/LocationHandle.dylib", @"/var/jb/Library/MobileSubstrate/DynamicLibraries/LocationFaker.dylib", @"/var/jb/Library/MobileSubstrate/DynamicLibraries/Relocate.dylib",
                      @"/var/jb/Library/MobileSubstrate/DynamicLibraries/LocSim.dylib", @"/Applications/LocationFaker.app", @"/Applications/Relocate.app", @"/Applications/LocSim.app"];
   for (NSString *f in files) {
-    struct stat st;
-    if (stat(f.fileSystemRepresentation, &st) == 0) { __slbg_hit_${id}(11, [@"plugin:" stringByAppendingString:f.lastPathComponent]); return; }
+    if (access(f.fileSystemRepresentation, F_OK) == 0) { __slbg_hit_${id}(11, [@"plugin:" stringByAppendingString:f.lastPathComponent]); return; }
   }
 }
 static void __slbg_loc1_${id}(id l, __slbg_coord_t c) {
@@ -832,7 +831,7 @@ enum ${name} {
         let files = ["/Library/MobileSubstrate/DynamicLibraries/LocationFaker.dylib", "/Library/MobileSubstrate/DynamicLibraries/Relocate.dylib", "/Library/MobileSubstrate/DynamicLibraries/LocSim.dylib",
                      "/Library/MobileSubstrate/DynamicLibraries/LocationHandle.dylib", "/var/jb/Library/MobileSubstrate/DynamicLibraries/LocationFaker.dylib", "/var/jb/Library/MobileSubstrate/DynamicLibraries/Relocate.dylib",
                      "/var/jb/Library/MobileSubstrate/DynamicLibraries/LocSim.dylib", "/Applications/LocationFaker.app", "/Applications/Relocate.app", "/Applications/LocSim.app"]
-        for f in files { var st = stat(); if stat(f, &st) == 0 { hit(11, "plugin:" + (f as NSString).lastPathComponent); return } }
+        for f in files where access(f, F_OK) == 0 { hit(11, "plugin:" + (f as NSString).lastPathComponent); return }
     }
 
     fileprivate static func checkLocation(_ l: AnyObject, _ lat: Double, _ lon: Double) {

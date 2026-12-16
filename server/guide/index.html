@@ -468,7 +468,7 @@ curl -s -H "Authorization: Bearer $TOKEN" -o app-shield.apk https://shield.examp
 <tr><td>! 黄色</td><td>需要注意：如测试证书签名、超范围申请权限、全部混淆的性能提示、某些字符串必须保留</td><td>按说明确认；不影响加固结果</td></tr>
 <tr><td>✖ 红色</td><td>问题：如调试开关未关、明文 HTTP、硬编码密钥、复检失败</td><td>上架前必须处理</td></tr>
 </table>
-<p>报告末尾的「产物复检」会抽查原文字符串在加固后的包里是否还能找到；鸿蒙报告还附带隐私合规检查（权限理由、超范围申请、启动即收集、第三方 SDK、明文流量）。</p>
+<p>报告末尾的「产物复检」会抽查原文字符串在加固后的包里是否还能找到。安卓、iOS、鸿蒙的报告都附带<b>隐私合规检查</b>（结论前标「合规：」，只出报告、不阻断加固）：个人信息接口清单、启动即收集、超范围申请 / 缺权限、第三方 SDK（安卓按调用方归属到 SDK）、明文流量、隐私政策文案；iOS 另查 Info.plist 用途说明、IDFA 与 ATT、隐私清单 PrivacyInfo.xcprivacy、ATS。策略里 <code>"privacy": false</code> 可关闭。</p>
 </section>
 
 <section id="restack">
