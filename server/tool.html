@@ -133,8 +133,9 @@ a{color:var(--acc)}
   </div>
 
   <div class="card" id="android">
-    <div class="row" style="margin:0"><b>安卓 Gradle 插件</b><span class="mut" style="font-size:12px">接入后照常 assembleRelease / bundleRelease 或 Android Studio「Generate Signed Bundle / APK」，得到的就是加固版、用工程自己的 release 证书签名（debug 不受影响）</span></div>
-    <div class="row"><button class="primary" id="adDl">下载安卓插件</button><span class="mut" style="font-size:12px">解压 → 双击「安装到安卓工程」选工程根目录（含 settings.gradle）→ Android Studio 里 Sync 一次；<a href="/guide/#android" target="_blank">图文步骤</a></span></div>
+    <div class="row" style="margin:0"><b>安卓 Android Studio 插件 / Gradle 插件</b><span class="mut" style="font-size:12px">接入后照常 assembleRelease / bundleRelease 或 Android Studio「Generate Signed Bundle / APK」，得到的就是加固版、用工程自己的 release 证书签名（debug 不受影响）</span></div>
+    <div class="row"><button class="primary" id="asDl">下载 Android Studio 插件（推荐）</button><span class="mut" style="font-size:12px">Android Studio → Settings → Plugins → ⚙ → Install Plugin from Disk…，选这个 zip（不要解压），重启后顶部出现「SLB-Shield」菜单与图形化设置页；<a href="/guide/#android-studio" target="_blank">图文步骤</a></span></div>
+    <div class="row"><button class="ghost" id="adDl">下载 Gradle 构建插件</button><span class="mut" style="font-size:12px">不装 IDE 插件 / CI 用：解压 → 双击「安装到安卓工程」选工程根目录（含 settings.gradle）→ Android Studio 里 Sync 一次；<a href="/guide/#android-install" target="_blank">图文步骤</a></span></div>
     <div class="row hide" id="adLocal">
       <input id="adDir" placeholder="或直接填安卓工程根目录（含 settings.gradle），例如 /Users/me/AndroidStudioProjects/MyBank" style="flex:1;min-width:260px">
       <button class="ghost" id="adIn">接入工程</button><button class="ghost" id="adOut">移除</button>
@@ -413,6 +414,21 @@ async function adInstall(remove) {
     $('#adMsg').innerHTML = r.ok ? `<span class="ok">${esc(r.msg)}</span>` : `<span class="err">${esc(r.error)}</span>`
   } catch (e) { $('#adMsg').innerHTML = `<span class="err">${esc(e.message)}</span>` }
 }
+async function asDownload() {
+  $('#adMsg').textContent = '正在准备 Android Studio 插件…'
+  try {
+    const r = await fetch('/api/admin/studio-plugin', { headers: H() })
+    if (r.status === 401) { $('#auth').classList.remove('hide'); throw new Error('需要管理员令牌') }
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `下载失败（${r.status}）`)
+    const name = decodeURIComponent((/filename\*=UTF-8''([^;]+)/.exec(r.headers.get('content-disposition') || '') || [])[1] || 'SLB-Shield-AndroidStudio插件.zip')
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(await r.blob())
+    a.download = name
+    a.click()
+    $('#adMsg').innerHTML = `<span class="ok">已下载 ${esc(name)}</span>：Android Studio → Settings → Plugins → ⚙ → Install Plugin from Disk…，选这个 zip（不要解压）→ 重启 → 顶部菜单 SLB-Shield → 接入当前工程`
+  } catch (e) { $('#adMsg').innerHTML = `<span class="err">${esc(e.message)}</span>` }
+}
+$('#asDl').onclick = asDownload
 $('#adDl').onclick = adDownload
 $('#adIn').onclick = () => adInstall(false)
 $('#adOut').onclick = () => adInstall(true)

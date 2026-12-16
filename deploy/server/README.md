@@ -27,6 +27,7 @@ docker compose -f deploy/server/docker-compose.yml logs | grep 管理员令牌  
 |---|---|---|
 | 加固工具页 | `https://域名/tool` | 输入管理员令牌 → 选择加固方向 → 拖入安装包或工程 zip → 下载加固包 |
 | 使用引导 | `https://域名/guide/` | 客户端 / DevEco 插件 / Xcode 插件 / 安卓 Gradle 插件 / 服务器部署 / CI 的图文引导（无需令牌；工具页与控制台顶部有入口） |
+| Android Studio 插件下载 | 工具页「安卓」卡片，或 `GET /api/admin/studio-plugin` | 服务器上没有 Android Studio 时，需要先在装有 Android Studio 的电脑上运行 `sh android-plugin/studio/build.sh`，再把生成的包放到 `android-plugin/studio/out/` |
 | 安卓 Gradle 插件下载 | 工具页「安卓 Gradle 插件」卡片，或 `GET /api/admin/android-plugin` | Gradle 脚本插件 + 自带引擎；首次请求时自动打包 |
 | Xcode 插件下载 | 工具页「iOS Xcode 插件」卡片，或 `GET /api/admin/xcode-plugin` | Swift 包 + 自带引擎；首次请求时自动打包 |
 | DevEco IDE 插件下载 | 工具页「鸿蒙 DevEco 插件」卡片，或 `GET /api/admin/deveco-plugin` | 服务器上没有 DevEco 时需先在装有 DevEco 的电脑上 `sh platforms/harmony/deveco-plugin/build.sh` 生成并放到 `platforms/harmony/deveco-plugin/out/` |

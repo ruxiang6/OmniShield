@@ -5,7 +5,9 @@
 - **加固内容**：和客户端加固 APK / AAB 相同，包括 DEX 加壳（防内存 dump）、字符串加密、代码虚拟化（VMP）、Java2C、SO 加壳、完整性校验、运行时防护（Root、调试、注入、Hook、模拟器、重打包、代理等）。处置方式按 `slbshield/policy.json`。
 - **签名**：沿用工程 release 的 `signingConfig`。Android Studio「Generate Signed APK」里选的证书同样生效。加固包原地替换原产物，直接拿去上架或分发即可。
 
-图文步骤见 [使用手册](../docs/使用手册.md#四安卓-gradle-插件)（也可在客户端或服务器的「使用引导」里查看）。
+装了 Android Studio 的团队推荐用 [Android Studio 插件](studio/README.md)：从磁盘安装后，可在顶部菜单一键接入，并在图形化设置页调整全部能力（内部用的就是本构建插件）。
+
+图文步骤见 [使用手册](../docs/使用手册.md#四安卓-android-studio-插件推荐-gradle-插件)（也可在客户端或服务器的「使用引导」里查看）。
 
 ## 使用
 

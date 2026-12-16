@@ -658,6 +658,20 @@ export async function start({ port = 8790, data, local = false, token, host, qui
           res.writeHead(200, { 'content-type': 'application/zip', 'content-length': statSync(f).size, 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(basename(f))}` })
           return createReadStream(f).pipe(res)
         }
+        // Android Studio 插件（出现在插件列表、顶部 SLB-Shield 菜单、图形化设置页）：用预先打好的安装包；本机装了 Android Studio 时现场编译
+        if (seg[0] === 'studio-plugin') {
+          const out = join(HERE, '..', 'android-plugin', 'studio', 'out')
+          const pick = () => (existsSync(out) ? readdirSync(out).filter((x) => /^SLB-Shield-AndroidStudio.*\.zip$/.test(x)).map((x) => join(out, x)).sort().pop() : null)
+          let f = pick()
+          if (!f && existsSync('/Applications/Android Studio.app/Contents/jbr')) {
+            const { spawnSync } = await import('child_process')
+            spawnSync('sh', [join(HERE, '..', 'android-plugin', 'studio', 'build.sh')], { encoding: 'utf8', timeout: 300000 })
+            f = pick()
+          }
+          if (!f) return send(res, 404, { error: '这台服务器上没有 Android Studio 插件安装包：请从发布页下载，或在装有 Android Studio 的电脑上执行 sh android-plugin/studio/build.sh 后放到 android-plugin/studio/out/；也可以改用「下载安卓插件」（Gradle 构建插件，效果相同）' })
+          res.writeHead(200, { 'content-type': 'application/zip', 'content-length': statSync(f).size, 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(basename(f))}` })
+          return createReadStream(f).pipe(res)
+        }
         if (seg[0] === 'jobs') {
           if (req.method === 'POST' && seg[1] === 'auto') return send(res, 200, await autoJob(req, u))
           if (req.method === 'POST' && seg[1] === 'harden') {

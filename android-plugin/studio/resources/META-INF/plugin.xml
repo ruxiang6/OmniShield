@@ -1,0 +1,35 @@
+<idea-plugin>
+  <id>com.omnishield.studio</id>
+  <name>SLB-Shield 加固</name>
+  <version>1.0.0</version>
+  <vendor url="https://github.com/ruxiang6/OmniShield">SLB-Shield / OmniShield</vendor>
+  <description><![CDATA[
+    安卓应用加固（SLB-Shield / OmniShield）：装好插件后，顶部菜单「SLB-Shield」→「接入当前工程」，之后「Build → Generate Signed Bundle / APK」或 assembleRelease / bundleRelease
+    得到的就是加固版（用工程自己的 release 证书签名），源码不改动，debug 运行调试不受影响。<br>
+    「Settings → Tools → SLB-Shield 加固」图形化设置全部能力：DEX 加壳 / 函数抽取 / 防内存 dump / 字符串加密 / 日志删除 / 控制流平坦化 / 代码虚拟化（VMP）/ Java2C、
+    SO 加壳 / SO 虚拟化、本地数据加密、完整性校验、防界面劫持、防截屏，以及运行时防护每个检测项的处置与风控服务器。<br>
+    插件自带加固引擎；构建的电脑需要 Node.js 20+ 与 apktool。
+  ]]></description>
+  <change-notes><![CDATA[
+    1.0.0：顶部菜单「SLB-Shield」（接入 / 加固设置 / 最近报告 / 移除 / 使用引导）；图形化设置页；打开未接入的安卓工程时提示一键接入；接入 / 移除后自动 Gradle Sync。
+  ]]></change-notes>
+  <idea-version since-build="233"/>
+  <depends>com.intellij.modules.platform</depends>
+  <extensions defaultExtensionNs="com.intellij">
+    <notificationGroup id="SLB-Shield" displayType="BALLOON"/>
+    <appStarter id="slbshield-selftest" implementation="com.omnishield.studio.SelfTest"/>
+    <projectConfigurable parentId="tools" instance="com.omnishield.studio.ShieldConfigurable" id="slbshield.android.settings" displayName="SLB-Shield 加固"/>
+    <postStartupActivity implementation="com.omnishield.studio.StartupCheck"/>
+  </extensions>
+  <actions>
+    <group id="SlbShield.Group" text="SLB-Shield" popup="true">
+      <add-to-group group-id="MainMenu" anchor="before" relative-to-action="WindowMenu"/>
+      <action id="SlbShield.Connect" class="com.omnishield.studio.ShieldActions$Connect" text="接入当前工程（打 release 包时自动加固）" description="把加固接入当前安卓工程"/>
+      <action id="SlbShield.Settings" class="com.omnishield.studio.ShieldActions$Settings" text="加固设置…" description="图形化设置本工程的全部加固能力"/>
+      <action id="SlbShield.Report" class="com.omnishield.studio.ShieldActions$Report" text="打开最近的加固报告" description="slbshield/reports 下最新的报告"/>
+      <separator/>
+      <action id="SlbShield.Disconnect" class="com.omnishield.studio.ShieldActions$Disconnect" text="从当前工程移除加固" description="还原 build.gradle，配置与构建记录保留"/>
+      <action id="SlbShield.Guide" class="com.omnishield.studio.ShieldActions$Guide" text="使用引导" description="打开插件自带的使用引导"/>
+    </group>
+  </actions>
+</idea-plugin>
