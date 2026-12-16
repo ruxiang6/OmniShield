@@ -678,6 +678,12 @@ public final class G {
                 while (true) {
                     String[] left = dir.list();
                     if (left == null) return;
+                    // 全部加载并删除后：删目录、结束线程（不再常驻读 maps）
+                    if (left.length == 0) {
+                        dir.delete();
+                        dbg("so watcher done");
+                        return;
+                    }
                     String maps = read("/proc/self/maps");
                     for (String f : left) {
                         File x = new File(dir, f);
@@ -687,8 +693,11 @@ public final class G {
                             dbg("so unlinked " + f);
                         }
                     }
+                    // 退避：启动期加载最密集，越往后越少有新 SO 加载；有的 SO 可能一直不加载（按需功能），不能一直 100 ms 轮询
+                    //（大应用的 maps 有上千行，100 ms 一次约占单核 4%）。最迟 5 秒内删掉后加载的 SO
+                    long age = SystemClock.uptimeMillis() - start;
                     try {
-                        Thread.sleep(left.length > 0 ? 100 : SystemClock.uptimeMillis() - start < 30000 ? 300 : 2000);
+                        Thread.sleep(age < 3000 ? 100 : age < 30000 ? 300 : age < 120000 ? 1000 : 5000);
                     } catch (InterruptedException e) {
                         return;
                     }

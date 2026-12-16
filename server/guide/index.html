@@ -511,6 +511,7 @@ node shield.mjs harden ./MyHarmonyApp --native-obf key --key-funcs 'SignOrder,*E
 node shield.mjs harden bank-release.zip                      # 混合应用（安卓 + 鸿蒙）
 node shield.mjs harden app.hap --p12 证书.p12 --p12-pass 口令 --cert 证书.cer --profile 描述文件.p7b
 node shield.mjs harden app.hap --policy hap改包.json --p12 …       # 改包加固：{"harmony":{"packageAbc":{"enable":true},"soVmp":{"include":["libcore.so#sign_*"]}}}（有审核风险）
+node shield.mjs perf 原包.apk 加固包.apk --serial 设备号          # 加固前后性能对比（冷启动 / 包体 / CPU / 内存 / 稳定性 / 界面一致，按 RFP 阈值判定）
 node shield.mjs restack &lt;构建号&gt; 堆栈.txt                    # 崩溃堆栈还原
 node shield.mjs serve --port 8790                            # 服务器模式
 node shield.mjs gui                                          # 本机加固工具窗口

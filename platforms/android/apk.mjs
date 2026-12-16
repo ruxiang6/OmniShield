@@ -267,6 +267,18 @@ export async function hardenApk(input, policy, opts = {}) {
     for (const r of [...risky].slice(0, 30)) F.add('warn', 'dex-strings', `原 DEX ${r}（加固后已加密，但建议从源码中移除）`)
     if (risky.size > 30) F.add('warn', 'dex-strings', `……共 ${risky.size} 条`)
 
+    // 自带 SQLite 的应用（androidx 内置驱动、SQLCipher、WCDB、Realm 等）：数据库不经系统 SQLite，「SQLite 落盘加密」接管的是系统 SQLite 的文件层，
+    // 两边混用会把应用自己写的明文库当旧库转成密文，应用自带的 SQLite 再打开就报 file is not a database（NewPipe 实测）——检测到即自动关闭 SQLite 加密
+    const bundledDb = []
+    {
+      const soAll = existsSync(join(dec, 'lib')) ? readdirSync(join(dec, 'lib')).flatMap((a) => (statSync(join(dec, 'lib', a)).isDirectory() ? readdirSync(join(dec, 'lib', a)) : [])) : []
+      for (const so of new Set(soAll)) if (/^lib(sqliteJni|sqlcipher|sqlcipher_android|database_sqlcipher|wcdb|WCDB|realm-jni|realm|sqlite3?|sqlite3x|objectbox-jni)\.so$/i.test(so)) bundledDb.push(so)
+      const marks = [['Landroidx/sqlite/driver/bundled/', 'androidx 内置 SQLite 驱动'], ['Lnet/zetetic/database/sqlcipher/', 'SQLCipher'], ['Lnet/sqlcipher/', 'SQLCipher'], ['Lcom/tencent/wcdb/', 'WCDB'], ['Lio/realm/', 'Realm'], ['Lio/objectbox/', 'ObjectBox']]
+      for (const [m, n] of marks) if (dexes.some((d) => d.includes(m))) bundledDb.push(n)
+    }
+    const dbEnc = !!P.dataEncrypt && P.dataEncrypt.sqlite !== false
+    if (dbEnc && bundledDb.length) F.add('warn', 'sqlite', `应用自带 SQLite（${[...new Set(bundledDb)].join('、')}）：数据库不经系统 SQLite，已自动关闭「SQLite 落盘加密」（否则应用自带的 SQLite 读不了被转换的库）；需要加密请在应用内使用 SQLCipher / WCDB 自带的加密。SharedPreferences 加密不受影响`)
+
     // 隐私合规检测（加固前、对原 DEX）：个人信息接口、启动即收集、超范围权限、第三方 SDK、明文流量、隐私政策文案
     if (policy.privacy !== false) {
       const { androidPrivacyScan } = await import('./privacy.mjs')
@@ -451,7 +463,7 @@ export async function hardenApk(input, policy, opts = {}) {
       ...(fx ? { fx: fx.name, fxHook: P.extractHook !== false } : {}),
       ...(soPacked.length ? { soHash: soPacked.map((x) => ({ abi: x.abi, name: x.name, hash: x.hash, off: x.ranges[0]?.vaddr || 0, size: x.ranges[0]?.size || 0 })) } : {}),
       ...(vmBlob ? { vm: vmBlob.name, vmc: vmOut.cls } : {}),
-      ...(nat ? { nk: nat.nk, nlib: nat.libName.replace(/^lib|\.so$/g, ''), nmode: nat.mode, wipe: P.antiDump !== false, db: !!P.dataEncrypt && P.dataEncrypt.sqlite !== false } : {}),
+      ...(nat ? { nk: nat.nk, nlib: nat.libName.replace(/^lib|\.so$/g, ''), nmode: nat.mode, wipe: P.antiDump !== false, db: dbEnc && !bundledDb.length } : {}),
       intervalSeconds: policy.runtime.intervalSeconds,
       detections: P.detections,
       hijack: P.hijack || null,

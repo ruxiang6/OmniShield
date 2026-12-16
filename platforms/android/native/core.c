@@ -871,9 +871,13 @@ static int wipe_cb(const char *l, size_t n, void *ctx) {
   /* 路径 = 第 6 个字段起的整段（映射名里可能有空格，如 [anon:dalvik-DEX data]） */
   const char *path = p;
   for (int f = 0; f < 4 && *path; f++) { while (*path && *path != ' ') path++; while (*path == ' ') path++; }
-  /* 只看 ART 存放内存 DEX 的区域（[anon:dalvik-DEX data]）与已删除文件的映射（低版本落盘加载后删除的 DEX） */
+  /* 只看 ART 存放内存 DEX 的区域（[anon:dalvik-DEX data]）与已删除文件的映射（低版本落盘加载后删除的 DEX）。
+     已删除文件只认应用数据目录（/data/…）下的真实文件：/memfd:jit-cache (deleted) 等 JIT 代码缓存（各 64 MB）也带 (deleted)，
+     扫它们会把从未用过的页全部读进内存（实测 PSS 多出约 118 MB）；原生库（.so）不会是 DEX */
   size_t pl = slen(path);
-  if (!sfind(path, pl, "dex data") && !sfind(path, pl, "(deleted)")) return 0;
+  int dexdata = sfind(path, pl, "dex data") != 0;
+  int deleted = sfind(path, pl, "(deleted)") != 0 && path[0] == '/' && path[1] == 'd' && path[2] == 'a' && path[3] == 't' && path[4] == 'a' && path[5] == '/' && !sfind(path, pl, ".so ");
+  if (!dexdata && !deleted) return 0;
   if (b - a > (64u << 20)) return 0;
   wipe_range(a, b, prot, (wipe_t *)ctx);
   return 0;

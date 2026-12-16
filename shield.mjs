@@ -31,8 +31,9 @@
  *
  * 通用参数：--policy 策略.json（与默认策略深合并）
  */
-import { readFileSync, existsSync, readdirSync, writeFileSync } from 'fs'
-import { join, resolve } from 'path'
+import { readFileSync, existsSync, readdirSync, writeFileSync, mkdirSync } from 'fs'
+import { basename, dirname, join, resolve } from 'path'
+import { spawnSync } from 'child_process'
 import { PROJECT_ROOT, SHIELD_DIR, SHIELD_VERSION, loadPolicy, log } from './core/util.mjs'
 import { prepare } from './platforms/desktop/prepare.mjs'
 import { scanApp, scanInstaller, scanOut, publicKeyFor } from './platforms/desktop/scan.mjs'
@@ -201,6 +202,25 @@ try {
         console.log(c ? JSON.stringify(c) : '（没有渠道号）')
       } else await channelize(apk, chs, opt('out-dir'))
       break
+    }
+    case 'perf': {
+      // 加固前后性能对比（安卓）：shield perf 原包.apk 加固包.apk [--serial 设备号] [--rounds 3] [--starts 6] [--cpu-sec 20] [--steady-after 30] [--monkey 500] [--out 报告.md]
+      //   阈值默认按常见 RFP（冷启动 ≤ +300 ms、包体 ≤ +20%、CPU ≤ +5 个百分点、内存 ≤ +10%），可用策略 perf.thresholds 覆盖；全部达标退出码 0
+      const [o, h] = positional.map((x) => resolve(x))
+      if (!o || !h || !/\.apk$/i.test(o) || !/\.apk$/i.test(h)) throw new Error('用法：shield perf 原包.apk 加固包.apk [--serial 设备号] [--out 报告.md]')
+      const serial = opt('serial') || process.env.ANDROID_SERIAL || (spawnSync('adb', ['devices'], { encoding: 'utf8' }).stdout || '').split('\n').slice(1).map((l) => l.split('\t')).find((x) => x[1] === 'device')?.[0]
+      if (!serial) throw new Error('没有在线的安卓设备：连接真机 / 启动模拟器，或用 --serial 指定')
+      const pol = opt('policy') ? JSON.parse(readFileSync(resolve(opt('policy')), 'utf8')) : {}
+      const { perfCompare } = await import('./platforms/android/perf.mjs')
+      log.step(`性能对比 ${basename(o)} ↔ ${basename(h)}（设备 ${serial}）`)
+      const r = perfCompare({ orig: o, hard: h, serial, rounds: +opt('rounds', 3), starts: +opt('starts', 6), cpuSec: +opt('cpu-sec', 20), steadyAfter: +opt('steady-after', 30), monkey: +opt('monkey', 500), thresholds: pol.perf?.thresholds || {}, log: (m) => log.info(m) })
+      const out = resolve(opt('out', join(process.env.SHIELD_REPORTS_DIR || join(PROJECT_ROOT, 'reports'), `perf-${r.pkg}-${Date.now()}.md`)))
+      mkdirSync(dirname(out), { recursive: true })
+      writeFileSync(out, r.md)
+      writeFileSync(out.replace(/\.md$/i, '') + '.json', JSON.stringify(r.json, null, 2))
+      console.log(r.md)
+      log[r.ok ? 'ok' : 'warn'](`${r.ok ? '全部达标' : '有指标超出阈值'}：${out}`)
+      process.exit(r.ok ? 0 : 1)
     }
     case 'ndk-obf': {
       // 安卓 NDK C / C++ 源码混淆（编译前）
