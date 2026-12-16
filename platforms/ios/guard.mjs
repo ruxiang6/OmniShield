@@ -16,6 +16,8 @@ const msgs = (policy) => policy.runtime.messages
 export function objcGuard(policy, buildId, extra = {}) {
   const id = randomBytes(3).toString('hex')
   const BLUR = policy.ios?.backgroundBlur === false ? 0 : 1
+  // 防截屏 / 录屏（BK-058）：默认关（会让用户自己也截不了图），ios.screenProtect = true 开启
+  const PROTECT = policy.ios?.screenProtect === true ? 1 : 0
   const a = acts(policy)
   const m = msgs(policy)
   const team = policy.ios?.teamId || ''
@@ -556,6 +558,34 @@ ${srv.url ? `    __slbg_flush_${id}(NO);
     [nc addObserverForName:UIScreenDidConnectNotification object:nil queue:nil usingBlock:^(NSNotification *note) { __slbg_hit_${id}(10, @"screen-connect"); }];
     dispatch_async(dispatch_get_main_queue(), ^{ if (UIScreen.screens.count > 1 || UIScreen.mainScreen.isCaptured) __slbg_hit_${id}(10, @"mirror"); });
   }
+  /* 防截屏 / 录屏（ios.screenProtect，默认关）：窗口图层放进系统安全输入框（secureTextEntry）的容器，
+     系统截屏、录屏、AirPlay 投屏时这部分内容为黑；屏幕上照常显示与操作（视图层级与触摸不变）。键盘等系统窗口不处理 */
+  if (${PROTECT}) {
+    static char slbSecureKey;
+    void (^secureWin)(UIWindow *) = ^(UIWindow *w) {
+      if (!w || objc_getAssociatedObject(w, &slbSecureKey)) return;
+      NSString *cn = NSStringFromClass(w.class);
+      if ([cn hasPrefix:@"UIText"] || [cn hasPrefix:@"UIRemote"] || [cn hasPrefix:@"_"]) return;
+      CALayer *sup = w.layer.superlayer;
+      if (!sup) return;
+      UITextField *f = [[UITextField alloc] init];
+      f.secureTextEntry = YES;
+      f.userInteractionEnabled = NO;
+      [w addSubview:f];
+      [f layoutIfNeeded];
+      CALayer *box = nil;
+      for (UIView *v in f.subviews) if ([NSStringFromClass(v.class) containsString:@"CanvasView"]) box = v.layer;
+      if (!box) box = f.layer.sublayers.firstObject;
+      if (!box) { [f removeFromSuperview]; return; }
+      [sup addSublayer:f.layer];
+      [box addSublayer:w.layer];
+      objc_setAssociatedObject(w, &slbSecureKey, f, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    };
+    [nc addObserverForName:UIWindowDidBecomeKeyNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) { secureWin(note.object); }];
+    [nc addObserverForName:UIWindowDidBecomeVisibleNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) { secureWin(note.object); }];
+    [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) { for (UIWindow *w in UIApplication.sharedApplication.windows) secureWin(w); }];
+    dispatch_async(dispatch_get_main_queue(), ^{ for (UIWindow *w in UIApplication.sharedApplication.windows) secureWin(w); });
+  }
   /* 后台模糊：进入多任务界面前盖一层模糊，预览截图里看不到账户信息（JR/T 0092 5.5.6.2） */
   if (${BLUR}) {
     [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
@@ -580,6 +610,7 @@ ${srv.url ? `    __slbg_flush_${id}(NO);
 export function swiftGuard(policy, buildId, extra = {}) {
   const id = randomBytes(3).toString('hex')
   const BLUR = policy.ios?.backgroundBlur === false ? 'false' : 'true'
+  const PROTECT = policy.ios?.screenProtect === true ? 'true' : 'false'
   const a = acts(policy)
   const m = msgs(policy)
   const team = policy.ios?.teamId || ''
@@ -645,6 +676,28 @@ enum ${name} {
         if acts[10] > 0 {
             nc.addObserver(forName: UIScreen.didConnectNotification, object: nil, queue: nil) { _ in hit(10, "screen-connect") }
             DispatchQueue.main.async { if UIScreen.screens.count > 1 || UIScreen.main.isCaptured { hit(10, "mirror") } }
+        }
+        // 防截屏 / 录屏（ios.screenProtect，默认关）：窗口图层放进系统安全输入框的容器，系统截屏、录屏、投屏时为黑，屏幕上照常
+        if ${PROTECT} {
+            let secureWin: (UIWindow?) -> Void = { w in
+                guard let w = w, w.viewWithTag(0x51C) == nil, let sup = w.layer.superlayer else { return }
+                let cn = NSStringFromClass(type(of: w))
+                if cn.hasPrefix("UIText") || cn.hasPrefix("UIRemote") || cn.hasPrefix("_") { return }
+                let f = UITextField()
+                f.isSecureTextEntry = true
+                f.isUserInteractionEnabled = false
+                f.tag = 0x51C
+                w.addSubview(f)
+                f.layoutIfNeeded()
+                guard let box = f.subviews.first(where: { NSStringFromClass(type(of: $0)).contains("CanvasView") })?.layer ?? f.layer.sublayers?.first else { f.removeFromSuperview(); return }
+                sup.addSublayer(f.layer)
+                box.addSublayer(w.layer)
+            }
+            for n in [UIWindow.didBecomeKeyNotification, UIWindow.didBecomeVisibleNotification] {
+                nc.addObserver(forName: n, object: nil, queue: .main) { secureWin($0.object as? UIWindow) }
+            }
+            nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in UIApplication.shared.windows.forEach { secureWin($0) } }
+            DispatchQueue.main.async { UIApplication.shared.windows.forEach { secureWin($0) } }
         }
         if ${BLUR} {
             nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { _ in

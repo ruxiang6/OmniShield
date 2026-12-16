@@ -76,6 +76,32 @@ const hOut = h.ok ? run(h.app) : ''
 check('模拟器上运行结果与原版逐字一致', hOut === oOut && !!hOut, hOut)
 check('密钥串、格式串、越狱路径、注入特征在可执行文件里都找不到', h.ok && plain(h.app).length === 0, plain(h.app).join(' | '))
 check('运行时防护生效：调试器附加后加固版退出、原版照常运行', underDebugger(h.app) === 'exited' && underDebugger(o.app) === 'running')
+// 防截屏（ios.screenProtect，默认关）：模拟用户截屏（Simulator「Device → Trigger Screenshot」，走系统截图服务，存进相册）
+const DCIM = join(process.env.HOME, 'Library/Developer/CoreSimulator/Devices', dev, 'data/Media/DCIM')
+const brightness = (f) => +(sh('python3', ['-I', '-c', `from PIL import Image, ImageStat\nprint(sum(ImageStat.Stat(Image.open(${JSON.stringify(f)}).convert('L')).mean))`]).stdout || -1)
+const userShot = (app) => {
+  sh('xcrun', ['simctl', 'terminate', dev, BUNDLE])
+  sh('xcrun', ['simctl', 'install', dev, app])
+  sh('xcrun', ['simctl', 'launch', dev, BUNDLE])
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 4000)
+  const fb = join(T, 'fb.png')
+  sh('xcrun', ['simctl', 'io', dev, 'screenshot', fb])
+  sh('open', ['-a', 'Simulator'])
+  sh('osascript', ['-e', 'tell application "Simulator" to activate', '-e', 'delay 0.5', '-e', 'tell application "System Events" to tell process "Simulator" to click menu item "Trigger Screenshot" of menu 1 of menu bar item "Device" of menu bar 1'])
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 4000)
+  const f = (sh('find', [DCIM, '-name', '*.PNG', '-newer', fb]).stdout || '').trim().split('\n').filter(Boolean).pop()
+  sh('xcrun', ['simctl', 'terminate', dev, BUNDLE])
+  return { screen: brightness(fb), user: f ? brightness(f) : -1 }
+}
+const s0 = userShot(h.app)
+check('防截屏默认关闭：用户截屏能截到内容（不误伤正常截图）', s0.user > 100 && s0.screen > 100, `截屏亮度 ${s0.user.toFixed(0)}`)
+writeFileSync(join(T, 'slbshield', 'policy.json'), JSON.stringify({ ios: { screenProtect: true } }))
+const sp = build('Release', 'bs')
+const s1 = sp.ok ? userShot(sp.app) : { user: -1, screen: -1 }
+check('开启 ios.screenProtect：用户截屏全黑，屏幕上照常显示（防护库按新策略自动重建）', sp.ok && /已生成运行时防护库/.test(sp.log) && s1.user >= 0 && s1.user < 5 && s1.screen > 100, `截屏亮度 ${s1.user.toFixed(0)}，屏幕亮度 ${s1.screen.toFixed(0)}`)
+check('开启防截屏后功能不变（运行结果一致）', sp.ok && run(sp.app) === oOut)
+writeFileSync(join(T, 'slbshield', 'policy.json'), JSON.stringify({ ios: { detections: {} } }))
+
 const d = build('Debug', 'bd')
 check('Debug 构建不加固（无混淆输出，照常运行）', d.ok && !/omni-swiftc: 已混淆/.test(d.log) && run(d.app) === oOut)
 

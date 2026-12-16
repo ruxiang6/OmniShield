@@ -844,7 +844,18 @@ static void wipe_range(uintptr_t a, uintptr_t b, int prot, wipe_t *w) {
       opened = 1;
     }
     volatile uint8_t *m = (volatile uint8_t *)p;
+    /* map_list（DEX 末尾的段目录）：深度搜索型脱壳工具靠它反推 DEX 起点并重建各表；ART 打开 DEX 后不再读它。
+       在本段范围内才抹（file_size 与 map_off 字段本身保留：ART 与函数抽取回填用来识别 DEX） */
+    uint32_t mo = (uint32_t)m[52] | (uint32_t)m[53] << 8 | (uint32_t)m[54] << 16 | (uint32_t)m[55] << 24;
+    if (mo >= 0x70 && p + mo + 4 <= b) {
+      volatile uint8_t *ml = m + mo;
+      uint32_t cnt = (uint32_t)ml[0] | (uint32_t)ml[1] << 8 | (uint32_t)ml[2] << 16 | (uint32_t)ml[3] << 24;
+      if (cnt > 0 && cnt < 64 && p + mo + 4 + cnt * 12 <= b)
+        for (uint32_t i = 0; i < 4 + cnt * 12; i++) ml[i] = (uint8_t)(ml[i] * 13u + i * 29u + 0xa5);
+    }
     for (int i = 0; i < 32; i++) m[i] = (uint8_t)(m[i + 64] * 31u + (uint8_t)i * 7u + 0x5a);
+    /* header_size / endian_tag / link：魔数抹掉后，工具会改用「0x70 + 0x12345678」重新定位文件头；ART 打开后不再读这几个字段 */
+    for (int i = 36; i < 52; i++) m[i] = (uint8_t)(m[i + 24] * 17u + (uint8_t)i * 3u + 0x3c);
     w->wiped++;
   }
   if (opened && !(prot & 2)) sc(NR_mprotect, (long)a, (long)(b - a), prot, 0, 0, 0);

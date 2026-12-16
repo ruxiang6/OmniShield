@@ -275,6 +275,7 @@ SLB-Shield：已生成运行时防护库（iphonesimulator：arm64 / x86_64，�
 <tr><td><code>nativeObfuscation</code></td><td>all</td><td><b>all</b> 全部混淆（最强，原生代码运行约慢 1～2 倍）/ <b>key</b> 只混淆 keyFunctions / <b>off</b> 不做控制流混淆（字符串加密照常）</td></tr>
 <tr><td><code>keyFunctions</code></td><td>[]</td><td>关键函数：Swift 写 <code>Signer.sign</code> 或 <code>sign</code>，ObjC / C 写函数名，C++ 写 <code>类名::方法</code>，可用 <code>*</code> 通配</td></tr>
 <tr><td><code>strings</code></td><td>true</td><td>字符串加密（ObjC 运行库直接读取的类名、方法名等自动保留）</td></tr>
+<tr><td>（policy.json）<code>ios.screenProtect</code></td><td>false</td><td><b>防截屏 / 录屏</b>：<code>{"ios": {"screenProtect": true}}</code> 后，系统截屏、录屏、AirPlay 投屏得到的是黑屏，屏幕上照常显示与操作（开启后用户自己也截不了图，按业务需要开）</td></tr>
 <tr><td><code>guard</code></td><td>true</td><td>运行时防护；各检测项的处置在 <code>slbshield/policy.json</code>：<code>{"ios": {"detections": {"debugger": {"action": "exit"}, "jailbreak": {"action": "report"}}}}</code>（ignore / log / report / warn / block / exit）</td></tr>
 </table>
 <p>建议把 <code>slbshield/</code> 提交到代码仓库（<code>lib/</code>、<code>build/</code>、<code>reports/</code> 已在其 .gitignore 里），团队和 CI 拉下代码就带上加固。</p>
