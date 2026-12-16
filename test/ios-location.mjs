@@ -10,6 +10,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { dirname, join } from 'path'
 import { fileURLToPath } from 'url'
+import { pickIphone } from './lib/sim.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const SHIELD = join(HERE, '..')
@@ -24,11 +25,7 @@ let sim = process.argv[2]
 let booted = false
 if (!sim) {
   const list = sh('xcrun', 'simctl', 'list', 'devices', 'available')
-  for (const v of ['17.5', '18.0', '17.4', '17.2', '18.6']) {
-    const sec = list.split(`-- iOS ${v} --`)[1]
-    const id = sec && (/iPhone[^\n]*\(([0-9A-F-]{36})\)/.exec(sec.split('-- ')[0]) || [])[1]
-    if (id) { sim = id; break }
-  }
+  sim = pickIphone(list)
   if (!sim) { console.error('没有 iOS 17+ 模拟器'); process.exit(2) }
   if (!/Booted/.test(sh('xcrun', 'simctl', 'list', 'devices').split('\n').find((l) => l.includes(sim)) || '')) {
     spawnSync('xcrun', ['simctl', 'boot', sim])

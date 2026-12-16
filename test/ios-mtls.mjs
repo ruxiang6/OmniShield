@@ -7,6 +7,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from 'os'
 import { dirname, join } from 'path'
 import { fileURLToPath } from 'url'
+import { pickIphone } from './lib/sim.mjs'
 
 if (process.platform !== 'darwin') {
   console.log('- 跳过（iOS 模拟器测试需要 macOS + Xcode）')
@@ -68,13 +69,10 @@ let sim = process.argv[2]
 let booted = false
 if (!sim) {
   const list = (await run('xcrun', ['simctl', 'list', 'devices', 'available'])).out
-  for (const v of ['17.5', '18.0', '17.4']) {
-    const sec = list.split(`-- iOS ${v} --`)[1]
-    const id = sec && (/iPhone[^\n]*\(([0-9A-F-]{36})\)/.exec(sec.split('-- ')[0]) || [])[1]
-    if (id) {
-      sim = id
-      break
-    }
+  sim = pickIphone(list)
+  if (!sim) {
+    console.log('✖ 没有 iOS 17 及以上的 iPhone 模拟器（Xcode → Settings → Components 下载 iOS 运行时）')
+    process.exit(1)
   }
   const st = (await run('xcrun', ['simctl', 'list', 'devices'])).out.split('\n').find((l) => l.includes(sim)) || ''
   if (!/Booted/.test(st)) {

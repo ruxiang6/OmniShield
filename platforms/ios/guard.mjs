@@ -428,7 +428,8 @@ static void __slbg_resign_${id}(void) {
 typedef struct { double lat, lon; } __slbg_coord_t;
 static NSMutableSet *__slbg_wrapped_${id};
 static __slbg_coord_t (*__slbg_coordimp_${id})(id, SEL);
-static void *__slbg_lastobj_${id};
+/* 去重按内容（时间戳 + 经纬度），不按对象地址：CLLocation 释放后地址会被新对象复用（iOS 26 实测），按地址去重会漏掉下一次定位 */
+static double __slbg_lastkey_${id}[3];
 static double __slbg_last_${id}[4]; /* 纬度、经度、时间、精度（上一次精度可信的定位） */
 static int __slbg_plugscan_${id};
 static int __slbg_nosim_${id} = ${extra.testNoSim ? 1 : 0}; /* 只用于测试：跳过系统来源字段，单独验证瞬移 / 插件判断 */
@@ -451,8 +452,10 @@ static void __slbg_plugins_${id}(void) {
 static void __slbg_loc1_${id}(id l, __slbg_coord_t c) {
   if (!l) return;
   @synchronized(__slbg_wrapped_${id}) {
-    if ((__bridge void *)l == __slbg_lastobj_${id}) return;
-    __slbg_lastobj_${id} = (__bridge void *)l;
+    id ts0 = ((id (*)(id, SEL))objc_msgSend)(l, NSSelectorFromString(@"timestamp"));
+    double t0 = ts0 ? [ts0 timeIntervalSince1970] : 0;
+    if (t0 == __slbg_lastkey_${id}[0] && c.lat == __slbg_lastkey_${id}[1] && c.lon == __slbg_lastkey_${id}[2]) return;
+    __slbg_lastkey_${id}[0] = t0; __slbg_lastkey_${id}[1] = c.lat; __slbg_lastkey_${id}[2] = c.lon;
     if (!__slbg_plugscan_${id}) { __slbg_plugscan_${id} = 1; __slbg_plugins_${id}(); }
     SEL si = NSSelectorFromString(@"sourceInformation"), sim = NSSelectorFromString(@"isSimulatedBySoftware");
     if (!__slbg_nosim_${id} && [l respondsToSelector:si]) {
@@ -639,7 +642,7 @@ fileprivate final class ${name}_State: @unchecked Sendable {
     var fired = Set<String>()
     var wrapped = Set<UnsafeMutableRawPointer>()
     let locLock = NSLock()
-    var lastObj: ObjectIdentifier?
+    var lastKey: (Double, Double, Double)? // 去重按内容（时间戳 + 经纬度），不按对象标识：对象释放后标识会被复用
     var last: (lat: Double, lon: Double, t: Double, acc: Double)?
     var plugScanned = false
 }
@@ -837,8 +840,9 @@ enum ${name} {
     fileprivate static func checkLocation(_ l: AnyObject, _ lat: Double, _ lon: Double) {
         state.locLock.lock()
         defer { state.locLock.unlock() }
-        if state.lastObj == ObjectIdentifier(l) { return }
-        state.lastObj = ObjectIdentifier(l)
+        let t0 = (l.value(forKey: "timestamp") as? Date)?.timeIntervalSince1970 ?? 0
+        if let k = state.lastKey, k.0 == t0, k.1 == lat, k.2 == lon { return }
+        state.lastKey = (t0, lat, lon)
         if !state.plugScanned { state.plugScanned = true; locationPlugins() }
         if !noSim, l.responds(to: NSSelectorFromString("sourceInformation")), let info = l.value(forKey: "sourceInformation") as AnyObject?,
            info.responds(to: NSSelectorFromString("isSimulatedBySoftware")), (info.value(forKey: "isSimulatedBySoftware") as? Bool) == true { hit(11, "simulated"); return }
