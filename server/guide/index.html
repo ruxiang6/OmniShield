@@ -70,8 +70,13 @@ pre{max-width:100%}
   <a class="l2" href="#xcode-build">构建与验证</a>
   <a class="l2" href="#xcode-config">设置</a>
   <a class="l2" href="#xcode-other">移除、CI 与不用插件的方式</a>
-  <a href="#native">四、原生代码混淆（LLVM）</a>
-  <a href="#server">五、服务器部署</a>
+  <a href="#android">四、安卓 Gradle 插件</a>
+  <a class="l2" href="#android-install">下载插件并接入工程</a>
+  <a class="l2" href="#android-build">打 release 包</a>
+  <a class="l2" href="#android-config">设置</a>
+  <a class="l2" href="#android-other">移除、CI 与不用插件的方式</a>
+  <a href="#native">五、原生代码混淆（LLVM）</a>
+  <a href="#server">六、服务器部署</a>
   <a class="l2" href="#server-docker">Docker 一键部署</a>
   <a class="l2" href="#server-https">HTTPS 与域名</a>
   <a class="l2" href="#server-bare">不用 Docker</a>
@@ -79,10 +84,10 @@ pre{max-width:100%}
   <a class="l2" href="#server-ci">接入 CI</a>
   <a class="l2" href="#server-risk">运行时风控后端</a>
   <a class="l2" href="#server-ops">备份、升级与安全</a>
-  <a href="#report">六、看懂加固报告</a>
-  <a href="#restack">七、崩溃堆栈还原</a>
-  <a href="#faq">八、常见问题</a>
-  <a href="#cli">九、命令行速查</a>
+  <a href="#report">七、看懂加固报告</a>
+  <a href="#restack">八、崩溃堆栈还原</a>
+  <a href="#faq">九、常见问题</a>
+  <a href="#cli">十、命令行速查</a>
 </nav>
 <main>
 
@@ -93,6 +98,7 @@ pre{max-width:100%}
   <a href="#client"><b>本地客户端</b><span>个人 / 少量应用。下载安装后拖入安装包或工程，全程在本机完成，文件不上传。</span></a>
   <a href="#deveco"><b>鸿蒙 DevEco 插件</b><span>鸿蒙开发团队首选。装一次插件，之后在 DevEco 里照常打 release 包，得到的就是加固版。</span></a>
   <a href="#xcode"><b>iOS Xcode 插件</b><span>iOS 开发团队首选。Xcode 里右键工程一键接入，之后 Product → Archive 得到的就是加固版。</span></a>
+  <a href="#android"><b>安卓 Gradle 插件</b><span>安卓开发团队首选。接入一次，之后 Android Studio「Generate Signed APK」或 assembleRelease 得到的就是加固版。</span></a>
   <a href="#server"><b>服务器部署</b><span>团队共用、接入 CI。网页上传加固，同时提供运行时风控后端与控制台。</span></a>
   <a href="#cli"><b>命令行</b><span>脚本 / 流水线里直接调用 <code>node shield.mjs harden …</code>。</span></a>
 </div>
@@ -136,7 +142,7 @@ pre{max-width:100%}
 <h3 id="client-options">4. 各方向的选项</h3>
 <p><b>安卓</b>：签名证书（.jks / .keystore + 口令 + 别名）。不填用测试证书，只能自测，正式发布必须用自己的证书。可选：代码虚拟化（核心算法所在的类 / 方法）、多渠道包。</p>
 <figure><img src="img/tool-android.png" alt="安卓选项"><figcaption>拖入 APK 后出现签名证书、代码虚拟化、多渠道等选项</figcaption></figure>
-<p><b>鸿蒙工程 zip</b>：多一个「原生代码（C/C++）混淆」选项（工程里有 C/C++ 原生模块时生效，详见<a href="#native">第三节</a>）。</p>
+<p><b>鸿蒙工程 zip</b>：多一个「原生代码（C/C++）混淆」选项（工程里有 C/C++ 原生模块时生效，详见<a href="#native">「原生代码混淆」一节</a>）。</p>
 <figure><img src="img/tool-harmony-all.png" alt="鸿蒙全部混淆"><figcaption>默认「全部混淆」：页面直接提示原生代码运行会变慢</figcaption></figure>
 <figure><img src="img/tool-harmony-key.png" alt="鸿蒙关键函数"><figcaption>选「只混淆关键函数」后出现函数名输入框（不填不让开始）</figcaption></figure>
 <p><b>iOS</b>：签名身份（钥匙串里的证书名，如 <code>Apple Distribution: XXX (TEAMID)</code>）；不填为 ad-hoc 签名，仅模拟器 / 自测。</p>
@@ -192,7 +198,7 @@ pre{max-width:100%}
 <tr><td>叠加 ArkGuard 名称混淆</td><td>华为官方名称混淆，建议开</td></tr>
 <tr><td>叠加字节码混淆</td><td>华为官方，工程兼容 API 13 及以上时自动生效</td></tr>
 <tr><td>属性名混淆</td><td>更强但可能影响 JSON / 反射类用法（会自动生成白名单），默认关，开启后请完整自测</td></tr>
-<tr><td rowspan="5">原生代码（C/C++）</td><td>编译器级混淆（LLVM）</td><td><b>全部混淆</b>（最强，原生代码变慢约 1～2 倍）/ <b>只混淆关键函数</b> / <b>关闭</b>，见<a href="#native">第三节</a></td></tr>
+<tr><td rowspan="5">原生代码（C/C++）</td><td>编译器级混淆（LLVM）</td><td><b>全部混淆</b>（最强，原生代码变慢约 1～2 倍）/ <b>只混淆关键函数</b> / <b>关闭</b>，见<a href="#native">「原生代码混淆」一节</a></td></tr>
 <tr><td>关键函数</td><td>函数名、<code>类名::方法名</code>，可用 <code>*</code> 通配，逗号分隔</td></tr>
 <tr><td>NAPI 接口名混淆</td><td>原生接口名在 C 注册、声明文件、ArkTS 调用处同步改成随机名</td></tr>
 <tr><td>NAPI 桥接层 hook 检测</td><td>检测 napi 函数被 hook、原生库代码段被改</td></tr>
@@ -289,8 +295,65 @@ SLB-Shield：已生成运行时防护库（iphonesimulator：arm64 / x86_64，�
 </ul>
 </section>
 
+<section id="android">
+<h2>四、安卓 Gradle 插件</h2>
+<p>接入一次，之后照常 <b>assembleRelease / bundleRelease</b>，或 Android Studio <b>Build → Generate Signed Bundle / APK</b>，得到的 APK / AAB 就是加固版。加固内容和客户端加固 APK 相同：DEX 加壳（防内存 dump）、函数抽取、字符串加密、代码虚拟化、原生防护核心、全文件完整性校验、运行时防护。加固包用工程自己的 release 证书签名，并原地替换原产物，拿去上架或分发即可。<b>debug 构建、运行调试完全不受影响。</b>源码不改动，只在应用模块的 build.gradle 末尾加一行，移除即还原。</p>
+<div class="tip">构建的电脑上需要：Node.js 20+（<code>brew install node</code> 或 nodejs.org）、apktool（<code>brew install apktool</code>）。原生防护核心还需要 clang + lld（装了 Android NDK 即可）。JDK 和 Android SDK 直接沿用 Gradle / 工程正在用的，不用另配。</div>
+
+<h3 id="android-install">1. 下载插件并接入工程</h3>
+<div class="step"><div class="n">1</div><div class="b">在客户端或服务器工具页找到「安卓 Gradle 插件」卡片，点「下载安卓插件」，得到 <code>SLB-Shield-安卓构建插件-版本.zip</code>，然后解压。
+<figure><img src="img/tool-android-plugin.png" alt="安卓插件卡片"><figcaption>工具页里的安卓 Gradle 插件卡片（本地客户端还能直接填工程目录一键接入）</figcaption></figure></div></div>
+<div class="step"><div class="n">2</div><div class="b">打开解压出的目录：Mac 双击「安装到安卓工程（Mac双击）.command」，Windows 双击「安装到安卓工程（Windows双击）.bat」。
+<figure><img src="img/android-folder.png" alt="安卓插件包"><figcaption>解压后的安卓构建插件包</figcaption></figure>
+<div class="tip">Mac 第一次双击若提示「无法验证开发者」：右键该文件 →「打开」→「打开」，只需一次。</div></div></div>
+<div class="step"><div class="n">3</div><div class="b">在弹出的对话框里选<b>工程根目录</b>（含 <code>settings.gradle</code> 或 <code>settings.gradle.kts</code> 的那一层，不是 app 目录），然后点「选取」。窗口里出现「✔ 已接入 …：app/build.gradle」就完成了。
+<figure><img src="img/android-choose.png" alt="选择工程"><figcaption>选择要接入的安卓工程根目录（默认打开 ~/AndroidStudioProjects）</figcaption></figure></div></div>
+<div class="step"><div class="n">4</div><div class="b">回到 Android Studio，点工具栏的 <b>Sync Project with Gradle Files</b>（大象图标），或按提示条里的 <b>Sync Now</b>。</div></div>
+<p>接入后工程根目录多了 <code>slbshield/</code>（加固引擎、<code>slbshield.gradle</code>、配置），每个应用模块（应用了 <code>com.android.application</code> 的模块）的 build.gradle / build.gradle.kts 末尾多了一行：</p>
+<pre>apply from: "$rootDir/slbshield/slbshield.gradle" // SLB-Shield</pre>
+
+<h3 id="android-build">2. 打 release 包</h3>
+<p>照常 <b>Build → Generate Signed Bundle / APK</b>（选的证书即加固包的签名证书），或命令行 <code>./gradlew assembleRelease</code> / <code>bundleRelease</code>。Build 窗口里能看到加固过程（下面是示例工程的真实输出，节选）：</p>
+<pre>[SLB-Shield] 加固 app-release.apk…
+[SLB-Shield]   ✔ DEX 字符串加密：1 个类、5 处字符串（第三方库 0 个类未处理）；日志删除 1 处
+[SLB-Shield]   ✔ 业务 DEX 2 个（0.00 MB）已加密，密钥绑定签名证书 abb268413a83259c…
+[SLB-Shield]   ✔ 函数抽取：9 个方法的指令（0 KB）从 DEX 中抽出另存，内存中的 DEX 只有空方法…
+[SLB-Shield]   ✔ 原生核心 lib75a6f5b0.so（arm64-v8a / armeabi-v7a / x86_64 / x86…）
+[SLB-Shield]   ✔ 签名校验通过（v2/v3），证书 SHA-256 与加壳密钥绑定一致
+[SLB-Shield]   ✔ 业务类名（com.example.gradledemo.MainActivity）在输出包中不可见
+[SLB-Shield]   · 报告：…/slbshield/reports/…-android-20261216-c467b797.html
+[SLB-Shield] 加固完成：…/app/build/outputs/apk/release/app-release.apk
+BUILD SUCCESSFUL in 7s</pre>
+<ul>
+<li>产物位置不变：<code>app/build/outputs/apk/release/</code>、<code>outputs/bundle/release/</code>（带风味时按风味目录）。</li>
+<li>签名顺序：先用 Android Studio「Generate Signed APK」里选的证书，没有则用 buildType 的 <code>signingConfig</code>。两者都没有时，用测试证书签名并在日志里告警（只能自测）。</li>
+<li>重复构建时，产物没有重新生成就不会二次加固（按 <code>slbshield/.hardened</code> 里记录的 SHA-256 判断）。</li>
+<li>实测（Gradle 8.11.1 + AGP 8.7.3，Android 13 模拟器）：加固后业务类与密钥串不再明文出现在 DEX 中，运行结果与原版一致；AAB 同样加固；debug 不加固；Android Studio 注入的签名证书生效；移除后 build.gradle 与接入前逐字节一致。</li>
+</ul>
+
+<h3 id="android-config">3. 设置</h3>
+<p>配置文件在工程根目录的 <code>slbshield/config.json</code>，改完后下次构建生效：</p>
+<table>
+<tr><th>项</th><th>默认</th><th>说明</th></tr>
+<tr><td><code>enable</code></td><td>true</td><td>设为 false 可临时关掉加固（不用移除）</td></tr>
+<tr><td><code>buildTypes</code></td><td>["release"]</td><td>哪些构建类型要加固。带风味的变体按构建类型匹配，例如 prodRelease、devRelease 都算 release</td></tr>
+<tr><td><code>failOnError</code></td><td>true</td><td>加固失败时让构建失败（推荐，避免误发原包）。设为 false 时只告警，并输出原包</td></tr>
+<tr><td><code>policy</code></td><td>policy.json</td><td>策略文件，写法和客户端策略相同，与默认策略深合并。例如 <code>{"android": {"detections": {"root": {"action": "report"}, "debugger": {"action": "exit"}}}}</code>（可选 ignore / log / report / warn / block / exit）；代码虚拟化的类 / 方法写在 <code>android.vmp.include</code>；风控服务器写在 <code>server.url</code></td></tr>
+</table>
+<p>建议把 <code>slbshield/</code> 提交到代码仓库，团队和 CI 拉下代码就带上加固。<code>reports/</code>、<code>records/</code>、<code>.hardened</code> 已在其 .gitignore 里。<code>records/</code> 是构建记录，含混淆映射，还原崩溃堆栈时要用，请另行妥善保存。</p>
+
+<h3 id="android-other">4. 移除、CI 与不用插件的方式</h3>
+<ul>
+<li><b>移除</b>：双击「从安卓工程移除…」选工程根目录，或运行 <code>node install.mjs &lt;工程根目录&gt; --remove</code>。会删掉 build.gradle 里加的那一行和引擎；config.json、policy.json、报告、构建记录保留。</li>
+<li><b>升级</b>：下载新版插件包，再接入一次即可（引擎会被替换，配置保留）。</li>
+<li><b>CI</b>：工程接入并提交后，CI 里照常运行 <code>./gradlew assembleRelease</code> 即自动加固（构建机需要 Node.js 与 apktool）。也可以在 CI 里用命令行接入：<code>node SLB-Shield-安卓构建插件-版本/install.mjs &lt;工程根目录&gt;</code>。</li>
+<li><b>本地客户端直接接入</b>：在「安卓 Gradle 插件」卡片里填工程根目录，点「接入工程」，效果和双击脚本相同。</li>
+<li><b>已打好的 APK / AAB</b>（不想改工程）：把包直接拖进客户端加固，见<a href="#client-steps">一、3</a>。</li>
+</ul>
+</section>
+
 <section id="native">
-<h2>四、原生代码混淆（LLVM 编译器级）</h2>
+<h2>五、原生代码混淆（LLVM 编译器级）</h2>
 <p>工程里的 C/C++ 原生模块，除了源码级的字符串加密 / 平坦化，还会在编译器（LLVM IR）层再做一轮：指令替换（等价的混合布尔-算术表达式）、基本块分裂、虚假控制流、控制流间接化。用的是 DevEco 自带的编译器，产物仍是普通 .so，不违反华为规则。</p>
 <table>
 <tr><th>选项</th><th>效果</th><th>性能</th><th>适合</th></tr>
@@ -303,7 +366,7 @@ SLB-Shield：已生成运行时防护库（iphonesimulator：arm64 / x86_64，�
 </section>
 
 <section id="server">
-<h2>五、服务器部署</h2>
+<h2>六、服务器部署</h2>
 <p>服务器模式 = 加固服务（网页上传 / CI 接口）+ 运行时风控后端 + 管理控制台，一个进程，默认端口 8790。</p>
 <div class="warn">服务器（Linux / Docker）支持：安卓、H5 / 小程序、桌面 Electron、Linux ELF、Windows PE。iOS / macOS 需要 Xcode、鸿蒙需要 DevEco，只能在对应的 Mac / PC 上用客户端、DevEco 插件或命令行加固。</div>
 <h3 id="server-docker">1. Docker 一键部署（推荐）</h3>
@@ -376,7 +439,7 @@ curl -s -H "Authorization: Bearer $TOKEN" -o app-shield.apk https://shield.examp
 </section>
 
 <section id="report">
-<h2>六、看懂加固报告</h2>
+<h2>七、看懂加固报告</h2>
 <table>
 <tr><th>标记</th><th>含义</th><th>怎么处理</th></tr>
 <tr><td>✔ 绿色</td><td>已完成 / 复检通过</td><td>无需处理</td></tr>
@@ -387,7 +450,7 @@ curl -s -H "Authorization: Bearer $TOKEN" -o app-shield.apk https://shield.examp
 </section>
 
 <section id="restack">
-<h2>七、崩溃堆栈还原</h2>
+<h2>八、崩溃堆栈还原</h2>
 <p>加固后函数名与行号被混淆，用户发来的崩溃堆栈需要还原：</p>
 <pre># 客户端 / 命令行（构建号见报告或日志里的 build=…）
 node shield.mjs restack 20261216-xxxxxxxx 崩溃堆栈.txt
@@ -397,7 +460,7 @@ node slbshield/restack.mjs 20261216-xxxxxxxx 崩溃堆栈.txt</pre>
 </section>
 
 <section id="faq">
-<h2>八、常见问题</h2>
+<h2>九、常见问题</h2>
 <h3>DevEco「插件」列表里看不到 SLB-Shield？</h3>
 <p>装的是独立的「构建插件包」（装在每个工程里）就不会出现在列表；请按<a href="#deveco-install">二、1</a> 用「从磁盘安装插件」装 IDE 插件 zip，并重启 DevEco。</p>
 <h3>Xcode 右键菜单里没有 SLBShield？</h3>
@@ -417,7 +480,7 @@ node slbshield/restack.mjs 20261216-xxxxxxxx 崩溃堆栈.txt</pre>
 </section>
 
 <section id="cli">
-<h2>九、命令行速查</h2>
+<h2>十、命令行速查</h2>
 <pre>node shield.mjs doctor                                       # 检查各方向工具
 node shield.mjs                                              # 菜单：选方向 → 拖入路径
 node shield.mjs harden app.apk --ks 证书.jks --ks-pass 口令 --ks-alias 别名

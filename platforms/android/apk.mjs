@@ -512,6 +512,15 @@ export async function hardenApk(input, policy, opts = {}) {
     // 回包 + 对齐 + 签名
     const unsigned = join(work, 'unsigned.apk')
     const aligned = join(work, 'aligned.apk')
+    // 清单声明 extractNativeLibs="false"（AGP 8 / minSdk ≥ 23 的默认）：系统直接从 APK 里映射原生库，.so 必须不压缩存放并按页对齐，
+    // 否则安装报 INSTALL_FAILED_INVALID_APK（Failed to extract native libraries）。加固新增的原生核心等 .so 也要不压缩
+    if (/android:extractNativeLibs\s*=\s*"false"/.test(readFileSync(mfFile, 'utf8'))) {
+      const ymlFile = join(dec, 'apktool.yml')
+      let yml = readFileSync(ymlFile, 'utf8')
+      if (!/^doNotCompress:/m.test(yml)) yml += '\ndoNotCompress:\n- so\n'
+      else if (!/^doNotCompress:[\s\S]*?^- so$/m.test(yml)) yml = yml.replace(/^doNotCompress:\n/m, 'doNotCompress:\n- so\n')
+      writeFileSync(ymlFile, yml)
+    }
     run(t.apktool, ['b', dec, '-o', unsigned])
     // 全文件完整性清单（BK-014）：以回包后的内容为准，加密后作为一个 assets 文件追加（追加不改变其他条目）
     if (P.fileIntegrity !== false && !opts.aab) {
@@ -524,7 +533,12 @@ export async function hardenApk(input, policy, opts = {}) {
       zipAdd(unsigned, ia, [`assets/${ctx.idxName}`], { store: true })
       F.add('ok', 'file-integrity', `全文件完整性清单：${ix.files} 个文件（其中清单 / DEX / 资源表 / assets / SO / H5 等 ${ix.deep} 个做 SHA-256），运行时被改、被删、被加入文件都会触发 integrity 处置`)
     }
-    run(t.zipalign, ['-p', '-f', '4', unsigned, aligned])
+    // 原生库按 16 KB 页对齐（Android 15+ 的 16 KB 页设备要求；旧 build-tools 不支持 -P 时退回 4 KB 页对齐）
+    try {
+      run(t.zipalign, ['-P', '16', '-f', '4', unsigned, aligned])
+    } catch {
+      run(t.zipalign, ['-p', '-f', '4', unsigned, aligned])
+    }
     const out = opts.out || input.replace(/\.apk$/i, '') + '-shield.apk'
     run(t.apksigner, ['sign', '--ks', key.ks, '--ks-pass', `pass:${key.storePass}`, '--ks-key-alias', key.alias, '--key-pass', `pass:${key.keyPass}`, '--out', out, aligned])
     const v = run(t.apksigner, ['verify', '--print-certs', '-v', out])

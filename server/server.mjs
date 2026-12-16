@@ -620,6 +620,30 @@ export async function start({ port = 8790, data, local = false, token, host, qui
           res.writeHead(200, { 'content-type': 'application/zip', 'content-length': statSync(f).size, 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(basename(f))}` })
           return createReadStream(f).pipe(res)
         }
+        // 安卓 Gradle 构建插件：下载插件包（Gradle 脚本插件 + 自带引擎）；本地客户端还可直接把加固接入 / 移出指定安卓工程
+        if (seg[0] === 'android-plugin') {
+          const ap = await import('../android-plugin/lib.mjs')
+          if (req.method === 'POST' && seg[1] === 'install') {
+            if (!local) return send(res, 403, { error: '只有本地客户端可以直接接入工程，请下载插件包后运行里面的安装脚本' })
+            const b = JSON.parse((await readBody(req)).toString('utf8') || '{}')
+            try {
+              const rel = (r, a) => a.map((f) => f.slice(r.length + 1)).join('、')
+              if (b.remove) {
+                const r = ap.uninstall(String(b.dir || ''))
+                return send(res, 200, { ok: true, msg: `已从 ${r.root} 移除：${rel(r.root, r.apps)} 已还原（slbshield/config.json、policy.json、报告与构建记录保留）` })
+              }
+              const r = await ap.install(String(b.dir || ''))
+              return send(res, 200, { ok: true, msg: `已接入 ${r.root}：${rel(r.root, r.apps)}${r.patched.length ? '' : '（已接入过，引擎已更新）'}。在 Android Studio 里 Sync 一次，之后 assembleRelease / bundleRelease / Generate Signed Bundle / APK 即自动加固，debug 不受影响。` })
+            } catch (e) {
+              return send(res, 400, { ok: false, error: e.message })
+            }
+          }
+          const dist = join(HERE, '..', 'android-plugin', 'dist')
+          let f = existsSync(dist) ? readdirSync(dist).filter((x) => x.endsWith('.zip')).map((x) => join(dist, x)).sort().pop() : null
+          if (!f) f = await (await import('../android-plugin/pack.mjs')).pack(join(DATA, 'android-plugin'))
+          res.writeHead(200, { 'content-type': 'application/zip', 'content-length': statSync(f).size, 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(basename(f))}` })
+          return createReadStream(f).pipe(res)
+        }
         // 鸿蒙 DevEco IDE 插件（出现在 DevEco 插件列表、带图形化设置页）：用预先打好的安装包；本机装了 DevEco 时现场编译
         if (seg[0] === 'deveco-plugin') {
           const out = join(HERE, '..', 'platforms', 'harmony', 'deveco-plugin', 'out')

@@ -1,0 +1,123 @@
+// SLB-Shield 安卓构建插件（Gradle 脚本插件，由 install.mjs 在应用模块的 build.gradle 里加一行 apply from 接入）
+//   release 类构建（assemble*Release / bundle*Release，Android Studio「Generate Signed Bundle / APK」同样走这里）结束后，
+//   把产出的 APK / AAB 交给 slbshield/engine 加固，并用工程自己的 release 签名重新签名，原地替换；debug 构建不加固。
+//   配置：<工程根目录>/slbshield/config.json；策略（可选）：slbshield/policy.json；报告：slbshield/reports/
+import groovy.json.JsonSlurper
+
+def slbHome = new File(rootDir, 'slbshield')
+def slbCfg = [enable: true, buildTypes: ['release'], failOnError: true, policy: 'policy.json']
+try {
+    slbCfg.putAll(new JsonSlurper().parse(new File(slbHome, 'config.json')) as Map)
+} catch (ignored) {
+}
+
+def slbNode = {
+    def cands = [System.getenv('SLBSHIELD_NODE'), '/opt/homebrew/bin/node', '/usr/local/bin/node', '/usr/bin/node',
+                 System.getenv('ProgramFiles') ? "${System.getenv('ProgramFiles')}\\nodejs\\node.exe" : null]
+    def nvm = new File(System.getProperty('user.home'), '.nvm/versions/node')
+    if (nvm.isDirectory()) nvm.listFiles().sort { -it.lastModified() }.each { cands << new File(it, 'bin/node').path }
+    for (c in cands) if (c && new File(c).canExecute()) return c
+    def which = ['sh', '-c', 'command -v node'].execute()
+    which.waitFor()
+    def p = which.text.trim()
+    return p ?: 'node'
+}
+
+// 签名：Android Studio「Generate Signed APK」注入的属性优先，其次 buildType 的 signingConfig
+def slbSigning = { variantBuildType ->
+    def inj = { k -> project.findProperty("android.injected.signing.${k}") }
+    if (inj('store.file')) return [file: inj('store.file'), storePass: inj('store.password'), alias: inj('key.alias'), keyPass: inj('key.password')]
+    def sc = android.buildTypes.findByName(variantBuildType)?.signingConfig
+    if (sc?.storeFile) return [file: sc.storeFile.path, storePass: sc.storePassword, alias: sc.keyAlias, keyPass: sc.keyPassword]
+    return null
+}
+
+// 已加固产物的 SHA-256 记录（slbshield/.hardened）：判断「这个文件是不是我们加固过的」，
+// 打包任务是最新状态时仍能接入后第一次加固，重复构建也不会二次加固
+def slbStateFile = new File(slbHome, '.hardened')
+def slbSha = { File f ->
+    def md = java.security.MessageDigest.getInstance('SHA-256')
+    f.withInputStream { is -> byte[] b = new byte[1 << 16]; int n; while ((n = is.read(b)) > 0) md.update(b, 0, n) }
+    md.digest().encodeHex().toString()
+}
+def slbHardened = { slbStateFile.isFile() ? slbStateFile.readLines().toSet() : [] as Set }
+def slbMark = { File f -> def s = slbHardened() as List; s << slbSha(f); slbStateFile.text = s.takeRight(200).join('\n') + '\n' }
+
+def slbHarden = { File pkg, String buildType ->
+    def engine = new File(slbHome, 'engine/shield.mjs')
+    if (!engine.isFile()) throw new GradleException('SLB-Shield：缺少 slbshield/engine（请重新运行安装脚本）')
+    def out = new File(pkg.parentFile, pkg.name.replaceFirst(/\.(apk|aab)$/, '-slbshield.$1'))
+    def args = [slbNode(), engine.path, 'harden', pkg.path, '--out', out.path, '--target', 'android']
+    def pol = new File(slbHome, slbCfg.policy as String)
+    if (pol.isFile()) args += ['--policy', pol.path]
+    def sign = slbSigning(buildType)
+    if (sign) args += ['--ks', sign.file as String, '--ks-pass', (sign.storePass ?: '') as String, '--ks-alias', (sign.alias ?: '') as String, '--key-pass', (sign.keyPass ?: sign.storePass ?: '') as String]
+    else logger.warn('[SLB-Shield] 没有 release 签名配置：加固包用测试证书签名，只能自测，正式发布请配置 signingConfig')
+    logger.lifecycle("[SLB-Shield] 加固 ${pkg.name}…")
+    def pb = new ProcessBuilder(args as String[]).directory(rootDir).redirectErrorStream(true)
+    def env = pb.environment()
+    env.put('FORCE_COLOR', '0')
+    // 从 Android Studio 图形界面启动时 PATH 往往不含 Homebrew 等目录：补上 node 所在目录与常见工具目录（apktool / clang 由引擎按 PATH 查找）；
+    // SDK 与 JDK 用本次构建实际在用的（工程 local.properties 的 sdk.dir、运行 Gradle 的 JDK）
+    def sep = File.pathSeparator
+    def extra = [new File(args[0] as String).parent, '/opt/homebrew/bin', '/usr/local/bin', new File(System.getProperty('java.home'), 'bin').path].findAll { it }
+    env.put('PATH', (extra + [env.get('PATH') ?: env.get('Path') ?: '']).join(sep))
+    try {
+        def sdk = android.sdkDirectory
+        if (sdk?.isDirectory()) { env.put('ANDROID_HOME', sdk.path); env.put('ANDROID_SDK_ROOT', sdk.path) }
+    } catch (ignored) {
+    }
+    if (!env.get('JAVA_HOME')) env.put('JAVA_HOME', System.getProperty('java.home'))
+    env.put('SHIELD_REPORTS_DIR', new File(slbHome, 'reports').path)
+    env.put('SHIELD_BUILDS_DIR', new File(slbHome, 'records').path)
+    def p = pb.start()
+    p.inputStream.eachLine { logger.lifecycle("[SLB-Shield] ${it}") }
+    def code = p.waitFor()
+    if (code != 0 || !out.isFile()) {
+        def msg = "SLB-Shield：加固 ${pkg.name} 失败（退出码 ${code}），详情见上方日志"
+        if (slbCfg.failOnError != false) throw new GradleException(msg)
+        logger.warn("[SLB-Shield] ${msg}；按配置输出原包")
+        return
+    }
+    // 原地替换：上架 / 分发拿到的就是加固版
+    if (!pkg.delete()) throw new GradleException("SLB-Shield：无法替换 ${pkg}")
+    if (!out.renameTo(pkg)) throw new GradleException("SLB-Shield：无法替换 ${pkg}")
+    slbMark(pkg)
+    logger.lifecycle("[SLB-Shield] 加固完成：${pkg.path}")
+}
+
+if (slbCfg.enable != false) {
+    def types = (slbCfg.buildTypes ?: ['release']).collect { it.toString().toLowerCase() }
+    tasks.configureEach { t ->
+        def m = t.name =~ /^(assemble|bundle)(.*)$/
+        if (!m.matches() || t.name.toLowerCase().contains('androidtest') || t.name.toLowerCase().contains('unittest')) return
+        def variant = m[0][2]
+        def bt = types.find { variant.toLowerCase().endsWith(it) }
+        if (!bt || variant.isEmpty()) return
+        def kind = m[0][1] == 'assemble' ? 'apk' : 'bundle'
+        t.doLast {
+            def dir = new File(buildDir, "outputs/${kind}")
+            def v = variant.toLowerCase()
+            def mine = []
+            if (dir.isDirectory()) dir.eachFileRecurse { f ->
+                if (!(kind == 'apk' ? f.name.endsWith('.apk') : f.name.endsWith('.aab')) || f.name.contains('-slbshield')) return
+                // 本次变体的产物：AAB 在 outputs/bundle/<变体名>/；APK 在 outputs/apk/<构建类型>/ 或 outputs/apk/<风味>/<构建类型>/
+                def flavor = v.substring(0, v.length() - bt.length())
+                def pd = f.parentFile.name.toLowerCase()
+                def gd = f.parentFile.parentFile?.name?.toLowerCase()
+                if (pd == v || (pd == bt && (flavor.isEmpty() ? gd == kind : gd == flavor))) mine << f
+            }
+            if (mine.isEmpty()) {
+                if (slbCfg.failOnError != false) throw new GradleException("SLB-Shield：${t.name} 之后在 ${dir} 里找不到本变体的产物")
+                return
+            }
+            def done = slbHardened()
+            mine.each { f ->
+                if (done.contains(slbSha(f))) logger.lifecycle("[SLB-Shield] ${f.name} 已是加固版（产物未重新生成），不重复加固")
+                else slbHarden(f, bt)
+            }
+        }
+    }
+} else {
+    logger.lifecycle('[SLB-Shield] 已关闭（slbshield/config.json enable=false）')
+}

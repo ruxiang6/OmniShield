@@ -8,7 +8,7 @@ import { fileURLToPath } from 'url'
 export const HERE = dirname(fileURLToPath(import.meta.url))
 const SHIELD = resolve(HERE, '..')
 // 引擎只带鸿蒙源码加固用到的部分（不需要 npm 依赖）
-const ENGINE_KEEP = ['shield.mjs', 'package.json', 'policy.json', 'LICENSE', 'core', 'platforms', 'bin'] // bin：LLVM 编译器级混淆（omni-clang，原生模块的编译器启动器）
+const ENGINE_KEEP = ['shield.mjs', 'package.json', 'policy.json', 'LICENSE', 'core', 'platforms', 'bin', 'vendor'] // bin：LLVM 编译器级混淆（omni-clang，原生模块的编译器启动器）
 const ENGINE_SKIP = /(^|\/)(deveco-plugin|test|fixtures)(\/|$)/
 
 /**

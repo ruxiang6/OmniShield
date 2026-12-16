@@ -71,6 +71,10 @@ DevEco → 设置 → 插件 → 从磁盘安装 `SLB-Shield-DevEco插件-版本
 
 Xcode → File → Add Package Dependencies… → Add Local… 选 `xcode-plugin/`（或下载的插件包）→ 右键工程 →「SLBShieldConnect」→ 之后 Product → Archive 即加固版：Swift / ObjC / C 编译器级混淆 + 字符串加密 + 运行时防护，Debug 不受影响。命令行：`node xcode-plugin/install.mjs <工程目录>`。见 [使用手册](docs/使用手册.md#三ios-xcode-插件)。
 
+### 安卓 Gradle 插件（安卓团队推荐）
+
+`node android-plugin/install.mjs <工程根目录>`（下载的插件包里可以双击「安装到安卓工程」）→ Android Studio Sync → 之后「Generate Signed Bundle / APK」或 `assembleRelease` / `bundleRelease` 产出的就是加固版，加固内容同客户端 APK / AAB 加固，用工程自己的 release 证书签名，debug 不受影响。见 [使用手册](docs/使用手册.md#四安卓-gradle-插件)。
+
 ### 服务器（团队 / CI）
 
 ```bash
