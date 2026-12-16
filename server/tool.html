@@ -104,6 +104,22 @@ a{color:var(--acc)}
       <div class="row hide" id="keyFuncsRow"><label>关键函数（逗号分隔：函数名、类名::方法名，可用 * 通配，如签名、加解密、密钥相关）<input id="keyFuncs" placeholder="SignOrder, Crypto::Encrypt, *Sign*, verify_*"></label></div>
       <div class="mut" id="nativeNote" style="font-size:13px">工程里有 C/C++ 原生模块时生效；没有原生代码的工程不受影响。</div>
     </div>
+    <div id="opt-hap" class="hide">
+      <div class="mut">重新签名（可选；不填则只出检测报告，开启下面的改包加固时输出未签名包，真机安装与上架前必须签名）</div>
+      <div class="row">
+        <label>签名证书（.p12）<input type="file" id="hP12"></label>
+        <label>证书口令<input id="hP12Pass" type="password"></label>
+        <label>密钥别名<input id="hKeyAlias"></label>
+      </div>
+      <div class="row">
+        <label>密钥口令（与证书口令相同可不填）<input id="hKeyPass" type="password"></label>
+        <label>证书文件（.cer）<input type="file" id="hCert"></label>
+        <label>描述文件（.p7b）<input type="file" id="hProfile"></label>
+      </div>
+      <div class="mut" style="margin-top:6px"><b>改包加固（默认关闭）</b>：<span class="err">会修改已编译的代码，华为规则「禁止修改已签名代码」，上架华为应用市场有审核被拒风险，只建议企业内部分发 / 不经应用市场的场景使用；有源码请优先上传鸿蒙工程 zip 走源码模式（效果更强、无此风险）。</span></div>
+      <div class="row"><label style="display:flex;flex-direction:row;align-items:center;gap:8px"><input type="checkbox" id="hPkgAbc" style="width:auto;flex:none;margin:0"> .abc 字节码混淆（华为官方 panda_guard：名称混淆 + 删除 console 日志；需兼容 API 12 及以上）</label></div>
+      <div class="row"><label>SO 虚拟化（arm64；库名#函数名通配，或函数名通配；发布包只能选导出函数，虚拟化后执行变慢，只选核心算法）<input id="hSoVmp" placeholder="libcore.so#sign_*, encrypt_*"></label></div>
+    </div>
     <div id="opt-ios" class="hide">
       <div class="row"><label>签名身份（钥匙串里的证书名，不填为 ad-hoc 签名，仅模拟器 / 自测）<input id="identity" placeholder="Apple Distribution: XXX (TEAMID)"></label></div>
     </div>
@@ -194,7 +210,7 @@ const KINDS = [
   [/\.(aar|jar)$/i, 'sdk', '安卓 SDK', '公开 API 原样保留 → 内部类 / 成员改名 → 字符串加密 → 删除日志 → API 逐条比对 + 转 DEX 复检，宿主 App 不用改代码'],
   [/\.ipa$/i, 'ios', 'iOS IPA', '注入运行时防护（调试 / 注入 / 越狱 / fishhook / 方法交换 / 代理）→ 重签名'],
   [/\.(exe|dmg|appimage|deb)$/i, 'desktop', '桌面安装包', 'Electron 应用：解包 → 加壳 + 原生核心 → 封装签名清单 → 重新打成同格式安装包'],
-  [/\.(hap|hsp)$/i, 'harmony', '鸿蒙 HAP / HSP', '华为规则禁止改写已编译的 .abc：安装包模式做安全检测（调试开关 / 签名 / 明文字符串与密钥 / 敏感权限 / 原生库编译选项）出报告；要加固请上传鸿蒙工程 zip 走源码模式'],
+  [/\.(hap|hsp)$/i, 'harmony', '鸿蒙 HAP / HSP', '安装包模式默认只做安全检测（调试开关 / 签名 / 明文字符串与密钥 / 敏感权限 / 原生库编译选项 / 隐私合规）出报告，可用客户证书重签名；可选的改包加固（.abc 字节码混淆、SO 虚拟化）默认关闭、有审核风险。要完整加固请上传鸿蒙工程 zip 走源码模式'],
   [/\.zip$/i, 'project', '工程 zip', '自动识别 Xcode / 鸿蒙 / Electron 工程、H5 发布目录、微信小程序，做源码级加固，输出加固后的工程']
 ]
 function detect(n) { return KINDS.find(([re]) => re.test(n)) }
@@ -229,11 +245,12 @@ function choose(f) {
   $('#note').textContent = k ? k[3] : '支持 .apk .ipa .aar .jar .exe .dmg .AppImage .deb 或工程 zip'
   $('#opt-android').classList.toggle('hide', !k || k[1] !== 'android')
   $('#opt-ios').classList.toggle('hide', !k || k[1] !== 'ios')
+  $('#opt-hap').classList.toggle('hide', !k || !/\.(hap|hsp)$/i.test(f.name))
   // 原生代码混淆：鸿蒙工程（zip）——选了鸿蒙方向、文件是工程 zip 时显示
   $('#opt-native').classList.toggle('hide', !k || k[1] !== 'project' || !sel.has('harmony'))
   const wrong = k && sel.size && k[1] !== 'project' && !sel.has(kindDir(k[1]))
   if (wrong) $('#note').innerHTML = `<span class="err">这个文件属于「${esc((DIRS.find((d) => d.id === kindDir(k[1])) || {}).name || k[2])}」，不在本次选择的加固方向里。请先在第一步勾选该方向。</span>`
-  $('#go').disabled = !k || !sel.size || wrong || /\.(aab|hap)$/i.test(f.name)
+  $('#go').disabled = !k || !sel.size || wrong || /\.aab$/i.test(f.name)
   if (k && !sel.size) $('#note').innerHTML = '<span class="warn">请先在第一步选择加固方向</span>'
 }
 $('#nativeObf').onchange = () => {
@@ -268,6 +285,16 @@ $('#go').onclick = async () => {
       q.set('ks', r.ref); q.set('ksPass', $('#ksPass').value); q.set('ksAlias', $('#ksAlias').value); q.set('keyPass', $('#keyPass').value)
     }
     if ($('#identity').value.trim() && !$('#opt-ios').classList.contains('hide')) q.set('identity', $('#identity').value.trim())
+    if (!$('#opt-hap').classList.contains('hide')) {
+      const fs3 = [['p12', $('#hP12').files[0]], ['cert', $('#hCert').files[0]], ['profile', $('#hProfile').files[0]]]
+      const given = fs3.filter(([, f]) => f)
+      if (given.length && given.length < 3) throw new Error('重新签名需要同时提供 .p12 证书、.cer 证书文件和 .p7b 描述文件')
+      for (const [k, f] of given) q.set(k, (await upload(`/api/admin/uploads?name=${encodeURIComponent(f.name)}`, f)).ref)
+      if (given.length) { q.set('p12Pass', $('#hP12Pass').value); q.set('keyAlias', $('#hKeyAlias').value); q.set('hKeyPass', $('#hKeyPass').value) }
+      if ($('#hPkgAbc').checked) q.set('pkgAbc', '1')
+      if ($('#hSoVmp').value.trim()) q.set('soVmp', $('#hSoVmp').value.trim())
+      if (($('#hPkgAbc').checked || $('#hSoVmp').value.trim()) && !confirm('改包加固会修改已编译的代码，上架华为应用市场有审核被拒风险，只建议企业内部分发 / 不经应用市场的场景使用。确定继续？')) throw new Error('已取消')
+    }
     if ($('#channels').value.trim() && !$('#opt-android').classList.contains('hide')) q.set('channels', $('#channels').value.trim())
     if ($('#vmp').value.trim() && !$('#opt-android').classList.contains('hide')) q.set('vmp', $('#vmp').value.trim())
     if (!$('#opt-native').classList.contains('hide')) {

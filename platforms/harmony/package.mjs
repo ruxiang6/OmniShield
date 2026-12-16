@@ -1,4 +1,4 @@
-// 鸿蒙 HAP / HSP / APP 安装包模式（遵守华为 K 类规则：不加壳、不改 .abc）：
+// 鸿蒙 HAP / HSP / APP 安装包模式（默认遵守华为 K 类规则：不加壳、不改 .abc；可选改包加固见 pkgmod.mjs，默认关闭、有审核风险）：
 //   安全检测（调试开关 / 构建模式 / 签名与描述文件类型 / 代码混淆程度 / .abc 与资源里的明文地址和密钥 / 敏感权限 / 原生库编译安全选项）
 //   + 按需用客户证书重签名（hap-sign-tool）+ 加固整改建议（源码模式加固、ArkGuard、应用市场代码加密）
 import { execFileSync, spawnSync } from 'child_process'
@@ -9,6 +9,7 @@ import { log } from '../../core/util.mjs'
 import { writeReport } from '../../core/report.mjs'
 import { unzipTo } from '../../core/cli.mjs'
 import { privacyScan } from './compliance.mjs'
+import { modifyHap, pkgModOptions } from './pkgmod.mjs'
 
 const SENSITIVE_PERMS = ['ohos.permission.LOCATION', 'ohos.permission.APPROXIMATELY_LOCATION', 'ohos.permission.LOCATION_IN_BACKGROUND', 'ohos.permission.CAMERA', 'ohos.permission.MICROPHONE', 'ohos.permission.READ_CONTACTS', 'ohos.permission.WRITE_CONTACTS', 'ohos.permission.READ_CALENDAR', 'ohos.permission.READ_MESSAGES', 'ohos.permission.READ_CALL_LOG', 'ohos.permission.READ_IMAGEVIDEO', 'ohos.permission.READ_MEDIA', 'ohos.permission.WRITE_MEDIA', 'ohos.permission.ACCESS_BLUETOOTH', 'ohos.permission.READ_HEALTH_DATA', 'ohos.permission.APP_TRACKING_CONSENT', 'ohos.permission.GET_INSTALLED_BUNDLE_LIST']
 
@@ -212,7 +213,7 @@ export async function hardenHarmonyPackage(input, policy, opts = {}) {
   const findings = []
   const add = (level, id, msg) => findings.push({ level, id, msg })
   try {
-    log.step(`鸿蒙安装包检测 ${basename(input)}（遵守华为规则：不加壳、不改 .abc）`)
+    log.step(`鸿蒙安装包检测 ${basename(input)}（${pkgModOptions(policy).any ? '已开启改包加固：.abc 字节码混淆 / SO 虚拟化（有审核风险）' : '遵守华为规则：不加壳、不改 .abc'}）`)
     let haps = [input]
     if (/\.app$/i.test(input)) {
       const d = join(work, 'app')
@@ -225,23 +226,42 @@ export async function hardenHarmonyPackage(input, policy, opts = {}) {
       info = inspectHap(h, policy, work, add) || info
       signInfo(h, work, add)
     }
+    // 改包加固（可选，默认关闭）：.abc 字节码混淆 / SO 虚拟化 —— 改完必须重签名
+    const mod = pkgModOptions(policy)
+    let signIn = input
+    let modified = null
+    if (mod.any && /\.app$/i.test(input)) add('warn', 'pkgmod', 'APP 包不做改包加固：请对其中的 HAP / HSP 分别处理后再用打包工具合成 APP')
+    else if (mod.any) {
+      const tmp = join(work, 'modified-' + basename(input))
+      const r = await modifyHap(input, policy, work, tmp)
+      for (const [l, id, msg] of r.findings) add(l, id, msg)
+      if (r.changed) {
+        signIn = modified = tmp
+        if (!(opts.p12 && opts.profile && opts.cert)) add('warn', 'resign', '改包后的安装包未签名：真机安装与上架前必须用客户证书重新签名（--p12 --cert --profile …）；模拟器可直接安装验证')
+      }
+    }
     // 重签名（可选）：hap-sign-tool sign-app
     let out = null
     if (opts.p12 && opts.profile && opts.cert && !/\.app$/i.test(input)) {
       const { sign } = deveco()
       out = resolve(opts.out || input.replace(/\.(hap|hsp)$/i, '-signed.$1'))
-      const r = spawnSync(java(), ['-jar', sign, 'sign-app', '-mode', 'localSign', '-keyAlias', opts.keyAlias || '', '-keyPwd', opts.keyPass || '', '-appCertFile', resolve(opts.cert), '-profileFile', resolve(opts.profile), '-inFile', input, '-signAlg', 'SHA256withECDSA', '-keystoreFile', resolve(opts.p12), '-keystorePwd', opts.p12Pass || '', '-outFile', out], { encoding: 'utf8' })
+      const r = spawnSync(java(), ['-jar', sign, 'sign-app', '-mode', 'localSign', '-keyAlias', opts.keyAlias || '', '-keyPwd', opts.keyPass || '', '-appCertFile', resolve(opts.cert), '-profileFile', resolve(opts.profile), '-inFile', signIn, '-signAlg', 'SHA256withECDSA', '-keystoreFile', resolve(opts.p12), '-keystorePwd', opts.p12Pass || '', '-outFile', out], { encoding: 'utf8' })
       // 签完立即验签：口令 / 证书 / 描述文件不匹配时 sign-app 有时仍返回 0，以 verify-app 结果为准；失败不留产物
       const v = r.status === 0 && existsSync(out) ? spawnSync(java(), ['-jar', sign, 'verify-app', '-inFile', out, '-outCertChain', join(work, 'v.cer'), '-outProfile', join(work, 'v.p7b')], { encoding: 'utf8' }) : null
       const ok = !!v && v.status === 0 && !/fail|error/i.test(v.stdout + v.stderr)
       if (!ok) rmSync(out, { force: true })
       add(ok ? 'ok' : 'error', 'resign', ok ? `已用客户证书重新签名：${out}（hap-sign-tool verify-app 验签通过）` : `重签名失败：${((v ? v.stdout + v.stderr : r.stdout + r.stderr) || '').trim().split('\n').slice(-2).join(' ').slice(-200)}`)
     }
-    add('warn', 'advice', '华为规则禁止对已编译的 .abc 加壳 / 改写：安装包模式只做检测与重签名。要达到字符串加密 + 控制流平坦化 + 名称混淆，请上传鸿蒙工程 zip 走源码模式加固（会自动开启 ArkGuard），并在 AppGallery Connect 开启应用加密')
+    if (!modified) add('warn', 'advice', '华为规则禁止对已编译的 .abc 加壳 / 改写：安装包模式默认只做检测与重签名（可选的改包加固 harmony.packageAbc / harmony.soVmp 默认关闭，有审核风险）。要达到字符串加密 + 控制流平坦化 + 名称混淆，请上传鸿蒙工程 zip 走源码模式加固（会自动开启 ArkGuard），并在 AppGallery Connect 开启应用加密')
     const errors = findings.filter((x) => x.level === 'error').length
     for (const x of findings) log[x.level === 'error' ? 'bad' : x.level === 'warn' ? 'warn' : 'ok'](x.msg)
     log.info(`报告：${writeReport({ kind: 'harmony-package', version: '1.0.0', buildId: `hap-${Date.now().toString(36)}`, createdAt: new Date().toISOString(), target: basename(input), ok: !errors, errors, warns: findings.filter((x) => x.level === 'warn').length, ms: Date.now() - t0, findings })}`)
     log.ok(`检测完成，用时 ${((Date.now() - t0) / 1000).toFixed(1)}s`)
+    if (!out && modified) {
+      out = resolve(opts.out || input.replace(/\.(hap|hsp)$/i, '-shield-unsigned.$1'))
+      copyFileSync(modified, out)
+      log.info(`输出（未签名）：${out}`)
+    }
     if (opts.out && !out) copyFileSync(input, resolve(opts.out))
     return { findings, errors, output: out || (opts.out ? resolve(opts.out) : input) }
   } finally {

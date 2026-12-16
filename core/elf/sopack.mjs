@@ -111,7 +111,8 @@ export function packSo(buf, pkg, opts = {}) {
   // .rodata 若与 .dynstr 等动态链接用到的数据重叠（不应出现）则只加密 .text
   const dynUse = e.sh.filter((s) => ['.dynsym', '.dynstr', '.gnu.hash', '.hash', '.rela.dyn', '.rel.dyn', '.rela.plt', '.rel.plt', '.relr.dyn', '.gnu.version', '.gnu.version_r', '.gnu.version_d', '.dynamic', '.init_array', '.fini_array'].includes(s.n))
   // .text 排第一：加载桩按第一段做完整性哈希
-  const enc = ranges.filter((r) => !dynUse.some((d) => r.vaddr < d.addr + d.size && d.addr < r.vaddr + r.size)).sort((a, b) => (a.n === '.text' ? -1 : 0) - (b.n === '.text' ? -1 : 0))
+  // opts.noEncrypt：只做虚拟化、不加密（鸿蒙：代码签名禁止运行时改写代码页，加载桩不解密、不写 /proc/self/mem）
+  const enc = opts.noEncrypt ? [] : ranges.filter((r) => !dynUse.some((d) => r.vaddr < d.addr + d.size && d.addr < r.vaddr + r.size)).sort((a, b) => (a.n === '.text' ? -1 : 0) - (b.n === '.text' ? -1 : 0))
   if (exec && !['arm64-v8a', 'x86_64'].includes(abi)) return { skip: '可执行程序入口模式只支持 x86_64 / arm64' }
   // 新段：放在所有段之后，按页对齐（与原有段的最大对齐一致）
   const align = Math.max(0x1000, ...e.ph.filter((p) => p.type === 1).map((p) => p.align))
@@ -224,7 +225,7 @@ export function packSo(buf, pkg, opts = {}) {
   const origEntry = e.is64 ? Number(buf.readBigUInt64LE(24)) : buf.readUInt32LE(24)
   w64(320, exec ? origEntry : 0)
   const t0 = enc[0]
-  createHash('sha256').update(buf.subarray(t0.offset, t0.offset + t0.size)).digest().copy(seg, P + 328)
+  if (t0) createHash('sha256').update(buf.subarray(t0.offset, t0.offset + t0.size)).digest().copy(seg, P + 328)
   // 加密
   // 末尾补 16 字节：Android 6 链接器判断「段超出文件末尾」用的是 >=，段恰好结束在文件末尾也会被拒（invalid ELF file）
   const out = Buffer.concat([buf, Buffer.alloc(segOff - buf.length), seg, Buffer.alloc(16)])

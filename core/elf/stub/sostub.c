@@ -129,7 +129,8 @@ HIDDEN __attribute__((used, section(".text.entry"))) void slb_entry(int argc, ch
   uint8_t key[32];
   sha_fin(&s, key);
   /* 3. 解密各区段，经 /proc/self/mem 写回 */
-  long mem = sc(NR_openat, -100, (long)"/proc/self/mem", 2 /* O_RDWR */, 0, 0);
+  /* 没有要解密的区段（鸿蒙：只做虚拟化）就不打开 /proc/self/mem */
+  long mem = slb_params.nrange ? sc(NR_openat, -100, (long)"/proc/self/mem", 2 /* O_RDWR */, 0, 0) : -1;
   if (mem >= 0) {
     uint8_t buf[1024], ks[64];
     for (uint32_t r = 0; r < slb_params.nrange && r < 8; r++) {

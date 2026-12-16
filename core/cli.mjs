@@ -109,7 +109,9 @@ function writeZip(entries) {
   let off = 0
   for (const x of entries) {
     const nb = Buffer.from(x.name, 'utf8')
-    const lh = Buffer.alloc(30)
+    // x.align：不压缩条目的数据按 align 字节对齐（本地头的扩展字段补零，同 zipalign）——系统直接从包里映射的原生库要页对齐
+    const pad = x.align && x.method === 0 ? (x.align - ((off + 30 + nb.length) % x.align)) % x.align : 0
+    const lh = Buffer.alloc(30 + pad)
     lh.writeUInt32LE(0x04034b50, 0)
     lh.writeUInt16LE(x.method === 8 ? 20 : 10, 4)
     lh.writeUInt16LE(0x800, 6)
@@ -120,7 +122,8 @@ function writeZip(entries) {
     lh.writeUInt32LE(x.csize, 18)
     lh.writeUInt32LE(x.usize, 22)
     lh.writeUInt16LE(nb.length, 26)
-    parts.push(lh, nb, x.data)
+    lh.writeUInt16LE(pad, 28)
+    parts.push(lh.subarray(0, 30), nb, lh.subarray(30), x.data)
     const ch = Buffer.alloc(46)
     ch.writeUInt32LE(0x02014b50, 0)
     ch.writeUInt16LE(x.madeBy ?? 0x0314, 4)
@@ -136,7 +139,7 @@ function writeZip(entries) {
     ch.writeUInt32LE(x.ext ?? 0x81a40000, 38)
     ch.writeUInt32LE(off, 42)
     cen.push(ch, nb)
-    off += 30 + nb.length + x.data.length
+    off += 30 + pad + nb.length + x.data.length
   }
   const cd = Buffer.concat(cen)
   const eo = Buffer.alloc(22)
@@ -193,10 +196,17 @@ function crc32(buf) {
 }
 
 /** 整个目录打包（等同 cd dir && zip -q -r -X out .，不含目录条目）；storeExt：这些后缀不压缩 */
-export function zipDir(dir, out, { store = false, storeExt = [], executable = [] } = {}) {
-  writeFileSync(out, writeZip(walk(dir).sort().map((p) => {
+export function zipDir(dir, out, { store = false, storeExt = [], executable = [], align = null, order = null } = {}) {
+  // order：按给定的条目名顺序写（如保持原安装包的条目顺序），其余按名称排序接在后面
+  const files = walk(dir).sort()
+  if (order) {
+    const rank = new Map(order.map((n, i) => [n, i]))
+    files.sort((a, b) => (rank.get(posix(relative(dir, a))) ?? 1e9) - (rank.get(posix(relative(dir, b))) ?? 1e9))
+  }
+  writeFileSync(out, writeZip(files.map((p) => {
     const name = posix(relative(dir, p))
     const e = newEntry(name, readFileSync(p), store || storeExt.some((x) => name.endsWith(x)))
+    if (align) e.align = align(name)
     // executable：这些后缀记为可执行（0755），解压后可直接运行（如 macOS 的 .command）
     if (executable.some((x) => name.endsWith(x))) e.ext = 0x81ed0000
     return e

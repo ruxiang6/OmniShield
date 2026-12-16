@@ -146,6 +146,13 @@ pre{max-width:100%}
 <p><b>鸿蒙工程 zip</b>：多一个「原生代码（C/C++）混淆」选项（工程里有 C/C++ 原生模块时生效，详见<a href="#native">「原生代码混淆」一节</a>）。</p>
 <figure><img src="img/tool-harmony-all.png" alt="鸿蒙全部混淆"><figcaption>默认「全部混淆」：页面直接提示原生代码运行会变慢</figcaption></figure>
 <figure><img src="img/tool-harmony-key.png" alt="鸿蒙关键函数"><figcaption>选「只混淆关键函数」后出现函数名输入框（不填不让开始）</figcaption></figure>
+<p><b>鸿蒙安装包（.hap / .hsp）</b>：默认只做安全检测与隐私合规评估，出报告；填了 .p12 证书、.cer 证书文件和 .p7b 描述文件后，会用客户证书重新签名，签完立即验签。另有两项<b>改包加固，默认关闭</b>，适用于没有源码的场景：
+<ul>
+<li><b>.abc 字节码混淆</b>：用 SDK 自带的华为官方 panda_guard 做名称混淆，并删除 console 日志调用。工程需兼容 API 12 及以上。</li>
+<li><b>SO 虚拟化</b>：填「库名#函数名」通配，选中的 arm64 函数会改成随机编码的虚拟指令执行。发布包的 .so 只保留导出符号，所以只能选导出函数。</li>
+</ul>
+两项都会修改已编译的代码，必须用客户证书重新签名；上架华为应用市场有<b>审核被拒风险</b>，开始前页面会再确认一次。实测样本里，字节码混淆后带名字的函数只从 280 个减到 269 个，效果明显弱于源码模式加固。有源码时请上传鸿蒙工程 zip。</p>
+<figure><img src="img/tool-harmony-hap.png" alt="鸿蒙 HAP 选项"><figcaption>拖入 .hap 后：重签名材料与改包加固选项（红字为审核风险提示）</figcaption></figure>
 <p><b>iOS</b>：签名身份（钥匙串里的证书名，如 <code>Apple Distribution: XXX (TEAMID)</code>）；不填为 ad-hoc 签名，仅模拟器 / 自测。</p>
 <p><b>混合应用</b>：zip 里同时放安卓包（APK / AAB）与鸿蒙包或鸿蒙工程，会按同一策略一次处理，产物放在同一个 zip，并附合并报告（两端标识、版本、处置是否一致）。</p>
 
@@ -503,6 +510,7 @@ node shield.mjs harden MyApp.ipa --identity "Apple Distribution: XXX"
 node shield.mjs harden ./MyHarmonyApp --native-obf key --key-funcs 'SignOrder,*Encrypt*'
 node shield.mjs harden bank-release.zip                      # 混合应用（安卓 + 鸿蒙）
 node shield.mjs harden app.hap --p12 证书.p12 --p12-pass 口令 --cert 证书.cer --profile 描述文件.p7b
+node shield.mjs harden app.hap --policy hap改包.json --p12 …       # 改包加固：{"harmony":{"packageAbc":{"enable":true},"soVmp":{"include":["libcore.so#sign_*"]}}}（有审核风险）
 node shield.mjs restack &lt;构建号&gt; 堆栈.txt                    # 崩溃堆栈还原
 node shield.mjs serve --port 8790                            # 服务器模式
 node shield.mjs gui                                          # 本机加固工具窗口

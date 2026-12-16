@@ -325,11 +325,20 @@ export async function start({ port = 8790, data, local = false, token, host, qui
     const chs = ext === 'apk' && (q('channels') || '').split(/[,\s，、]+/).map((x) => x.trim()).filter((x) => x && /^[\w.\-\u4e00-\u9fa5]{1,64}$/.test(x))
     const chDir = join(dir, 'output', 'channels')
     if (chs?.length) args.push('--channels', chs.join(','), '--out-dir', chDir)
+    // 鸿蒙安装包：客户证书重签名材料（先经 /api/admin/uploads 上传）；改包加固（默认关闭，有审核风险）
+    if (['hap', 'hsp'].includes(ext) && q('p12') && q('cert') && q('profile')) {
+      const up = (k) => join(F('uploads'), basename(q(k)))
+      args.push('--p12', up('p12'), '--p12-pass', q('p12Pass') || '', '--key-alias', q('keyAlias') || '', '--key-pass', q('hKeyPass') || q('p12Pass') || '', '--cert', up('cert'), '--profile', up('profile'))
+    }
+    const hapAbc = ['hap', 'hsp'].includes(ext) && q('pkgAbc') === '1'
+    const hapSo = ['hap', 'hsp'].includes(ext) ? (q('soVmp') || '').split(/[,\s，、]+/).map((x) => x.trim()).filter((x) => x && /^[\w.$*?#+-]{1,200}$/.test(x)).slice(0, 200) : []
     // 代码虚拟化：指定类 / 方法（类全名、类全名#方法名、包名.*）
     const vmInc = ['apk', 'aab'].includes(ext) ? (q('vmp') || '').split(/[,\s，、]+/).map((x) => x.trim()).filter((x) => x && /^[\w.$*#<>]{1,200}$/.test(x)).slice(0, 200) : []
-    if (j.preset === 'strict' || vmInc.length) {
+    if (j.preset === 'strict' || vmInc.length || hapAbc || hapSo.length) {
       const pol = JSON.parse(JSON.stringify(j.preset === 'strict' ? STRICT : {}))
       if (vmInc.length) pol.android = { ...(pol.android || {}), vmp: { ...(pol.android?.vmp || {}), include: vmInc } }
+      if (hapAbc) pol.harmony = { ...(pol.harmony || {}), packageAbc: { enable: true } }
+      if (hapSo.length) pol.harmony = { ...(pol.harmony || {}), soVmp: { include: hapSo } }
       const pf = join(dir, 'policy.json')
       writeFileSync(pf, JSON.stringify(pol))
       args.push('--policy', pf)

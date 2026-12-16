@@ -517,6 +517,10 @@
   },
   "harmony": {
     "_说明": "鸿蒙 ArkTS 源码加固策略（源到源，遵守华为规则：不加壳、不改 .abc）。arkGuard 叠加官方名称混淆；fingerprint 填正式签名证书指纹后启用重签名检测（H04）",
+    "_packageAbc": "安装包模式 .abc 字节码混淆（无源码时用；默认关闭，有华为应用市场审核风险）：用 SDK 自带的华为官方 panda_guard 处理 HAP / HSP 里的 modules.abc（名称混淆 + 删日志），保留名单从字节码推导；改完须用客户证书重签名。效果弱于源码模式加固",
+    "packageAbc": { "enable": false },
+    "_soVmp": "SO 虚拟化（安装包模式，arm64，默认关闭，有审核风险）：include 写「库名#函数名通配」或「函数名通配」；发布包里的 .so 去掉了内部符号，只能选导出函数。只做虚拟化、不加密代码段、不申请可执行内存；改完须用客户证书重签名",
+    "soVmp": { "include": [], "maxFunctions": 200 },
     "strings": true,
     "cff": true,
     "opaque": true,
