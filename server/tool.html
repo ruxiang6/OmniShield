@@ -87,6 +87,17 @@ a{color:var(--acc)}
       <div class="row"><label>代码虚拟化（可选，核心算法所在的类或方法：类全名、类全名#方法名、包名.*；虚拟化后执行变慢，不要选高频方法）<input id="vmp" placeholder="com.bank.app.crypto.*, com.bank.app.Sign#calc"></label></div>
       <div class="row"><label>多渠道（可选，逗号或空格分隔；写入签名块，兼容 Walle / VasDolly，结果打包成 zip）<input id="channels" placeholder="huawei, xiaomi, oppo, vivo, 应用宝"></label></div>
     </div>
+    <div id="opt-native" class="hide">
+      <div class="row"><label>原生代码（C/C++）混淆
+        <select id="nativeObf">
+          <option value="all">全部混淆（最强，推荐安全优先的应用）——原生代码运行会变慢约 1～2 倍</option>
+          <option value="key">只混淆关键函数（其余代码保持原性能）</option>
+          <option value="off">关闭（只做源码级字符串加密 / 平坦化）</option>
+        </select>
+      </label></div>
+      <div class="row hide" id="keyFuncsRow"><label>关键函数（逗号分隔：函数名、类名::方法名，可用 * 通配，如签名、加解密、密钥相关）<input id="keyFuncs" placeholder="SignOrder, Crypto::Encrypt, *Sign*, verify_*"></label></div>
+      <div class="mut" id="nativeNote" style="font-size:13px">工程里有 C/C++ 原生模块时生效；没有原生代码的工程不受影响。</div>
+    </div>
     <div id="opt-ios" class="hide">
       <div class="row"><label>签名身份（钥匙串里的证书名，不填为 ad-hoc 签名，仅模拟器 / 自测）<input id="identity" placeholder="Apple Distribution: XXX (TEAMID)"></label></div>
     </div>
@@ -190,11 +201,19 @@ function choose(f) {
   $('#note').textContent = k ? k[3] : '支持 .apk .ipa .aar .jar .exe .dmg .AppImage .deb 或工程 zip'
   $('#opt-android').classList.toggle('hide', !k || k[1] !== 'android')
   $('#opt-ios').classList.toggle('hide', !k || k[1] !== 'ios')
+  // 原生代码混淆：鸿蒙工程（zip）——选了鸿蒙方向、文件是工程 zip 时显示
+  $('#opt-native').classList.toggle('hide', !k || k[1] !== 'project' || !sel.has('harmony'))
   const wrong = k && sel.size && k[1] !== 'project' && !sel.has(kindDir(k[1]))
   if (wrong) $('#note').innerHTML = `<span class="err">这个文件属于「${esc((DIRS.find((d) => d.id === kindDir(k[1])) || {}).name || k[2])}」，不在本次选择的加固方向里。请先在第一步勾选该方向。</span>`
   $('#go').disabled = !k || !sel.size || wrong || /\.(aab|hap)$/i.test(f.name)
   if (k && !sel.size) $('#note').innerHTML = '<span class="warn">请先在第一步选择加固方向</span>'
 }
+$('#nativeObf').onchange = () => {
+  const v = $('#nativeObf').value
+  $('#keyFuncsRow').classList.toggle('hide', v !== 'key')
+  $('#nativeNote').innerHTML = v === 'all' ? '<span class="warn">全部混淆：原生代码运行会变慢约 1～2 倍（界面与 ArkTS 代码不受影响）。对性能敏感的应用（音视频、游戏、大量计算）建议选「只混淆关键函数」。</span>' : v === 'key' ? '只有列出的函数经编译器级混淆（四项全开），其余原生代码保持原性能；字符串加密等源码级保护照常覆盖全部代码。' : '不做编译器级混淆，原生代码只做源码级字符串加密 / 平坦化 / 虚假控制流。'
+}
+$('#nativeObf').onchange()
 const drop = $('#drop')
 drop.onclick = () => $('#file').click()
 $('#file').onchange = (e) => e.target.files[0] && choose(e.target.files[0])
@@ -223,6 +242,13 @@ $('#go').onclick = async () => {
     if ($('#identity').value.trim() && !$('#opt-ios').classList.contains('hide')) q.set('identity', $('#identity').value.trim())
     if ($('#channels').value.trim() && !$('#opt-android').classList.contains('hide')) q.set('channels', $('#channels').value.trim())
     if ($('#vmp').value.trim() && !$('#opt-android').classList.contains('hide')) q.set('vmp', $('#vmp').value.trim())
+    if (!$('#opt-native').classList.contains('hide')) {
+      q.set('nativeObf', $('#nativeObf').value)
+      if ($('#nativeObf').value === 'key') {
+        if (!$('#keyFuncs').value.trim()) throw new Error('选择了「只混淆关键函数」，请填写关键函数名')
+        q.set('keyFuncs', $('#keyFuncs').value.trim())
+      }
+    }
     const { id } = await upload(`/api/admin/jobs/auto?${q}`, file, (p) => ($('#prog').style.width = (p * 30).toFixed(0) + '%'))
     $('#status').textContent = '加固中…'
     let pct = 30

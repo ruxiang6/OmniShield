@@ -25,6 +25,8 @@ interface ShieldConfig {
   policy: string;
   failOnError: boolean;
   keepWork: boolean;
+  nativeObfuscation?: string;
+  keyFunctions?: string[];
 }
 
 interface HardenResult {
@@ -153,6 +155,21 @@ export function slbShield(): any {
         const pol = path.join(home, cfg.policy || 'policy.json');
         if (fs.existsSync(pol)) {
           args.push('--policy', pol);
+        }
+        // 原生代码（C/C++）编译器级混淆：all（默认，有性能损耗）/ key（只混淆关键函数）/ off
+        const nobf = cfg.nativeObfuscation || 'all';
+        if (nobf === 'all' || nobf === 'key' || nobf === 'off') {
+          args.push('--native-obf', nobf);
+          if (nobf === 'key') {
+            const kf = (cfg.keyFunctions || []).filter((x: string) => /^[\w*?:.$~]{1,120}$/.test(x));
+            if (kf.length === 0) {
+              return { ok: false, work, report: '', message: 'slbshield/config.json 里 nativeObfuscation 为 key，但 keyFunctions 为空：请列出关键函数，或改为 all / off' };
+            }
+            args.push('--key-funcs', kf.join(','));
+          }
+          if (nobf === 'all') {
+            console.log(`${TAG} 原生代码全部混淆（最强）：原生代码运行会变慢约 1～2 倍；性能敏感可在 slbshield/config.json 设 nativeObfuscation = "key" 并列出 keyFunctions`);
+          }
         }
         const env: NodeJS.ProcessEnv = {
           ...process.env,

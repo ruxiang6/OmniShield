@@ -670,7 +670,13 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
   const llvmStats = join(tmpdir(), `shield-llvm-${buildId}.jsonl`)
   rmSync(llvmStats, { force: true })
   let llvmDirs = P.native !== false && P.llvmObf !== false ? llvmObfOn(outDir, P, llvmStats) : []
-  if (llvmDirs.length) log.ok(`LLVM 编译器级混淆：${llvmDirs.join('、')}（OHOS clang 生成 IR → 指令替换 / 基本块分裂 / 虚假控制流 / 控制流间接化 → 代码生成）`)
+  const llvmCfg = typeof P.llvmObf === 'object' ? P.llvmObf : {}
+  const llvmKey = !!llvmCfg.funcs
+  const llvmInd = String(llvmCfg.passes || 'sub,split,bcf,ind').includes('ind')
+  if (llvmDirs.length) {
+    log.ok(`LLVM 编译器级混淆：${llvmDirs.join('、')}（OHOS clang 生成 IR → 指令替换 / 基本块分裂 / 虚假控制流 / 控制流间接化 → 代码生成）；${llvmKey ? `只混淆关键函数：${llvmCfg.funcs}` : '全部函数'}`)
+    if (!llvmKey && llvmInd) log.warn('原生代码全部混淆（最强）：原生代码运行会变慢（约 1～2 倍）。性能敏感的应用可改为只混淆关键函数：--native-obf key --key-funcs 函数名,类名::方法,Sign*（客户端 / DevEco 插件同样可选）')
+  }
   // 原生模块 C/C++（src/main/cpp，第三方目录不处理）：复用 iOS 的 C/C++ 源到源变换（字符串加密 + 平坦化 + 虚假控制流）
   const cfiles = P.native === false ? [] : findFiles(outDir, (p) => /\/src\/main\/cpp\/.+\.(c|cc|cpp|cxx)$/.test(p) && !SKIP.test(relative(outDir, p)) && !/(^|\/)(third[-_]?party|thirdparty|vendor|external|deps)(\/|$)/i.test(relative(outDir, p)))
     .map((p) => ({ path: p, rel: relative(outDir, p), real: realpathSync(p), src: readFileSync(p, 'utf8'), ex: { strings: new Set(), noCff: new Set(), noAll: new Set() } }))
@@ -955,7 +961,7 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
       const last = new Map()
       if (existsSync(llvmStats)) for (const l of readFileSync(llvmStats, 'utf8').split('\n').filter(Boolean)) last.set(JSON.parse(l).src, JSON.parse(l))
       const t = [...last.values()].reduce((a, r) => ({ files: a.files + 1, funcs: a.funcs + r.funcs, sub: a.sub + r.sub, split: a.split + r.split, bcf: a.bcf + r.bcf, ind: a.ind + r.ind }), { files: 0, funcs: 0, sub: 0, split: 0, bcf: 0, ind: 0 })
-      return { level: 'ok', id: 'llvm', msg: `LLVM 编译器级混淆（OHOS clang，IR 层）：${t.files} 个源文件、${t.funcs} 个函数——指令替换 ${t.sub} 处、基本块分裂 ${t.split} 处、虚假控制流 ${t.bcf} 处、控制流间接化 ${t.ind} 处（叠加在源码级字符串加密 / 平坦化之上；开启间接化时代码生成用 -O0，性能敏感可设 harmony.llvmObf.passes = "sub,split,bcf"）` }
+      return { level: !llvmKey && llvmInd ? 'warn' : 'ok', id: 'llvm', msg: `LLVM 编译器级混淆（OHOS clang，IR 层，${llvmKey ? `只混淆关键函数 ${llvmCfg.funcs}` : '全部函数'}）：${t.files} 个源文件、${t.funcs} 个函数——指令替换 ${t.sub} 处、基本块分裂 ${t.split} 处、虚假控制流 ${t.bcf} 处、控制流间接化 ${t.ind} 处（叠加在源码级字符串加密 / 平坦化之上）${!llvmKey && llvmInd ? '。性能提示：全部混淆时原生代码运行约慢 1～2 倍，性能敏感请改为只混淆关键函数（--native-obf key --key-funcs …）' : llvmKey ? '；其余函数不经 LLVM 层，保持原性能' : ''}` }
     })()] : []),
     ...(napi.renamed.length || napi.protectedLibs.length ? [{ level: 'ok', id: 'napi', msg: `NAPI 调用层：${napi.renamed.length ? `接口名混淆 ${napi.renamed.reduce((a, r) => a + r.names.length, 0)} 个（${napi.renamed.map((r) => r.lib).join('、')}；C 注册 / 声明 / ArkTS 调用同步）` : '接口名未混淆'}${napi.skipped.length ? `，${napi.skipped.map((x) => x.lib).join('、')} 因用法无法追踪保留原名` : ''}；桥接层 hook 检测（napi 导入槽指向、napi 函数入口与磁盘比对）+ 本库代码段完整性：${napi.protectedLibs.join('、')}${napi.bridged.length ? '，命中按「注入」处置' : ''}` }] : []),
     ...(cfiles.length ? [{ level: 'ok', id: 'native', msg: `C/C++ 原生代码（${cfiles.length} 个文件）：字符串加密 ${ctotals.strings} 处，控制流平坦化 ${ctotals.cff} 段 / ${ctotals.cffStmts} 条语句（最小 2 条语句切块），虚假控制流 ${ctotals.op} 处，位运算指令替换 ${ctotals.subst} 处（运行时 volatile 密钥对，编译器无法折回）` }] : []),

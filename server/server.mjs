@@ -316,6 +316,12 @@ export async function start({ port = 8790, data, local = false, token, host, qui
     if (/^[a-z,]{1,80}$/.test(q('target') || '')) args.push('--target', q('target'))
     if (q('ks')) args.push('--ks', join(F('uploads'), basename(q('ks'))), '--ks-pass', q('ksPass') || '', '--ks-alias', q('ksAlias') || '', '--key-pass', q('keyPass') || q('ksPass') || '')
     if (q('identity')) args.push('--identity', q('identity'))
+    // 原生代码（C/C++）编译器级混淆：all 全部（性能损耗）/ key 只混淆关键函数 / off 关闭
+    if (/^(all|key|off)$/.test(q('nativeObf') || '')) {
+      args.push('--native-obf', q('nativeObf'))
+      const kf = (q('keyFuncs') || '').split(/[,\s，、]+/).map((x) => x.trim()).filter((x) => /^[\w*?:.$~]{1,120}$/.test(x)).slice(0, 200)
+      if (q('nativeObf') === 'key') args.push('--key-funcs', kf.join(','))
+    }
     const chs = ext === 'apk' && (q('channels') || '').split(/[,\s，、]+/).map((x) => x.trim()).filter((x) => x && /^[\w.\-\u4e00-\u9fa5]{1,64}$/.test(x))
     const chDir = join(dir, 'output', 'channels')
     if (chs?.length) args.push('--channels', chs.join(','), '--out-dir', chDir)

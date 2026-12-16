@@ -138,14 +138,51 @@ const names = ['addNumbers', 'signOrder', 'nativeVersion', 'hookSim']
 check('原版 .so / modules.abc 中接口名明文可见（对照）', names.every((n) => so.so.includes(n)) && names.slice(0, 3).every((n) => so.abc.includes(n)) && so.so.includes('NAPI-SECRET-9931'))
 check('加固版 .so 中接口名与密钥串不再明文出现', sh.so.length > 0 && !names.some((n) => sh.so.includes(n)) && !sh.so.includes('NAPI-SECRET-9931'), names.filter((n) => sh.so.includes(n)).join(',') + (sh.so.includes('NAPI-SECRET-9931') ? ' NAPI-SECRET-9931' : ''))
 check('加固版 modules.abc 中接口名不再出现（ArkTS 调用处同步改名）', sh.abc.length > 0 && !names.some((n) => sh.abc.includes(n)), names.filter((n) => sh.abc.includes(n)).join(','))
-check('LLVM 编译器级混淆生效（报告有统计，.so 间接跳转 / 条件分支 / 指令数明显增加）', /LLVM 编译器级混淆（OHOS clang，IR 层）：\d+ 个源文件/.test(harden.last || '') && sh.ind > so.ind + 20 && sh.cond > so.cond * 2, `间接跳转 ${so.ind} → ${sh.ind}，条件分支 ${so.cond} → ${sh.cond}，指令 ${so.insns} → ${sh.insns}`)
+check('LLVM 编译器级混淆生效（全部混淆：报告有统计与性能提示，.so 间接跳转 / 条件分支 / 指令数明显增加）', /LLVM 编译器级混淆（OHOS clang，IR 层[^）]*）：\d+ 个源文件/.test(harden.last || '') && /原生代码运行会变慢/.test(harden.last || '') && sh.ind > so.ind + 20 && sh.cond > so.cond * 2, `间接跳转 ${so.ind} → ${sh.ind}，条件分支 ${so.cond} → ${sh.cond}，指令 ${so.insns} → ${sh.insns}`)
 // LLVM 层出错时整体回退（OMNI_TEST_FAIL 让 omni-clang 模拟代码生成失败）：加固仍成功，原生模块只做源码级变换，结果照常
 {
   const out = W + '-llvmfail'
   rmSync(out, { recursive: true, force: true })
   const r = spawnSync(process.execPath, [join(SHIELD, 'shield.mjs'), 'harden', W, '--out', out, '--no-baseline', '--policy', W + '.json'], { encoding: 'utf8', maxBuffer: 64 << 20, env: { ...process.env, OMNI_TEST_FAIL: '1' } })
   const lf = r.status === 0 ? run(out, 10) : { summary: '' }
-  check('LLVM 层出错 → 自动关闭 LLVM 混淆重试，加固成功、结果与原版一致', r.status === 0 && /LLVM 编译器级混淆在代码生成阶段出错/.test(r.stdout) && !/LLVM 编译器级混淆（OHOS clang，IR 层）/.test(r.stdout) && lf.summary === o.summary, r.status ? (r.stdout + r.stderr).slice(-300) : lf.summary)
+  check('LLVM 层出错 → 自动关闭 LLVM 混淆重试，加固成功、结果与原版一致', r.status === 0 && /LLVM 编译器级混淆在代码生成阶段出错/.test(r.stdout) && !/LLVM 编译器级混淆（OHOS clang，IR 层/.test(r.stdout) && lf.summary === o.summary, r.status ? (r.stdout + r.stderr).slice(-300) : lf.summary)
+}
+// 一键选项：只混淆关键函数 / 关闭 / 参数错误（命令行）；客户端上传同样可选
+{
+  const shx = (extra, env = {}) => spawnSync(process.execPath, [join(SHIELD, 'shield.mjs'), 'harden', W, '--out', W + '-opt', '--no-baseline', '--policy', W + '.json', ...extra], { encoding: 'utf8', maxBuffer: 64 << 20, env: { ...process.env, ...env } })
+  rmSync(W + '-opt', { recursive: true, force: true })
+  const k = shx(['--native-obf', 'key', '--key-funcs', 'SignOrder'])
+  const kf = (k.stdout.match(/LLVM 编译器级混淆（OHOS clang，IR 层，只混淆关键函数 SignOrder）：(\d+) 个源文件、(\d+) 个函数/) || [])
+  const kr = k.status === 0 ? run(W + '-opt', 10) : { summary: '' }
+  const ks = k.status === 0 ? unpack(W + '-opt') : { ind: 0 }
+  check('只混淆关键函数（--key-funcs SignOrder，C++ 改编名也能匹配）：只处理 1 个函数、无性能提示、结果与原版一致', k.status === 0 && kf[2] === '1' && !/原生代码运行会变慢/.test(k.stdout) && kr.summary === o.summary, `函数 ${kf[2] || '?'}；间接跳转 ${so.ind} → ${ks.ind}（全部混淆为 ${sh.ind}）；${kr.summary}`)
+  rmSync(W + '-opt', { recursive: true, force: true })
+  const f = shx(['--native-obf', 'off'])
+  check('关闭（--native-obf off）：不做 LLVM 层，源码级变换照常', f.status === 0 && !/LLVM 编译器级混淆/.test(f.stdout) && /C\/C\+\+ 字符串/.test(f.stdout))
+  const e1 = shx(['--native-obf', 'key'])
+  const e2 = shx(['--native-obf', 'fast'])
+  check('参数错误时直接说明怎么填（key 没给函数、模式拼错）', e1.status !== 0 && /--key-funcs/.test(e1.stdout + e1.stderr) && e2.status !== 0 && /all \/ key \/ off/.test(e2.stdout + e2.stderr))
+  // 客户端上传：工程 zip + nativeObf=key
+  const { zipDir } = await import(join(SHIELD, 'core', 'cli.mjs'))
+  const zp = join(tmpdir(), 'shield-napi-proj.zip')
+  const zd = join(tmpdir(), 'shield-napi-zipsrc')
+  rmSync(zd, { recursive: true, force: true })
+  cpSync(W, join(zd, 'proj'), { recursive: true, filter: (x) => !/(^|\/)(build|\.hvigor|oh_modules|\.cxx)(\/|$)/.test(x.slice(W.length)) })
+  zipDir(zd, zp)
+  const { start } = await import(join(SHIELD, 'server', 'server.mjs'))
+  const token = 'napi-' + Date.now()
+  const srv = await start({ port: 0, data: join(tmpdir(), 'shield-napi-srv'), token, host: '127.0.0.1', quiet: true, plain: true })
+  const base = `http://127.0.0.1:${srv.address().port}/api/admin/jobs`
+  const hd = { authorization: `Bearer ${token}` }
+  const up = await (await fetch(`${base}/auto?name=proj.zip&target=harmony&nativeObf=key&keyFuncs=${encodeURIComponent('SignOrder, Nope::*')}`, { method: 'POST', headers: hd, body: readFileSync(zp) })).json()
+  let j = {}
+  for (let i = 0; i < 200 && (!j.state || j.state === 'running'); i++) {
+    await new Promise((r) => setTimeout(r, 3000))
+    j = await (await fetch(`${base}/${up.id}`, { headers: hd })).json()
+  }
+  const lg = await (await fetch(`${base}/${up.id}/log`, { headers: hd })).text()
+  srv.close()
+  check('客户端上传（选「只混淆关键函数」）：按关键函数模式加固', j.state === 'done' && /只混淆关键函数 SignOrder,Nope::\*/.test(lg), `${j.state} ${(lg.match(/LLVM 编译器级混淆（[^\n]*/) || [''])[0].slice(0, 120)}`)
 }
 // 正样本：PLT / GOT hook
 const G = harden(prepare('got', 'got'))

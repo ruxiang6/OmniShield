@@ -11,12 +11,37 @@ const rnd = (n) => randomBytes(4).readUInt32LE(0) % n
 const coin = (p) => randomBytes(1)[0] < p * 256
 const TERM = /^\s+(br|switch|ret|unreachable|indirectbr|invoke|resume|callbr|catchswitch|catchret|cleanupret)\b/
 const EH = /\b(landingpad|catchpad|cleanuppad|catchswitch|musttail)\b/
+/** C++ 改编名（Itanium：_ZN3Pay9SignOrderEv）里的标识符：[Pay, SignOrder] 与限定名 Pay::SignOrder；C 函数就是原名 */
+function namesOf(fname) {
+  const out = [fname]
+  const m = /^_Z(L?)(N?)([rVK]*)(.*)$/.exec(fname)
+  if (!m) return out
+  // 只取函数自身的名字部分：嵌套名 N…E 里连续的「长度+标识符」（命名空间 / 类 / 函数），非嵌套名只有一个；参数类型不算
+  let rest = m[4]
+  const ids = []
+  if (m[2] && rest.startsWith('St')) rest = rest.slice(2)
+  for (;;) {
+    const t = /^(\d+)/.exec(rest)
+    if (!t) break
+    const n = +t[1]
+    const id = rest.substr(t[1].length, n)
+    if (id.length !== n) break
+    ids.push(id)
+    rest = rest.slice(t[1].length + n)
+    if (!m[2]) break
+  }
+  out.push(...ids)
+  for (let k = 2; k <= ids.length; k++) out.push(ids.slice(0, k).join('::'))
+  return out
+}
+
 const glob = (p) => new RegExp('^' + String(p).replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$')
 
 /**
  * 混淆一段 IR 文本。opts：passes（Set：sub / split / bcf / ind）、include（函数名通配，默认全部）、ratio（每处概率）
  * 返回 { ir, stats }
  */
+export { namesOf }
 export function obfuscateIR(ir, opts = {}) {
   const passes = opts.passes || new Set(['sub', 'split', 'bcf', 'ind'])
   const ratio = opts.ratio ?? 0.6
@@ -40,7 +65,7 @@ export function obfuscateIR(ir, opts = {}) {
     let j = i + 1
     for (; j < lines.length && lines[j] !== '}'; j++) body.push(lines[j])
     const fname = m[1].replace(/^"|"$/g, '')
-    const skipFn = /\bnaked\b/.test(L) || (pats.length && !pats.some((g) => g.test(fname)))
+    const skipFn = /\bnaked\b/.test(L) || (pats.length && !namesOf(fname).some((n) => pats.some((g) => g.test(n))))
     if (skipFn) {
       out.push(L, ...body, '}')
       i = j

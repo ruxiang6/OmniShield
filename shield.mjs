@@ -10,6 +10,8 @@
  *        安卓 APK：--ks 签名证书.jks --ks-pass 口令 --ks-alias 别名 [--key-pass 口令] [--out 输出.apk]（不给则用测试证书）
  *                  [--channels huawei,xiaomi,oppo | --channels 渠道列表.txt]  加固后直接出多渠道包
  *        安卓 SDK（.aar / .jar）：[--classpath 依赖1.jar,依赖2.jar]  公开 API 不变，内部改名 + 字符串加密 + 删日志
+ *        鸿蒙工程 / 安卓 NDK：[--native-obf all|key|off] [--key-funcs 函数名,类名::方法,Sign*]  原生代码（C/C++）编译器级混淆：
+ *                  all 全部混淆（默认，最强；原生代码运行约慢 1～2 倍）｜key 只混淆关键函数（其余保持原性能）｜off 关闭
  *        鸿蒙 HAP / HSP / APP：安全检测（不改 .abc）；[--p12 证书.p12 --p12-pass 口令 --key-alias 别名 --key-pass 口令 --cert 证书.cer --profile 描述文件.p7b] 重签名
  *   node shield.mjs channel <已加固.apk> [--channels ...] [--out-dir 目录]  出渠道包（不重新加固）；不给 --channels 则读出包内渠道号
  *   node shield.mjs ndk-obf <C/C++ 源码目录> [--out 目录]  安卓 NDK 源码混淆（编译前：字符串加密、平坦化、虚假控制流、指令替换）
@@ -47,6 +49,25 @@ const opt = (k, d) => {
 const positional = argv.slice(1).filter((a, i, all) => !a.startsWith('--') && !(i > 0 && all[i - 1].startsWith('--')))
 const policyFile = opt('policy') || (existsSync(join(SHIELD_DIR, 'policy.project.json')) ? join(SHIELD_DIR, 'policy.project.json') : undefined)
 const policy = loadPolicy(policyFile)
+
+/**
+ * 原生代码（C/C++）编译器级混淆的一键选项 → 策略（harmony.llvmObf；命令行 / 客户端 / DevEco 插件共用）
+ *   all：全部函数、四项全开（含控制流间接化：代码生成用 -O0，原生代码运行约慢 1～2 倍）
+ *   key：只混淆列出的关键函数（四项全开），其余函数不经 LLVM 层、保持原性能（源码级字符串加密等照常）
+ *   off：关闭 LLVM 层（源码级变换照常）
+ */
+function applyNativeObf(policy, mode, funcs) {
+  if (!mode && !funcs) return
+  const list = String(funcs || '').split(/[,，\s]+/).map((x) => x.trim()).filter(Boolean)
+  const m = mode || (list.length ? 'key' : 'all')
+  if (!['all', 'key', 'off'].includes(m)) throw new Error(`--native-obf 只能是 all / key / off（收到 ${m}）`)
+  policy.harmony = policy.harmony || {}
+  if (m === 'off') policy.harmony.llvmObf = false
+  else if (m === 'key') {
+    if (!list.length) throw new Error('--native-obf key 需要用 --key-funcs 列出关键函数（函数名、类名::方法名，可用 * 通配）')
+    policy.harmony.llvmObf = { ...(typeof policy.harmony.llvmObf === 'object' ? policy.harmony.llvmObf : {}), funcs: list.join(','), mode: 'key' }
+  } else policy.harmony.llvmObf = { ...(typeof policy.harmony.llvmObf === 'object' ? policy.harmony.llvmObf : {}), funcs: '', mode: 'all' }
+}
 
 const cli = { opt, flag: (k) => argv.includes(`--${k}`) }
 
@@ -233,6 +254,7 @@ try {
     case 'harden': {
       // 统一入口：--target 限定加固方向（android / ios / harmony / web / desktop，可多选）；不给则按输入自动识别
       const targets = parseTargets(opt('target'))
+      applyNativeObf(policy, opt('native-obf'), opt('key-funcs'))
       const inputs = positional.length ? positional : [PROJECT_ROOT]
       for (const raw of inputs) {
         const input = resolve(raw)

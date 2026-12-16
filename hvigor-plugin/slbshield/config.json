@@ -4,5 +4,9 @@
   "buildModes": ["release"],
   "policy": "policy.json",
   "failOnError": true,
-  "keepWork": false
+  "keepWork": false,
+  "_原生代码混淆": "nativeObfuscation：工程里 C/C++ 原生模块的编译器级混淆。all = 全部混淆（默认，最强；原生代码运行会变慢约 1～2 倍）；key = 只混淆 keyFunctions 里列出的关键函数（其余保持原性能）；off = 关闭（只做源码级字符串加密 / 平坦化）",
+  "nativeObfuscation": "all",
+  "_关键函数": "keyFunctions：nativeObfuscation 为 key 时生效。函数名、类名::方法名，可用 * 通配，例如 [\"SignOrder\", \"Crypto::Encrypt\", \"*Sign*\"]",
+  "keyFunctions": []
 }
