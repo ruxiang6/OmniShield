@@ -32,13 +32,13 @@ public class CliStarter implements ApplicationStarter {
         }
         if (shield == null) shield = ShieldRunner.shieldPath();
         AnAction a = ActionManager.getInstance().getAction("OmniShield.Harden");
-        DefaultActionGroup tools = (DefaultActionGroup) ActionManager.getInstance().getAction("ToolsMenu");
+        DefaultActionGroup tools = (DefaultActionGroup) ActionManager.getInstance().getAction("MainMenu");
         ActionManager am = ActionManager.getInstance();
         DefaultActionGroup grp = (DefaultActionGroup) am.getAction("OmniShield.Group");
         boolean inMenu = a != null && tools != null && grp != null
                 && Arrays.stream(tools.getChildActionsOrStubs()).anyMatch(x -> "OmniShield.Group".equals(am.getId(x)))
                 && Arrays.stream(grp.getChildActionsOrStubs()).anyMatch(x -> "OmniShield.Harden".equals(am.getId(x)));
-        System.out.println("[omnishield] 菜单项已注册：" + (a != null) + "，位于工具菜单：" + inMenu);
+        System.out.println("[omnishield] 菜单项已注册：" + (a != null) + "，位于顶部菜单 SLB-Shield：" + inMenu);
         if (shield == null || args.isEmpty()) {
             System.out.println("[omnishield] 用法：devecostudio omnishield [--shield shield.mjs] <工程目录 | 安装包> [harden 参数]");
             System.exit(2);

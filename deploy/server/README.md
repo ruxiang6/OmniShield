@@ -26,8 +26,10 @@ docker compose -f deploy/server/docker-compose.yml logs | grep 管理员令牌  
 | 入口 | 地址 | 说明 |
 |---|---|---|
 | 加固工具页 | `https://域名/tool` | 输入管理员令牌 → 选择加固方向 → 拖入安装包或工程 zip → 下载加固包 |
+| 使用引导 | `https://域名/guide/` | 客户端 / DevEco 插件 / 服务器部署 / CI 的图文引导（无需令牌；工具页与控制台顶部有入口） |
+| DevEco IDE 插件下载 | 工具页「鸿蒙 DevEco 插件」卡片，或 `GET /api/admin/deveco-plugin` | 服务器上没有 DevEco 时需先在装有 DevEco 的电脑上 `sh platforms/harmony/deveco-plugin/build.sh` 生成并放到 `platforms/harmony/deveco-plugin/out/` |
 | 控制台 | `https://域名/console` | 设备、风险事件、构建记录、策略下发、设备 / 授权吊销 |
-| 接口 | `POST /api/admin/jobs/auto?name=文件名&target=android&preset=standard` | 请求体为文件内容，`Authorization: Bearer 管理员令牌`；轮询 `GET /api/admin/jobs/<id>`，完成后 `GET /api/admin/jobs/<id>/result` 下载 |
+| 接口 | `POST /api/admin/jobs/auto?name=文件名&target=android&preset=standard`（可选 `nativeObf=all\|key\|off&keyFuncs=SignOrder,*Sign*` 原生代码混淆、`channels`、`vmp`） | 请求体为文件内容，`Authorization: Bearer 管理员令牌`；轮询 `GET /api/admin/jobs/<id>`，完成后 `GET /api/admin/jobs/<id>/result` 下载 |
 | 运行时后端 | `/api/v1/...` | 加固后的 App 风险上报、策略拉取（响应 ECDSA 签名），在加固策略 `server.url` 里填这个服务器地址 |
 
 CI 示例：

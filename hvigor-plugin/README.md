@@ -2,6 +2,10 @@
 
 装进鸿蒙工程后，在 DevEco Studio 里照常构建 **release** 包，得到的就是加固版。不用另开工具，不改动你的源码。
 
+> **推荐优先使用 DevEco IDE 插件**（`SLB-Shield-DevEco插件-版本.zip`，设置 → 插件 → 从磁盘安装）：它自带本构建插件，出现在 DevEco 插件列表里，有「SLB-Shield」菜单一键接入与**图形化设置页**，不用手改 JSON。本独立包适合 CI 机器等不方便装 IDE 插件的场景，效果相同。本构建插件装在每个工程里，**不会**出现在 DevEco「插件」列表中。
+>
+> 图文步骤：[使用手册](../docs/使用手册.md#6-不装-ide-插件的方式独立构建插件包)
+
 ## 安装（一次）
 
 1. 解压插件包。
@@ -29,6 +33,8 @@
 | `policy` | `policy.json` | 加固策略文件（放在 `slbshield/` 下，可选；不放则用默认策略） |
 | `failOnError` | `true` | 加固失败时让构建失败；`false` 则输出原包并警告 |
 | `keepWork` | `false` | 保留临时加固目录（含源码副本），只在排查问题时打开 |
+| `nativeObfuscation` | `all` | 原生代码（C/C++）LLVM 编译器级混淆：`all` 全部混淆（最强，原生代码运行约慢 1～2 倍）/ `key` 只混淆 `keyFunctions` 列出的函数（其余保持原性能）/ `off` 关闭 |
+| `keyFunctions` | `[]` | `nativeObfuscation` 为 `key` 时的关键函数：函数名、`类名::方法名`，可用 `*` 通配，如 `["SignOrder", "Crypto::Encrypt", "*Sign*"]` |
 
 - 报告：`slbshield/reports/`（每次构建一份 HTML）。
 - 构建记录：`slbshield/records/`（含混淆映射，请保存好、不要外传；每次 release 构建一份，约数百 KB 到数 MB，已发布版本的记录要保留，没发布的可以删）。线上崩溃时还原堆栈：`node slbshield/restack.mjs <构建号> <堆栈文件>`（构建号见报告或日志里的 `build=`）。

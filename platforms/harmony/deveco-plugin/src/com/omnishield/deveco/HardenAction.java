@@ -33,7 +33,7 @@ public class HardenAction extends AnAction {
         Project p = e.getProject();
         VirtualFile f = e.getData(CommonDataKeys.VIRTUAL_FILE);
         e.getPresentation().setEnabled(p != null && p.getBasePath() != null);
-        e.getPresentation().setText(f != null && !f.isDirectory() && ShieldRunner.isPackage(f.getName()) ? "OmniShield 加固此安装包" : "OmniShield 加固当前工程");
+        e.getPresentation().setText(f != null && !f.isDirectory() && ShieldRunner.isPackage(f.getName()) ? "立即加固此安装包（安全检测 / 重签名）" : "立即加固当前工程（输出到副本目录）");
     }
 
     @Override

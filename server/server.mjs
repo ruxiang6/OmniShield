@@ -466,6 +466,18 @@ export async function start({ port = 8790, data, local = false, token, host, qui
       if (path === '/healthz') return send(res, 200, { ok: true })
       if (path === '/' || path === '/tool') return send(res, 200, readFileSync(join(HERE, 'tool.html')), 'text/html; charset=utf-8')
       if (path === '/console') return send(res, 200, readFileSync(join(HERE, 'console.html')), 'text/html; charset=utf-8')
+      // 使用引导（客户端与服务器共用；IDE 插件里自带同一份）
+      if (path === '/guide') {
+        res.writeHead(302, { location: '/guide/' })
+        return res.end()
+      }
+      if (path === '/guide/') return send(res, 200, readFileSync(join(HERE, 'guide', 'index.html')), 'text/html; charset=utf-8')
+      if (path.startsWith('/guide/img/')) {
+        const f = join(HERE, 'guide', 'img', basename(decodeURIComponent(path.slice(11))))
+        if (!/\.png$/.test(f) || !existsSync(f)) return send(res, 404, { error: 'not found' })
+        res.writeHead(200, { 'content-type': 'image/png', 'content-length': statSync(f).size, 'cache-control': 'max-age=3600' })
+        return createReadStream(f).pipe(res)
+      }
 
       // SaaS 用户接口（注册 / 登录 / 实名 / 加固任务）
       if (path.startsWith('/api/saas/')) return await saas.handle(req, res, u, path, ipOf(req))
@@ -576,6 +588,20 @@ export async function start({ port = 8790, data, local = false, token, host, qui
           const dist = join(HERE, '..', 'hvigor-plugin', 'dist')
           let f = existsSync(dist) ? readdirSync(dist).filter((x) => x.endsWith('.zip')).map((x) => join(dist, x)).sort().pop() : null
           if (!f) f = pack(join(DATA, 'hvigor-plugin'))
+          res.writeHead(200, { 'content-type': 'application/zip', 'content-length': statSync(f).size, 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(basename(f))}` })
+          return createReadStream(f).pipe(res)
+        }
+        // 鸿蒙 DevEco IDE 插件（出现在 DevEco 插件列表、带图形化设置页）：用预先打好的安装包；本机装了 DevEco 时现场编译
+        if (seg[0] === 'deveco-plugin') {
+          const out = join(HERE, '..', 'platforms', 'harmony', 'deveco-plugin', 'out')
+          const pick = () => (existsSync(out) ? readdirSync(out).filter((x) => /^SLB-Shield-DevEco.*\.zip$/.test(x)).map((x) => join(out, x)).sort().pop() : null)
+          let f = pick()
+          if (!f && existsSync('/Applications/DevEco-Studio.app/Contents/jbr')) {
+            const { spawnSync } = await import('child_process')
+            spawnSync('sh', [join(HERE, '..', 'platforms', 'harmony', 'deveco-plugin', 'build.sh')], { encoding: 'utf8', timeout: 300000 })
+            f = pick()
+          }
+          if (!f) return send(res, 404, { error: '这台服务器上没有 DevEco，无法生成 IDE 插件：请从发布页下载，或在装有 DevEco 的电脑上执行 sh platforms/harmony/deveco-plugin/build.sh' })
           res.writeHead(200, { 'content-type': 'application/zip', 'content-length': statSync(f).size, 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(basename(f))}` })
           return createReadStream(f).pipe(res)
         }

@@ -1,0 +1,385 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SLB-Shield 使用引导</title>
+<style>
+:root{--bg:#f5f6f8;--panel:#fff;--fg:#1c2230;--mut:#6b7280;--line:#e3e6eb;--acc:#2563eb;--accbg:#eef3ff;--ok:#16803c;--warn:#b45309;--code:#f1f3f6}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0f1115;--panel:#171b22;--fg:#e6e8ec;--mut:#9aa1ad;--line:#2a303b;--acc:#6ea0ff;--accbg:#1a2438;--ok:#4ade80;--warn:#fbbf24;--code:#11151b}}
+:root[data-theme="dark"]{--bg:#0f1115;--panel:#171b22;--fg:#e6e8ec;--mut:#9aa1ad;--line:#2a303b;--acc:#6ea0ff;--accbg:#1a2438;--ok:#4ade80;--warn:#fbbf24;--code:#11151b}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.75 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
+header{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:12px;padding:10px 16px;background:var(--panel);border-bottom:1px solid var(--line)}
+header b{font-size:16px}
+header a{font-size:13px;color:var(--mut)}
+.wrap{display:flex;max-width:1180px;margin:0 auto}
+nav.toc{position:sticky;top:52px;align-self:flex-start;width:250px;flex:none;max-height:calc(100vh - 52px);overflow:auto;padding:18px 10px 40px 16px;font-size:13.5px}
+nav.toc a{display:block;color:var(--mut);text-decoration:none;padding:3px 8px;border-radius:6px}
+nav.toc a:hover{background:var(--accbg);color:var(--fg)}
+nav.toc a.l2{padding-left:20px;font-size:13px}
+main{flex:1;min-width:0;padding:18px 20px 80px}
+section{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:6px 24px 18px;margin-bottom:18px}
+h1{font-size:26px;margin:8px 0 4px}
+h2{font-size:21px;margin:22px 0 8px;padding-top:6px}
+h3{font-size:17px;margin:20px 0 6px}
+p,li{margin:6px 0}
+a{color:var(--acc)}
+code{font:13px ui-monospace,Menlo,Consolas,monospace;background:var(--code);padding:1px 5px;border-radius:4px}
+pre{font:13px/1.55 ui-monospace,Menlo,Consolas,monospace;background:var(--code);border:1px solid var(--line);border-radius:8px;padding:10px 12px;overflow:auto;white-space:pre}
+table{width:100%;border-collapse:collapse;font-size:14px;margin:8px 0}
+th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}
+th{color:var(--mut);font-weight:600}
+figure{margin:12px 0 18px}
+figure img{max-width:100%;border:1px solid var(--line);border-radius:8px;display:block}
+figcaption{font-size:13px;color:var(--mut);margin-top:4px}
+.step{display:flex;gap:12px;margin:14px 0}
+.step .n{flex:none;width:26px;height:26px;border-radius:13px;background:var(--acc);color:#fff;font-weight:700;text-align:center;line-height:26px;font-size:14px}
+.step .b{flex:1;min-width:0}
+.tip{border-left:4px solid var(--acc);background:var(--accbg);padding:8px 12px;border-radius:6px;margin:10px 0}
+.warn{border-left:4px solid var(--warn);background:color-mix(in srgb,var(--warn) 12%,transparent);padding:8px 12px;border-radius:6px;margin:10px 0}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:10px;margin:10px 0}
+.cards a{display:block;border:1px solid var(--line);border-radius:10px;padding:12px;text-decoration:none;color:var(--fg);background:var(--bg)}
+.cards a b{display:block;margin-bottom:4px}
+.cards a span{font-size:13px;color:var(--mut)}
+section{overflow-wrap:anywhere}
+pre{max-width:100%}
+@media (max-width:860px){nav.toc{display:none}main{padding:12px 16px 60px}section{padding:4px 14px 14px}table{display:block;overflow-x:auto}header a{display:none}}
+</style>
+</head>
+<body>
+<header><b>SLB-Shield 使用引导</b><span style="flex:1"></span><a href="/tool" id="toTool">加固工具</a><a href="/console" id="toConsole">控制台</a></header>
+<div class="wrap">
+<nav class="toc">
+  <a href="#start">快速开始：选哪种用法</a>
+  <a href="#client">一、本地客户端</a>
+  <a class="l2" href="#client-install">安装与首次打开</a>
+  <a class="l2" href="#client-env">需要的工具（按方向）</a>
+  <a class="l2" href="#client-steps">加固四步</a>
+  <a class="l2" href="#client-options">各方向的选项</a>
+  <a class="l2" href="#client-result">结果、报告与最近任务</a>
+  <a href="#deveco">二、鸿蒙 DevEco 插件（推荐）</a>
+  <a class="l2" href="#deveco-install">安装插件</a>
+  <a class="l2" href="#deveco-connect">接入工程</a>
+  <a class="l2" href="#deveco-settings">图形化设置</a>
+  <a class="l2" href="#deveco-build">构建 release 包</a>
+  <a class="l2" href="#deveco-after">报告、移除、更新</a>
+  <a class="l2" href="#deveco-noide">不装 IDE 插件的方式</a>
+  <a href="#native">三、原生代码混淆（LLVM）</a>
+  <a href="#server">四、服务器部署</a>
+  <a class="l2" href="#server-docker">Docker 一键部署</a>
+  <a class="l2" href="#server-https">HTTPS 与域名</a>
+  <a class="l2" href="#server-bare">不用 Docker</a>
+  <a class="l2" href="#server-use">团队使用</a>
+  <a class="l2" href="#server-ci">接入 CI</a>
+  <a class="l2" href="#server-risk">运行时风控后端</a>
+  <a class="l2" href="#server-ops">备份、升级与安全</a>
+  <a href="#report">五、看懂加固报告</a>
+  <a href="#restack">六、崩溃堆栈还原</a>
+  <a href="#faq">七、常见问题</a>
+  <a href="#cli">八、命令行速查</a>
+</nav>
+<main>
+
+<section id="start">
+<h1>快速开始</h1>
+<p>SLB-Shield（开源名 OmniShield）把安卓、iOS、鸿蒙、H5 / 小程序、桌面端的加固放在同一个引擎里。按你的场景选一种用法：</p>
+<div class="cards">
+  <a href="#client"><b>本地客户端</b><span>个人 / 少量应用。下载安装后拖入安装包或工程，全程在本机完成，文件不上传。</span></a>
+  <a href="#deveco"><b>鸿蒙 DevEco 插件</b><span>鸿蒙开发团队首选。装一次插件，之后在 DevEco 里照常打 release 包，得到的就是加固版。</span></a>
+  <a href="#server"><b>服务器部署</b><span>团队共用、接入 CI。网页上传加固，同时提供运行时风控后端与控制台。</span></a>
+  <a href="#cli"><b>命令行</b><span>脚本 / 流水线里直接调用 <code>node shield.mjs harden …</code>。</span></a>
+</div>
+<div class="tip">任何加固都只是提高逆向成本，不能替代服务端校验。上架前请用正式签名证书签名，并保存好每次加固的构建记录（还原崩溃堆栈要用）。</div>
+</section>
+
+<section id="client">
+<h2>一、本地客户端</h2>
+<h3 id="client-install">1. 安装与首次打开</h3>
+<table>
+<tr><th>系统</th><th>安装包</th><th>安装</th></tr>
+<tr><td>macOS（Apple 芯片 M1 及以后）</td><td><code>OmniShield-版本-arm64.dmg</code></td><td rowspan="2">双击 dmg，把 OmniShield 拖进「应用程序」。首次打开如提示「无法验证开发者」：在「应用程序」里右键 OmniShield → 打开 → 打开（只需一次）。</td></tr>
+<tr><td>macOS（Intel）</td><td><code>OmniShield-版本-x64.dmg</code></td></tr>
+<tr><td>Windows 64 位 / 32 位</td><td><code>OmniShield-Setup-版本-x64.exe</code> / <code>-ia32.exe</code></td><td>双击安装；如出现 SmartScreen 提示，点「更多信息 → 仍要运行」。</td></tr>
+</table>
+<p>数据位置（构建记录、报告、缓存）：macOS <code>~/Library/Application Support/OmniShield/</code>，Windows <code>%APPDATA%\OmniShield\</code>。构建记录里有混淆映射，不要外传。</p>
+
+<h3 id="client-env">2. 需要的工具（按加固方向）</h3>
+<p>打开客户端后，本机缺工具的方向会置灰，并写明缺什么。也可以在命令行运行 <code>node shield.mjs doctor</code> 检查。</p>
+<table>
+<tr><th>方向</th><th>需要另外安装</th></tr>
+<tr><td>安卓（APK / AAB / AAR / SDK）</td><td>JDK 17、Android SDK（设置 <code>ANDROID_HOME</code>，含 build-tools 与 platforms）、apktool；原生核心（虚拟化 / SO 加壳）另需 clang</td></tr>
+<tr><td>iOS、macOS 原生程序</td><td>Xcode（只能在 Mac 上）</td></tr>
+<tr><td>鸿蒙</td><td>DevEco Studio（自带 SDK、node、hvigor；只能在装了 DevEco 的电脑上）</td></tr>
+<tr><td>Linux ELF / Windows PE 原生程序</td><td>clang（Windows 可装 LLVM 官方安装包）+ Android SDK 里的 lld</td></tr>
+<tr><td>H5 / 小程序、桌面 Electron</td><td>不需要</td></tr>
+</table>
+
+<h3 id="client-steps">3. 加固四步</h3>
+<div class="step"><div class="n">1</div><div class="b"><b>选择加固方向</b>（可多选）。拖进来的文件必须属于所选方向，避免误加固。
+<figure><img src="img/tool-dirs.png" alt="选择方向"><figcaption>勾选本次要加固的方向（示例：安卓 + 鸿蒙）</figcaption></figure></div></div>
+<div class="step"><div class="n">2</div><div class="b"><b>把安装包或工程拖进窗口</b>（或点击选择文件）。安装包直接拖；工程（Xcode / 鸿蒙 / Electron / H5 / 小程序）打成 zip 再拖。
+<figure><img src="img/tool-home.png" alt="首页"><figcaption>加固工具首页：第一步选方向，第二步拖入文件</figcaption></figure></div></div>
+<div class="step"><div class="n">3</div><div class="b"><b>选择加固强度与选项</b>：
+<ul><li><b>标准</b>：Root / 模拟器 / 虚拟机 / 代理只上报，正常用户零误报（大多数应用用这个）。</li>
+<li><b>金融严格</b>：Root / 越狱 / 模拟器 / 虚拟机 / 多开 / 代理一律阻断（银行、支付类）。</li></ul>
+各方向的专属选项见下一节。</div></div>
+<div class="step"><div class="n">4</div><div class="b"><b>开始加固 → 下载加固包</b>。窗口里实时显示加固日志，完成后点「下载」或「在文件夹中显示」。
+<figure><img src="img/tool-done.png" alt="加固完成"><figcaption>加固完成：日志末尾给出报告位置、包体变化和用时（示例为安卓 APK，7.5 秒）</figcaption></figure></div></div>
+
+<h3 id="client-options">4. 各方向的选项</h3>
+<p><b>安卓</b>：签名证书（.jks / .keystore + 口令 + 别名）。不填用测试证书，只能自测，正式发布必须用自己的证书。可选：代码虚拟化（核心算法所在的类 / 方法）、多渠道包。</p>
+<figure><img src="img/tool-android.png" alt="安卓选项"><figcaption>拖入 APK 后出现签名证书、代码虚拟化、多渠道等选项</figcaption></figure>
+<p><b>鸿蒙工程 zip</b>：多一个「原生代码（C/C++）混淆」选项（工程里有 C/C++ 原生模块时生效，详见<a href="#native">第三节</a>）。</p>
+<figure><img src="img/tool-harmony-all.png" alt="鸿蒙全部混淆"><figcaption>默认「全部混淆」：页面直接提示原生代码运行会变慢</figcaption></figure>
+<figure><img src="img/tool-harmony-key.png" alt="鸿蒙关键函数"><figcaption>选「只混淆关键函数」后出现函数名输入框（不填不让开始）</figcaption></figure>
+<p><b>iOS</b>：签名身份（钥匙串里的证书名，如 <code>Apple Distribution: XXX (TEAMID)</code>）；不填为 ad-hoc 签名，仅模拟器 / 自测。</p>
+<p><b>混合应用</b>：zip 里同时放安卓包（APK / AAB）与鸿蒙包或鸿蒙工程，会按同一策略一次处理，产物放在同一个 zip，并附合并报告（两端标识、版本、处置是否一致）。</p>
+
+<h3 id="client-result">5. 结果、报告与最近任务</h3>
+<ul>
+<li>每次加固生成一份 HTML 报告：做了哪些保护、复检结果（明文是否消失、签名校验、完整性）、需要注意的问题。</li>
+<li>「最近任务」里可以重新下载之前的加固包。</li>
+</ul>
+<figure><img src="img/tool-history.png" alt="最近任务"><figcaption>最近任务：时间、文件、强度、状态，完成的可直接下载</figcaption></figure>
+</section>
+
+<section id="deveco">
+<h2>二、鸿蒙 DevEco 插件（推荐）</h2>
+<p>装好后，DevEco 顶部多一个 <b>SLB-Shield</b> 菜单；把工程「接入」一次，之后照常构建 <b>release</b> 包就是加固版。<b>你的源码不会被改动</b>（加固在临时目录里进行），运行 / 调试（debug）不加固、不变慢。所有能力都在图形化设置页里调整，不用改任何配置文件。</p>
+
+<h3 id="deveco-install">1. 安装插件（一次）</h3>
+<div class="step"><div class="n">1</div><div class="b">获取插件包 <code>SLB-Shield-DevEco插件-版本.zip</code>（客户端 / 服务器工具页「鸿蒙 DevEco 插件」卡片下载，或发布页下载）。<b>不要解压</b>。</div></div>
+<div class="step"><div class="n">2</div><div class="b">DevEco Studio → <b>设置</b>（macOS：DevEco Studio 菜单 → 设置…；Windows：文件 → 设置）→ <b>插件</b> → 右上角 <b>⚙</b> → <b>从磁盘安装插件…</b> → 选中 zip。
+<figure><img src="img/ide-install-disk.png" alt="从磁盘安装"><figcaption>插件页右上角齿轮 → 从磁盘安装插件…</figcaption></figure></div></div>
+<div class="step"><div class="n">3</div><div class="b">按提示<b>重启 DevEco</b>。之后在「插件 → 已安装」里能看到 <b>SLB-Shield 加固</b>。
+<figure><img src="img/ide-plugins.png" alt="插件列表"><figcaption>已安装列表里的 SLB-Shield 加固（右侧是插件说明）</figcaption></figure></div></div>
+<div class="tip">插件自带加固引擎与构建插件，不需要另装任何工具；用的是 DevEco 自带的 node 与 SDK。</div>
+
+<h3 id="deveco-connect">2. 接入工程（每个工程一次）</h3>
+<p>第一次用 DevEco 打开工程时会询问是否信任，点「信任项目」：</p>
+<figure><img src="img/deveco-trust.png" alt="信任项目" style="width:min(640px,100%)"><figcaption>DevEco 的信任项目提示</figcaption></figure>
+<p>然后两种方式任选其一接入：</p>
+<ul>
+<li>打开一个还没接入的鸿蒙工程时，右下角会弹出提示，点 <b>一键接入</b>（点「不再提示」则以后不再弹）。</li>
+<li>或者顶部菜单 <b>SLB-Shield → 接入当前工程（构建 release 包时自动加固）</b>。</li>
+</ul>
+<figure><img src="img/ide-prompt.png" alt="接入提示" style="width:min(420px,100%)"><figcaption>打开未接入的工程时的提示</figcaption></figure>
+<figure><img src="img/ide-menu.png" alt="SLB-Shield 菜单" style="width:min(320px,100%)"><figcaption>顶部菜单 SLB-Shield（未接入时「移除」为灰色）</figcaption></figure>
+<p>接入后工程里多了 <code>slbshield/</code> 文件夹，根目录 <code>hvigorfile.ts</code> 多了一行插件（原文件备份为 <code>hvigorfile.ts.slbshield.bak</code>）。接入会自动打开设置页。</p>
+<figure><img src="img/deveco-installed.png" alt="接入后的工程"><figcaption>接入后：slbshield/（engine 加固引擎、config.json 配置、hvigor.ts 插件、restack.mjs 堆栈还原），hvigorfile.ts 里 plugins: [slbShield()]</figcaption></figure>
+<div class="warn">建议把 <code>slbshield/</code> 提交到代码仓库（<code>reports/</code> 已在其 .gitignore 里忽略），这样团队其他人和 CI 拉下代码就自动带上加固。<code>slbshield/records/</code>（构建记录）请另行妥善保存，不要公开。</div>
+
+<h3 id="deveco-settings">3. 图形化设置</h3>
+<p>顶部菜单 <b>SLB-Shield → 加固设置…</b>（或 设置 → 工具 → <b>SLB-Shield 加固</b>）。改完点「应用」，下次 release 构建生效；「恢复默认」一键回到推荐配置。</p>
+<figure><img src="img/ide-settings.png" alt="设置页"><figcaption>设置 → 工具 → SLB-Shield 加固（本工程已接入）</figcaption></figure>
+<table>
+<tr><th>分组</th><th>选项</th><th>说明 / 建议</th></tr>
+<tr><td rowspan="3">构建</td><td>构建时自动加固</td><td>临时关掉加固时取消勾选（不用移除插件）</td></tr>
+<tr><td>加固时机</td><td>默认只在 release 构建时加固；调试时也想看加固效果可选「release 与 debug 都加固」</td></tr>
+<tr><td>加固失败时让构建失败</td><td>推荐开着：保证上架的一定是加固版；关掉则输出原包并警告</td></tr>
+<tr><td rowspan="8">ArkTS 源码加固</td><td>字符串加密</td><td>每个字符串独立密钥流，反编译看不到明文（含中文）</td></tr>
+<tr><td>控制流平坦化</td><td>函数体打散为状态机（含嵌套代码块）</td></tr>
+<tr><td>虚假控制流</td><td>插入永不执行的分支（数论恒等式不透明谓词）</td></tr>
+<tr><td>成员方法名混淆</td><td>ArkGuard 出于安全保留的方法名再改一轮（只改能证明安全的）</td></tr>
+<tr><td>硬编码密钥白盒化</td><td>自动识别代码里的 AES / HMAC 等密钥常量，改为白盒存放</td></tr>
+<tr><td>叠加 ArkGuard 名称混淆</td><td>华为官方名称混淆，建议开</td></tr>
+<tr><td>叠加字节码混淆</td><td>华为官方，工程兼容 API 13 及以上时自动生效</td></tr>
+<tr><td>属性名混淆</td><td>更强但可能影响 JSON / 反射类用法（会自动生成白名单），默认关，开启后请完整自测</td></tr>
+<tr><td rowspan="5">原生代码（C/C++）</td><td>编译器级混淆（LLVM）</td><td><b>全部混淆</b>（最强，原生代码变慢约 1～2 倍）/ <b>只混淆关键函数</b> / <b>关闭</b>，见<a href="#native">第三节</a></td></tr>
+<tr><td>关键函数</td><td>函数名、<code>类名::方法名</code>，可用 <code>*</code> 通配，逗号分隔</td></tr>
+<tr><td>NAPI 接口名混淆</td><td>原生接口名在 C 注册、声明文件、ArkTS 调用处同步改成随机名</td></tr>
+<tr><td>NAPI 桥接层 hook 检测</td><td>检测 napi 函数被 hook、原生库代码段被改</td></tr>
+<tr><td>原生库防盗用 + 符号隐藏</td><td>.so 拷到别的应用里无法加载；隐藏导出符号</td></tr>
+<tr><td rowspan="4">运行时防护</td><td>启用运行时防护</td><td>调试 / 注入 / Root / 模拟器 / 重签名 / 截屏 / 代理 / VPN / 投屏 / 无障碍 / 多开 / 完整性 / 变速 / 云手机共 15 项检测</td></tr>
+<tr><td>每项的处置</td><td>忽略 / 仅记录 / 上报（默认）/ 提示用户 / 阻断（提示后不可用）/ 退出应用。银行类建议：调试器、注入=退出，重签名、完整性=阻断，其余先「上报」观察误报再收紧</td></tr>
+<tr><td>窗口隐私模式</td><td>截屏、录屏、后台任务预览为黑（需要截图分享的应用不要开）</td></tr>
+<tr><td>防界面劫持 / 清剪贴板</td><td>切到后台时通知提醒；转后台清空剪贴板（会影响到其他应用粘贴，默认关）</td></tr>
+<tr><td>数据保护</td><td>首选项 / 数据库 / rawfile / 资源完整性</td><td>都是免改源码的透明加密与校验，建议全开</td></tr>
+<tr><td rowspan="3">合规与服务端</td><td>隐私合规检测</td><td>报告里附带权限理由、超范围申请、个人信息接口、第三方 SDK、明文流量等检查</td></tr>
+<tr><td>风控服务器</td><td>填<a href="#server">服务器部署</a>的地址后，检测结果会上报，并可在控制台远程调整处置；不填为离线</td></tr>
+<tr><td>签名证书指纹</td><td>填正式签名证书指纹后启用重签名检测</td></tr>
+</table>
+<p>设置保存在工程的 <code>slbshield/config.json</code> 与 <code>slbshield/policy.json</code>，随代码提交即可让团队与 CI 共用同一套配置。</p>
+
+<h3 id="deveco-build">4. 构建 release 包</h3>
+<div class="step"><div class="n">1</div><div class="b">把构建模式选成 <b>release</b>：DevEco 右上角 <b>⊙（选择产品）</b> → Build Mode 选 <b>release</b> → 确定（只需设置一次）。</div></div>
+<div class="step"><div class="n">2</div><div class="b">菜单 <b>构建 → 编译 Hap(s)/APP(s) → 编译 Hap(s)</b>（或 编译 APP(s) 出上架包）。</div></div>
+<div class="step"><div class="n">3</div><div class="b">构建日志里出现 <code>[SLB-Shield] 加固完成</code> 与「模块 entry：N 个安装包已替换为加固版并逐个核对一致」即成功；<code>build/…/outputs</code> 里的 HAP / HSP / .app 已是加固版。
+<figure><img src="img/deveco-build.png" alt="构建日志"><figcaption>DevEco 里 release 构建的真实日志：合规检查、报告位置、加固完成、逐个核对一致</figcaption></figure></div></div>
+<div class="tip">命令行 / CI 同样自动加固：<code>hvigorw assembleHap -p buildMode=release</code> 或 <code>hvigorw assembleApp</code>。每次 release 构建会多一次编译的时间（加固后重新编译验证）。</div>
+
+<h3 id="deveco-after">5. 报告、移除、更新</h3>
+<ul>
+<li><b>报告</b>：SLB-Shield → 打开最近的加固报告（文件在 <code>slbshield/reports/</code>）。</li>
+<li><b>立即加固（不构建）</b>：SLB-Shield → 立即加固当前工程，输出到工程旁边的副本目录；项目视图里右键 .hap / .hsp / .app 可做安全检测与重签名。</li>
+<li><b>移除</b>：SLB-Shield → 从当前工程移除加固（还原 hvigorfile.ts，构建记录保留）。</li>
+<li><b>更新插件</b>：重新「从磁盘安装」新版本 zip 并重启 DevEco。之后打开已接入的工程，右下角会提示「更新加固引擎」，点一下即可（也可菜单 SLB-Shield → 更新工程里的加固引擎）；设置保留。</li>
+</ul>
+
+<h3 id="deveco-noide">6. 不装 IDE 插件的方式</h3>
+<p>不方便装 IDE 插件（如 CI 机器）时，可以用独立的「构建插件包」直接装进工程，效果相同（只是 DevEco 里没有 SLB-Shield 菜单与设置页，配置要改 <code>slbshield/config.json</code>）：</p>
+<div class="step"><div class="n">1</div><div class="b">下载并解压 <code>SLB-Shield-鸿蒙构建插件-版本.zip</code>。
+<figure><img src="img/plugin-folder.png" alt="构建插件包"><figcaption>解压后的构建插件包</figcaption></figure></div></div>
+<div class="step"><div class="n">2</div><div class="b">双击 <b>安装到鸿蒙工程（Mac双击）.command</b>（Windows 双击 .bat），选择工程根目录（含 hvigorfile.ts 的那一层）。也可命令行 <code>node install.mjs &lt;工程目录&gt;</code>。
+<figure><img src="img/plugin-choose.png" alt="选择工程"><figcaption>选择要接入的鸿蒙工程根目录</figcaption></figure>
+<pre>✔ 已装入 /Users/me/DevEcoStudioProjects/MyBankApp/slbshield
+  · 工程根目录 hvigorfile.ts 已加入插件（原文件备份为 hvigorfile.ts.slbshield.bak）
+  · 之后在 DevEco 里正常「Build Hap(s)」/「Build App(s)」（release 模式）即自动加固；运行调试（debug）不加固
+  · 配置：slbshield/config.json；策略（可选）：slbshield/policy.json；报告：slbshield/reports/</pre></div></div>
+<div class="step"><div class="n">3</div><div class="b">需要调整时编辑 <code>slbshield/config.json</code>（原生代码混淆 <code>nativeObfuscation</code> = all / key / off，关键函数 <code>keyFunctions</code>）。
+<figure><img src="img/deveco-config.png" alt="config.json"><figcaption>slbshield/config.json（每项都带中文说明）</figcaption></figure></div></div>
+<p>本地客户端的「鸿蒙 DevEco 构建插件」卡片可以直接填工程目录一键装入 / 移除：</p>
+<figure><img src="img/tool-plugin.png" alt="客户端插件卡片"><figcaption>客户端里的插件卡片（服务器模式只提供下载）</figcaption></figure>
+<div class="tip">「构建插件」装在每个工程里，所以它本身不会出现在 DevEco「设置 → 插件」列表；要在列表里看到并使用图形化设置，请安装上面的 IDE 插件。</div>
+</section>
+
+<section id="native">
+<h2>三、原生代码混淆（LLVM 编译器级）</h2>
+<p>工程里的 C/C++ 原生模块，除了源码级的字符串加密 / 平坦化，还会在编译器（LLVM IR）层再做一轮：指令替换（等价的混合布尔-算术表达式）、基本块分裂、虚假控制流、控制流间接化。用的是 DevEco 自带的编译器，产物仍是普通 .so，不违反华为规则。</p>
+<table>
+<tr><th>选项</th><th>效果</th><th>性能</th><th>适合</th></tr>
+<tr><td><b>全部混淆</b>（默认）</td><td>所有原生函数四项全开</td><td>原生代码运行约慢 1～2 倍（界面与 ArkTS 不受影响）</td><td>原生代码少、安全优先（银行、支付）</td></tr>
+<tr><td><b>只混淆关键函数</b></td><td>只有列出的函数四项全开</td><td>其余原生代码保持原性能</td><td>音视频、游戏、大量计算的应用</td></tr>
+<tr><td><b>关闭</b></td><td>不做编译器级混淆</td><td>无影响</td><td>排查兼容问题时</td></tr>
+</table>
+<p>关键函数写法：直接写源码里的名字，如 <code>SignOrder</code>、<code>Crypto::Encrypt</code>（类名::方法名）、<code>*Sign*</code>（通配），C++ 编译后的改编名会自动匹配。建议列：签名、加解密、密钥派生、授权校验、反作弊判定等函数。</p>
+<p>三个入口一致：DevEco 插件设置页、客户端 / 服务器工具页的下拉框、命令行 <code>--native-obf all|key|off --key-funcs …</code>。如果编译器后端出错，会自动退回只做源码级变换，加固不会失败。</p>
+</section>
+
+<section id="server">
+<h2>四、服务器部署</h2>
+<p>服务器模式 = 加固服务（网页上传 / CI 接口）+ 运行时风控后端 + 管理控制台，一个进程，默认端口 8790。</p>
+<div class="warn">服务器（Linux / Docker）支持：安卓、H5 / 小程序、桌面 Electron、Linux ELF、Windows PE。iOS / macOS 需要 Xcode、鸿蒙需要 DevEco，只能在对应的 Mac / PC 上用客户端、DevEco 插件或命令行加固。</div>
+<h3 id="server-docker">1. Docker 一键部署（推荐）</h3>
+<pre>git clone &lt;仓库地址&gt; omnishield &amp;&amp; cd omnishield
+docker compose -f deploy/server/docker-compose.yml up -d
+# 首次启动会生成管理员令牌，从日志里取：
+docker compose -f deploy/server/docker-compose.yml logs | grep 管理员令牌</pre>
+<ul>
+<li>镜像内置 JDK 17、Android SDK、apktool、clang / lld，无需另装。</li>
+<li>数据（管理员令牌、服务端密钥、构建记录、报告）在 <code>deploy/server/data/</code>，备份这个目录即可。</li>
+<li>端口默认只绑定 <code>127.0.0.1:8790</code>，对外请加 HTTPS 反向代理（下一节）。也可在启动前设置环境变量 <code>SHIELD_ADMIN_TOKEN</code> 指定令牌。</li>
+</ul>
+<h3 id="server-https">2. HTTPS 与域名（nginx）</h3>
+<p>参考 <code>deploy/server/nginx.conf.example</code>，关键配置：</p>
+<pre>server {
+    listen 443 ssl http2;
+    server_name shield.example.com;
+    client_max_body_size 2g;      # 允许上传大安装包
+    proxy_read_timeout 900s;      # 大包加固可能需要几分钟
+    location / { proxy_pass http://127.0.0.1:8790; }
+}
+server { listen 80; server_name shield.example.com; return 301 https://$host$request_uri; }</pre>
+<p>上线后在加固策略里固定服务器证书：<code>node shield.mjs pin https://shield.example.com</code>，把输出填进 <code>server.pins</code>。</p>
+<h3 id="server-bare">3. 不用 Docker（裸机）</h3>
+<ol>
+<li>安装 Node.js 20+、JDK 17、Android SDK（设置 <code>ANDROID_HOME</code>）、apktool、clang + lld。</li>
+<li><code>cd /opt/omnishield &amp;&amp; npm install --omit=dev</code></li>
+<li><code>node shield.mjs doctor</code> 确认各方向工具齐全。</li>
+<li>用 systemd 托管：<code>sudo cp deploy/server/omnishield.service /etc/systemd/system/ &amp;&amp; sudo systemctl enable --now omnishield</code></li>
+<li>高并发上报：<code>node shield.mjs serve --workers 4</code>（多进程，单机实测前端约 2 万 TPS）。</li>
+</ol>
+<h3 id="server-use">4. 团队使用</h3>
+<table>
+<tr><th>入口</th><th>地址</th><th>用法</th></tr>
+<tr><td>加固工具</td><td><code>https://域名/tool</code></td><td>右上角输入管理员令牌 → 连接；之后与<a href="#client-steps">客户端四步</a>相同（选方向 → 拖入 → 选项 → 下载）</td></tr>
+<tr><td>使用引导</td><td><code>https://域名/guide</code></td><td>本页</td></tr>
+<tr><td>控制台</td><td><code>https://域名/console</code></td><td>设备、风险事件、构建记录、策略下发、设备 / 授权吊销、两端策略一致性</td></tr>
+</table>
+<figure><img src="img/console.png" alt="控制台"><figcaption>控制台（输入管理员令牌后显示数据）</figcaption></figure>
+<h3 id="server-ci">5. 接入 CI</h3>
+<pre># 上传 → 轮询 → 下载（Authorization: Bearer 管理员令牌）
+ID=$(curl -s -H "Authorization: Bearer $TOKEN" -H 'content-type: application/octet-stream' \
+  --data-binary @app-release.apk "https://shield.example.com/api/admin/jobs/auto?name=app.apk&amp;target=android&amp;preset=standard" | jq -r .id)
+until [ "$(curl -s -H "Authorization: Bearer $TOKEN" https://shield.example.com/api/admin/jobs/$ID | jq -r .state)" != running ]; do sleep 5; done
+curl -s -H "Authorization: Bearer $TOKEN" -o app-shield.apk https://shield.example.com/api/admin/jobs/$ID/result</pre>
+<table>
+<tr><th>参数</th><th>说明</th></tr>
+<tr><td><code>name</code></td><td>文件名（决定识别方式：.apk / .aab / .ipa / .zip 工程…）</td></tr>
+<tr><td><code>target</code></td><td>限定方向：android / ios / harmony / web / desktop（可逗号多选）</td></tr>
+<tr><td><code>preset</code></td><td>standard（标准）/ strict（金融严格）</td></tr>
+<tr><td><code>nativeObf</code>、<code>keyFuncs</code></td><td>原生代码混淆：all / key / off；key 时用 keyFuncs 列出函数</td></tr>
+<tr><td><code>channels</code></td><td>安卓多渠道（逗号分隔），结果为 zip</td></tr>
+<tr><td><code>vmp</code></td><td>安卓代码虚拟化的类 / 方法</td></tr>
+</table>
+<p>鸿蒙工程的 CI：工程接入构建插件后，CI 里直接 <code>hvigorw assembleApp -p buildMode=release</code> 即得加固版。</p>
+<h3 id="server-risk">6. 运行时风控后端</h3>
+<ol>
+<li>加固时在策略（或 DevEco 设置页「风控服务器」）里填服务器地址 <code>https://shield.example.com</code>。</li>
+<li>加固后的应用会把检测结果上报到 <code>/api/v1/…</code>，响应带 ECDSA 签名防伪造。</li>
+<li>在控制台按应用 / 构建远程调整每项检测的处置（立即生效并在客户端缓存）、吊销设备；外挂特征库可云端下发。</li>
+<li>可选：风控通道双向认证（<code>node shield.mjs mtls …</code>）、业务系统查询设备风险（<code>/api/intel/device/设备号</code>）、企业微信 / 钉钉 / 飞书预警。详见 <code>deploy/server/README.md</code>。</li>
+</ol>
+<h3 id="server-ops">7. 备份、升级与安全</h3>
+<ul>
+<li><b>备份</b>：<code>deploy/server/data/</code>（含构建记录，还原崩溃堆栈要用）。</li>
+<li><b>升级</b>：<code>git pull &amp;&amp; docker compose -f deploy/server/docker-compose.yml up -d --build</code>，数据目录保留。</li>
+<li><b>令牌</b>：管理员令牌等同于服务器全部权限，只在 HTTPS 下使用、定期更换（删掉 <code>data/config.json</code> 里的 <code>adminToken</code> 后重启会重新生成）。</li>
+<li><b>隔离</b>：加固任务会执行上传工程的构建，建议服务器单独部署、不与其他业务混用。</li>
+</ul>
+</section>
+
+<section id="report">
+<h2>五、看懂加固报告</h2>
+<table>
+<tr><th>标记</th><th>含义</th><th>怎么处理</th></tr>
+<tr><td>✔ 绿色</td><td>已完成 / 复检通过</td><td>无需处理</td></tr>
+<tr><td>! 黄色</td><td>需要注意：如测试证书签名、超范围申请权限、全部混淆的性能提示、某些字符串必须保留</td><td>按说明确认；不影响加固结果</td></tr>
+<tr><td>✖ 红色</td><td>问题：如调试开关未关、明文 HTTP、硬编码密钥、复检失败</td><td>上架前必须处理</td></tr>
+</table>
+<p>报告末尾的「产物复检」会抽查原文字符串在加固后的包里是否还能找到；鸿蒙报告还附带隐私合规检查（权限理由、超范围申请、启动即收集、第三方 SDK、明文流量）。</p>
+</section>
+
+<section id="restack">
+<h2>六、崩溃堆栈还原</h2>
+<p>加固后函数名与行号被混淆，用户发来的崩溃堆栈需要还原：</p>
+<pre># 客户端 / 命令行（构建号见报告或日志里的 build=…）
+node shield.mjs restack 20261216-xxxxxxxx 崩溃堆栈.txt
+# DevEco 插件接入的工程
+node slbshield/restack.mjs 20261216-xxxxxxxx 崩溃堆栈.txt</pre>
+<p>构建记录（客户端数据目录 / 服务器 data/builds / 工程 slbshield/records）务必随版本长期保存。</p>
+</section>
+
+<section id="faq">
+<h2>七、常见问题</h2>
+<h3>DevEco「插件」列表里看不到 SLB-Shield？</h3>
+<p>装的是独立的「构建插件包」（装在每个工程里）就不会出现在列表；请按<a href="#deveco-install">二、1</a> 用「从磁盘安装插件」装 IDE 插件 zip，并重启 DevEco。</p>
+<h3>构建出来的包没有加固？</h3>
+<ul><li>确认构建模式是 release（debug 默认不加固，日志会提示「本次为 debug 构建，不加固」）。</li>
+<li>确认设置页「构建时自动加固」是勾选的、工程已接入（SLB-Shield 菜单里「移除」可点即已接入）。</li>
+<li>改过插件后执行 <code>hvigorw --stop-daemon</code> 或重启 DevEco，让常驻构建进程加载新插件。</li></ul>
+<h3>加固后编译失败？</h3>
+<p>加固会自动回退引起问题的变换并重试（日志里「自动回滚 N 处」）。仍失败时报告里有原因；可先在设置页关掉对应能力（如属性名混淆）定位，并把报告发给我们。</p>
+<h3>原生代码变慢了？</h3>
+<p>把「编译器级混淆」改成「只混淆关键函数」，只列签名、加解密等函数。</p>
+<h3>正常用户被误拦截？</h3>
+<p>把对应检测项的处置改成「上报」，在控制台观察一段时间再收紧；服务器还有熔断（大面积命中时自动降级）。</p>
+<h3>macOS 提示无法验证开发者 / Windows SmartScreen？</h3>
+<p>macOS：右键 → 打开；Windows：更多信息 → 仍要运行。正式分发版本会做代码签名与公证。</p>
+</section>
+
+<section id="cli">
+<h2>八、命令行速查</h2>
+<pre>node shield.mjs doctor                                       # 检查各方向工具
+node shield.mjs                                              # 菜单：选方向 → 拖入路径
+node shield.mjs harden app.apk --ks 证书.jks --ks-pass 口令 --ks-alias 别名
+node shield.mjs harden MyApp.ipa --identity "Apple Distribution: XXX"
+node shield.mjs harden ./MyHarmonyApp --native-obf key --key-funcs 'SignOrder,*Encrypt*'
+node shield.mjs harden bank-release.zip                      # 混合应用（安卓 + 鸿蒙）
+node shield.mjs harden app.hap --p12 证书.p12 --p12-pass 口令 --cert 证书.cer --profile 描述文件.p7b
+node shield.mjs restack &lt;构建号&gt; 堆栈.txt                    # 崩溃堆栈还原
+node shield.mjs serve --port 8790                            # 服务器模式
+node shield.mjs gui                                          # 本机加固工具窗口
+CC=…/bin/omni-clang CXX=…/bin/omni-clang++ make             # 任意 C/C++ 工程接入 LLVM 混淆</pre>
+<p>通用参数：<code>--policy 策略.json</code>（与默认策略深合并）、<code>--out 输出路径</code>、<code>--target 方向</code>。</p>
+</section>
+
+</main>
+</div>
+<script>
+// 在 IDE 插件里以本地文件打开时，顶部的「加固工具 / 控制台」链接无意义，隐藏
+if (location.protocol === 'file:') for (const id of ['toTool', 'toConsole']) document.getElementById(id).style.display = 'none'
+</script>
+</body>
+</html>

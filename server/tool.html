@@ -46,9 +46,15 @@ a{color:var(--acc)}
   <b>SLB-Shield 加固工具</b><span class="badge" id="mode">…</span>
   <span style="flex:1"></span>
   <span id="auth" class="hide row" style="margin:0"><input id="tok" type="password" placeholder="管理员令牌" style="width:200px"><button class="ghost" id="login">连接</button></span>
+  <a href="/guide/" target="_blank" class="mut" style="font-size:13px">使用引导</a>
   <a href="/console" target="_blank" class="mut" style="font-size:13px">控制台</a>
 </header>
 <main>
+  <div class="card hide" id="welcome" style="border-color:var(--acc);background:var(--accbg)">
+    <div class="row" style="margin:0"><b>第一次使用？</b><span class="mut" style="font-size:13px">使用引导里有客户端、鸿蒙 DevEco 插件、服务器部署的每一步截图说明</span><span style="flex:1"></span>
+      <a href="/guide/" target="_blank" class="primary" style="text-decoration:none;padding:6px 14px;border-radius:8px;color:#fff;background:var(--acc)">打开使用引导</a>
+      <button class="ghost" id="welcomeOff" style="padding:5px 12px">知道了</button></div>
+  </div>
   <div class="card">
     <div class="row" style="margin:0"><b>第一步：选择本次加固的方向</b><span class="mut" style="font-size:12px">（可多选；拖进来的文件必须属于所选方向）</span></div>
     <div class="dirs" id="dirs"></div>
@@ -116,8 +122,9 @@ a{color:var(--acc)}
   </div>
 
   <div class="card" id="plugin">
-    <div class="row" style="margin:0"><b>鸿蒙 DevEco 构建插件</b><span class="mut" style="font-size:12px">装进鸿蒙工程后，在 DevEco 里照常构建 release 包，得到的就是加固版（源码不改动）</span></div>
-    <div class="row"><button class="primary" id="plugDl">下载插件包</button><span class="mut" style="font-size:12px">解压后双击「安装到鸿蒙工程」，选择工程根目录即可</span></div>
+    <div class="row" style="margin:0"><b>鸿蒙 DevEco 插件</b><span class="mut" style="font-size:12px">在 DevEco 里照常构建 release 包，得到的就是加固版（源码不改动）</span></div>
+    <div class="row"><button class="primary" id="ideDl">下载 DevEco IDE 插件（推荐）</button><span class="mut" style="font-size:12px">DevEco → 设置 → 插件 → ⚙ → 从磁盘安装插件，选这个 zip（不要解压），重启后顶部出现「SLB-Shield」菜单与图形化设置页</span></div>
+    <div class="row"><button class="ghost" id="plugDl">下载独立构建插件包</button><span class="mut" style="font-size:12px">不装 IDE 插件时用（如 CI 机器）：解压后双击「安装到鸿蒙工程」，选择工程根目录；<a href="/guide/#deveco" target="_blank">图文步骤</a></span></div>
     <div class="row hide" id="plugLocal">
       <input id="plugDir" placeholder="或直接填鸿蒙工程根目录（含 hvigorfile.ts），例如 /Users/me/MyBankApp" style="flex:1;min-width:260px">
       <button class="ghost" id="plugIn">装进工程</button><button class="ghost" id="plugOut">移除</button>
@@ -325,6 +332,23 @@ async function plugInstall(remove) {
     $('#plugMsg').innerHTML = r.ok ? `<span class="ok">${esc(r.msg)}</span>` : `<span class="err">${esc(r.error)}</span>`
   } catch (e) { $('#plugMsg').innerHTML = `<span class="err">${esc(e.message)}</span>` }
 }
+async function ideDownload() {
+  $('#plugMsg').textContent = '正在准备 IDE 插件…'
+  try {
+    const r = await fetch('/api/admin/deveco-plugin', { headers: H() })
+    if (r.status === 401) { $('#auth').classList.remove('hide'); throw new Error('需要管理员令牌') }
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `下载失败（${r.status}）`)
+    const name = decodeURIComponent((/filename\*=UTF-8''([^;]+)/.exec(r.headers.get('content-disposition') || '') || [])[1] || 'SLB-Shield-DevEco插件.zip')
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(await r.blob())
+    a.download = name
+    a.click()
+    $('#plugMsg').innerHTML = `<span class="ok">已下载 ${esc(name)}</span>：DevEco → 设置 → 插件 → ⚙ → 从磁盘安装插件，选这个 zip（不要解压）→ 重启 DevEco → 顶部菜单 SLB-Shield → 接入当前工程`
+  } catch (e) { $('#plugMsg').innerHTML = `<span class="err">${esc(e.message)}</span>` }
+}
+$('#ideDl').onclick = ideDownload
+try { if (!localStorage.getItem('shield-guided')) $('#welcome').classList.remove('hide') } catch {}
+$('#welcomeOff').onclick = () => { $('#welcome').classList.add('hide'); try { localStorage.setItem('shield-guided', '1') } catch {} }
 $('#plugDl').onclick = plugDownload
 $('#plugIn').onclick = () => plugInstall(false)
 $('#plugOut').onclick = () => plugInstall(true)

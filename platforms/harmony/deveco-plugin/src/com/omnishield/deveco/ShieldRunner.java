@@ -23,7 +23,9 @@ public final class ShieldRunner {
         if (p != null && new File(p).isFile()) return p;
         String home = System.getenv("OMNISHIELD_HOME");
         if (home != null && new File(home, "shield.mjs").isFile()) return new File(home, "shield.mjs").getPath();
-        return null;
+        // 插件自带的加固引擎（无需另装 OmniShield）
+        File e = Bundle.engine();
+        return e != null ? e.getPath() : null;
     }
 
     /** node：设置 → 常见安装位置 → PATH → DevEco 自带 node（v18，部分功能可能不可用） */
@@ -31,6 +33,11 @@ public final class ShieldRunner {
         String p = props().getValue(KEY_NODE);
         if (p != null && new File(p).canExecute()) return p;
         String exe = System.getProperty("os.name").toLowerCase().contains("win") ? "node.exe" : "node";
+        // 优先 DevEco 自带的 node（与 hvigor 构建同一个）
+        for (String x : new String[] {"tools/node/bin/" + exe, "tools/node/" + exe}) {
+            File f = new File(System.getProperty("idea.home.path", ""), x);
+            if (f.canExecute()) return f.getPath();
+        }
         List<String> c = new ArrayList<>(List.of("/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"));
         String path = System.getenv("PATH");
         if (path != null) for (String d : path.split(File.pathSeparator)) c.add(new File(d, exe).getPath());

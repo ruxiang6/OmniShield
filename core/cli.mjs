@@ -149,7 +149,7 @@ function writeZip(entries) {
 }
 
 function newEntry(name, data, store) {
-  const crc = zlib.crc32(data)
+  const crc = crc32(data)
   const comp = store ? data : zlib.deflateRawSync(data, { level: 6 })
   return { name, method: store ? 0 : 8, crc, csize: comp.length, usize: data.length, data: comp }
 }
@@ -173,6 +173,23 @@ export function zipAdd(out, cwd, entries, { store = false } = {}) {
 export function zipDelete(out, patterns) {
   const res = patterns.map(glob)
   writeFileSync(out, writeZip(rawEntries(readFileSync(out)).filter((x) => !res.some((r) => r.test(x.name)))))
+}
+
+// CRC-32：Node 22 起有 zlib.crc32；DevEco 自带的 Node 18 没有，退回查表实现（结果相同）
+let CRC_T = null
+function crc32(buf) {
+  if (typeof zlib.crc32 === 'function') return zlib.crc32(buf)
+  if (!CRC_T) {
+    CRC_T = new Int32Array(256)
+    for (let n = 0; n < 256; n++) {
+      let c = n
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
+      CRC_T[n] = c
+    }
+  }
+  let c = -1
+  for (let i = 0; i < buf.length; i++) c = CRC_T[(c ^ buf[i]) & 255] ^ (c >>> 8)
+  return (c ^ -1) >>> 0
 }
 
 /** 整个目录打包（等同 cd dir && zip -q -r -X out .，不含目录条目）；storeExt：这些后缀不压缩 */

@@ -288,7 +288,9 @@ function llvmObfOn(root, P, statsFile) {
   const funcs = String(o.funcs || '').replace(/[^\w*?,.:$]/g, '')
   const fwd = (x) => x.replace(/\\/g, '/')
   const omni = fwd(join(HERE, '..', '..', 'bin', 'omni-clang'))
-  const launcher = (cxx) => [fwd(process.execPath), cxx ? omni + '++' : omni, `--omni-obf=${passes}`, `--omni-ratio=${ratio}`, ...(funcs ? [`--omni-funcs=${funcs}`] : []), `--omni-stats=${fwd(statsFile)}`].join(';')
+  // 用 DevEco 自带的 node（客户端里 process.execPath 是 Electron 本身，不一定能当 node 用）
+  const nodeBin = existsSync(DNODE) ? DNODE : process.execPath
+  const launcher = (cxx) => [fwd(nodeBin), cxx ? omni + '++' : omni, `--omni-obf=${passes}`, `--omni-ratio=${ratio}`, ...(funcs ? [`--omni-funcs=${funcs}`] : []), `--omni-stats=${fwd(statsFile)}`].join(';')
   const out = []
   for (const cm of findFiles(root, (p) => /\/src\/main\/cpp\/CMakeLists\.txt$/.test(p) && !SKIP.test(relative(root, p)))) {
     const txt = readFileSync(cm, 'utf8')

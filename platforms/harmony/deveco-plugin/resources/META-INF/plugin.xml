@@ -1,24 +1,38 @@
 <idea-plugin>
   <id>com.omnishield.deveco</id>
-  <name>OmniShield</name>
-  <version>1.0.0</version>
-  <vendor url="https://github.com/ruxiang6/OmniShield">OmniShield</vendor>
+  <name>SLB-Shield 加固</name>
+  <version>1.4.0</version>
+  <vendor url="https://github.com/ruxiang6/OmniShield">SLB-Shield / OmniShield</vendor>
   <description><![CDATA[
-    在 DevEco Studio 里一键调用 OmniShield 加固鸿蒙工程或 HAP / HSP / APP：<br>
-    工具菜单 / 项目视图右键「OmniShield 加固」，输出在运行窗口；无界面命令 <code>devecostudio omnishield &lt;工程&gt;</code> 供 CI 使用。<br>
-    需要本机已有 OmniShield（shield.mjs）与 Node.js。
+    鸿蒙应用加固（SLB-Shield / OmniShield）：装好插件后，顶部菜单「SLB-Shield」→「接入当前工程」，之后构建 release 包即自动加固，源码不改动、运行调试不受影响。<br>
+    「设置 → 工具 → SLB-Shield 加固」图形化设置全部能力：ArkTS 字符串加密 / 控制流平坦化 / 虚假控制流 / 成员改名 / 密钥白盒、
+    原生代码 LLVM 编译器级混淆（全部 / 只混淆关键函数 / 关闭）、NAPI 防护、运行时防护每个检测项的处置、数据加密、合规检测、风控服务器。<br>
+    插件自带加固引擎，不需要另装任何工具；遵守华为应用市场规则（不加壳、不改字节码）。
   ]]></description>
+  <change-notes><![CDATA[
+    1.4.0：自带加固引擎与构建插件；顶部菜单「SLB-Shield」（接入 / 移除 / 加固设置 / 立即加固 / 最近报告 / 使用引导）；图形化设置页；打开未接入的鸿蒙工程时提示一键接入。
+  ]]></change-notes>
   <idea-version since-build="233"/>
   <depends>com.intellij.modules.platform</depends>
   <extensions defaultExtensionNs="com.intellij">
     <notificationGroup id="OmniShield" displayType="BALLOON"/>
     <appStarter id="omnishield" implementation="com.omnishield.deveco.CliStarter"/>
+    <appStarter id="slbshield-selftest" implementation="com.omnishield.deveco.SelfTest"/>
+    <projectConfigurable parentId="tools" instance="com.omnishield.deveco.ShieldConfigurable" id="slbshield.settings" displayName="SLB-Shield 加固"/>
+    <postStartupActivity implementation="com.omnishield.deveco.StartupCheck"/>
   </extensions>
   <actions>
-    <group id="OmniShield.Group" text="OmniShield" popup="true">
-      <add-to-group group-id="ToolsMenu" anchor="last"/>
-      <action id="OmniShield.Harden" class="com.omnishield.deveco.HardenAction" text="OmniShield 加固当前工程" description="用 OmniShield 加固当前鸿蒙工程或选中的安装包"/>
-      <action id="OmniShield.Settings" class="com.omnishield.deveco.SettingsAction" text="OmniShield 设置" description="shield.mjs 与 node 路径"/>
+    <group id="OmniShield.Group" text="SLB-Shield" popup="true">
+      <add-to-group group-id="MainMenu" anchor="before" relative-to-action="WindowMenu"/>
+      <action id="SlbShield.Connect" class="com.omnishield.deveco.ShieldActions$Connect" text="接入当前工程（构建 release 包时自动加固）" description="把加固接入当前鸿蒙工程"/>
+      <action id="SlbShield.Settings" class="com.omnishield.deveco.ShieldActions$Settings" text="加固设置…" description="图形化设置本工程的全部加固能力"/>
+      <separator/>
+      <action id="OmniShield.Harden" class="com.omnishield.deveco.HardenAction" text="立即加固当前工程（输出到副本目录）" description="立即加固当前鸿蒙工程或选中的安装包"/>
+      <action id="SlbShield.Report" class="com.omnishield.deveco.ShieldActions$Report" text="打开最近的加固报告" description="slbshield/reports 下最新的报告"/>
+      <separator/>
+      <action id="SlbShield.Disconnect" class="com.omnishield.deveco.ShieldActions$Disconnect" text="从当前工程移除加固" description="还原 hvigorfile.ts，构建记录保留"/>
+      <action id="SlbShield.Guide" class="com.omnishield.deveco.ShieldActions$Guide" text="使用引导" description="打开插件自带的使用引导"/>
+      <action id="OmniShield.Settings" class="com.omnishield.deveco.SettingsAction" text="高级：指定外部引擎路径…" description="使用本机另装的 OmniShield（一般不需要）"/>
     </group>
     <reference ref="OmniShield.Harden">
       <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
