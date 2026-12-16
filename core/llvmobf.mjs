@@ -14,6 +14,30 @@ const EH = /\b(landingpad|catchpad|cleanuppad|catchswitch|musttail)\b/
 /** C++ 改编名（Itanium：_ZN3Pay9SignOrderEv）里的标识符：[Pay, SignOrder] 与限定名 Pay::SignOrder；C 函数就是原名 */
 function namesOf(fname) {
   const out = [fname]
+  // Swift 改编名（$s6XcDemo6SignerO4signySSSS_SdtFZ）：开头连续的「长度+标识符」（模块 / 类型 / 函数），之间可夹类型种类字母（O 枚举 / C 类 / V 结构体 / P 协议）
+  const sw = /^_?\$s(.*)$/.exec(fname)
+  if (sw) {
+    let rest = sw[1]
+    const ids = []
+    for (;;) {
+      const t = /^(\d+)/.exec(rest)
+      if (!t) {
+        if (ids.length && /^[OCVP]\d/.test(rest)) {
+          rest = rest.slice(1)
+          continue
+        }
+        break
+      }
+      const id = rest.substr(t[1].length, +t[1])
+      if (id.length !== +t[1]) break
+      ids.push(id)
+      rest = rest.slice(t[1].length + id.length)
+    }
+    const name = ids.slice(1) // 去掉模块名
+    out.push(...name)
+    for (let k = 2; k <= name.length; k++) out.push(name.slice(0, k).join('.'), name.slice(0, k).join('::'))
+    return out
+  }
   const m = /^_Z(L?)(N?)([rVK]*)(.*)$/.exec(fname)
   if (!m) return out
   // 只取函数自身的名字部分：嵌套名 N…E 里连续的「长度+标识符」（命名空间 / 类 / 函数），非嵌套名只有一个；参数类型不算
@@ -49,7 +73,7 @@ export function obfuscateIR(ir, opts = {}) {
   const lines = ir.split('\n')
   const out = []
   const globals = []
-  const stats = { funcs: 0, sub: 0, split: 0, bcf: 0, ind: 0 }
+  const stats = { funcs: 0, sub: 0, split: 0, bcf: 0, ind: 0, str: 0 }
   let uid = 0
   const N = () => `__o${(uid++).toString(36)}`
   let needG = false
@@ -222,5 +246,82 @@ export function obfuscateIR(ir, opts = {}) {
   // 新全局放在第一个函数定义之前（IR 不允许在函数定义之后用编号引用它的标签）
   const at = out.findIndex((l) => /^define\b/.test(l))
   out.splice(at < 0 ? out.length : at, 0, ...globals, '')
-  return { ir: out.join('\n'), stats }
+  let res = out.join('\n')
+  if (passes.has('str')) {
+    const r = encryptStrings(res)
+    res = r.ir
+    stats.str = r.count
+  }
+  return { ir: res, stats }
+}
+
+/**
+ * IR 层字符串加密（str）：只在函数代码里被引用的字符串常量（C 字符串、Swift 字符串字面量、ObjC @"…" 的字节）改为加密存放，
+ * 模块加载时由优先级 0 的构造函数（早于 C++ 静态初始化与 Swift 全局初始化）原地解密。
+ * 不处理：带专用段的（__objc_methname / __objc_classname / __objc_methtype 等运行库直接读）、被其它全局数据引用的
+ * （类名、方法列表、Swift 元数据；__cfstring 除外——CFString 字节在使用时才读）、被 llvm.used 引用的、短于 4 字节的
+ */
+function encryptStrings(ir) {
+  const lines = ir.split('\n')
+  const NAME = '@(?:"(?:[^"\\\\]|\\\\.)*"|[\\w.$-]+)'
+  const re = new RegExp(`^(${NAME}) = (private|internal) (unnamed_addr )?constant \\[(\\d+) x i8\\] c"((?:[^"\\\\]|\\\\[0-9A-Fa-f]{2}|\\\\\\\\)*)"(, section "([^"]+)")?(, align \\d+)?\\s*$`)
+  const cand = []
+  lines.forEach((l, i) => {
+    const m = re.exec(l)
+    if (!m) return
+    const sec = m[7]
+    if (sec && !/^__TEXT,__cstring/.test(sec) && sec !== '.rodata.str1.1') return
+    const bytes = []
+    for (let k = 0; k < m[5].length; k++) {
+      if (m[5][k] === '\\') {
+        bytes.push(parseInt(m[5].substr(k + 1, 2), 16))
+        k += 2
+      } else bytes.push(m[5].charCodeAt(k))
+    }
+    if (bytes.length !== +m[4] || bytes.length < 5) return
+    cand.push({ i, name: m[1], linkage: m[2], n: +m[4], bytes, align: m[8] || '' })
+  })
+  if (!cand.length) return { ir, count: 0 }
+  // 被其它全局（初始化器）引用的不处理，除非引用方在 __cfstring 段
+  const byName = new Map(cand.map((c) => [c.name, c]))
+  const bad = new Set()
+  const tok = new RegExp(NAME, 'g')
+  lines.forEach((l, i) => {
+    if (!l.startsWith('@')) return
+    const self = (new RegExp(`^${NAME}`).exec(l) || [''])[0]
+    const cfstr = /section "__DATA,__cfstring"/.test(l)
+    for (const t of l.slice(self.length).match(tok) || []) if (byName.has(t) && (!cfstr || /^@llvm\.(compiler\.)?used/.test(self))) bad.add(t)
+  })
+  const enc = cand.filter((c) => !bad.has(c.name))
+  if (!enc.length) return { ir, count: 0 }
+  const key = [...randomBytes(32)]
+  const hex = (b) => b.map((x) => '\\' + x.toString(16).padStart(2, '0').toUpperCase()).join('')
+  enc.forEach((c, id) => {
+    const e = c.bytes.map((b, i) => b ^ key[(i + id * 7) % 32] ^ ((i * 13 + id) & 255))
+    lines[c.i] = `${c.name} = ${c.linkage} global [${c.n} x i8] c"${hex(e)}"${c.align}`
+  })
+  const ctor = '@__omni_sinit'
+  const fns = [
+    `@__omni_k = private global [32 x i8] c"${hex(key)}", align 1`,
+    '',
+    'define private void @__omni_sdec(ptr %p, i64 %n, i64 %id) {',
+    'entry:', '  %z = icmp eq i64 %n, 0', '  br i1 %z, label %done, label %loop',
+    'loop:', '  %i = phi i64 [ 0, %entry ], [ %i1, %loop ]', '  %a = getelementptr inbounds i8, ptr %p, i64 %i', '  %b = load volatile i8, ptr %a, align 1',
+    '  %t = mul i64 %id, 7', '  %u = add i64 %i, %t', '  %m = urem i64 %u, 32', '  %ka = getelementptr inbounds [32 x i8], ptr @__omni_k, i64 0, i64 %m', '  %k = load volatile i8, ptr %ka, align 1',
+    '  %s1 = mul i64 %i, 13', '  %s2 = add i64 %s1, %id', '  %s3 = trunc i64 %s2 to i8', '  %x1 = xor i8 %b, %k', '  %x2 = xor i8 %x1, %s3', '  store volatile i8 %x2, ptr %a, align 1',
+    '  %i1 = add i64 %i, 1', '  %c = icmp ult i64 %i1, %n', '  br i1 %c, label %loop, label %done',
+    'done:', '  ret void', '}',
+    '',
+    `define private void ${ctor}() {`,
+    'entry:',
+    ...enc.map((c, id) => `  call void @__omni_sdec(ptr ${c.name}, i64 ${c.n}, i64 ${id})`),
+    '  ret void',
+    '}'
+  ]
+  let text = lines.join('\n')
+  const gc = /^@llvm\.global_ctors = appending global \[(\d+) x \{ i32, ptr, ptr \}\] \[(.*)\]\s*$/m.exec(text)
+  const entry = `{ i32, ptr, ptr } { i32 0, ptr ${ctor}, ptr null }`
+  if (gc) text = text.replace(gc[0], `@llvm.global_ctors = appending global [${+gc[1] + 1} x { i32, ptr, ptr }] [${entry}, ${gc[2]}]`)
+  else fns.unshift(`@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [${entry}]`)
+  return { ir: text + '\n' + fns.join('\n') + '\n', count: enc.length }
 }

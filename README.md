@@ -50,7 +50,7 @@
 | 平台 | 用法 |
 |---|---|
 | **鸿蒙 NEXT** | 源码加固 / DevEco 构建插件**自动接入**（OHOS clang）：命令行 `--native-obf all\|key\|off --key-funcs SignOrder,Crypto::Encrypt,*Sign*`，客户端与插件 `config.json` 有同样的一键选项；后端出错自动退回源码级变换 |
-| iOS / macOS（Xcode） | Build Settings 里 `CC = …/bin/omni-clang`；Swift 用 `omni-swiftc` 整模块编译 |
+| iOS（Xcode） | **Xcode 插件一键接入**（右键工程 SLBShieldConnect），Release / Archive 自动对 Swift（整模块）、ObjC、C / C++ 混淆并加密字符串 |
 | 安卓 NDK / CMake / Makefile | `CC=…/bin/omni-clang CXX=…/bin/omni-clang++`，或设为 CMake 编译器启动器（`CMAKE_C_COMPILER_LAUNCHER`） |
 
 一键选项：**全部混淆**（最强；开启控制流间接化时原生代码运行约慢 1～2 倍，会明确提示）、**只混淆关键函数**（函数名 / 类名::方法名 / 通配，C++ 改编名自动匹配，其余保持原性能）、**关闭**。
@@ -66,6 +66,10 @@
 ### 鸿蒙 DevEco 插件（鸿蒙团队推荐）
 
 DevEco → 设置 → 插件 → 从磁盘安装 `SLB-Shield-DevEco插件-版本.zip` → 顶部菜单「SLB-Shield → 接入当前工程」→ 照常构建 release 包即为加固版；「加固设置」图形化调整全部能力（原生代码混淆：全部 / 只混淆关键函数 / 关闭）。插件自带引擎，编译：`sh platforms/harmony/deveco-plugin/build.sh`。图文步骤见 [使用手册](docs/使用手册.md#二鸿蒙-deveco-插件推荐)。
+
+### iOS Xcode 插件（iOS 团队推荐）
+
+Xcode → File → Add Package Dependencies… → Add Local… 选 `xcode-plugin/`（或下载的插件包）→ 右键工程 →「SLBShieldConnect」→ 之后 Product → Archive 即加固版：Swift / ObjC / C 编译器级混淆 + 字符串加密 + 运行时防护，Debug 不受影响。命令行：`node xcode-plugin/install.mjs <工程目录>`。见 [使用手册](docs/使用手册.md#三ios-xcode-插件)。
 
 ### 服务器（团队 / CI）
 

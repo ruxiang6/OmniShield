@@ -22,7 +22,8 @@
 3. 第二步：把安装包（.apk .aab .aar .jar .ipa .hap .exe .dll .dmg 等）或工程 zip 拖进窗口，选加固强度，开始加固。
 4. 完成后下载加固包；「最近任务」里可以重新下载。
 5. 鸿蒙工程 zip 多一个「原生代码（C/C++）混淆」选项：全部混淆（最强，原生代码运行约慢 1～2 倍，页面会提示）/ 只混淆关键函数（填函数名，其余保持原性能）/ 关闭。
-6. 鸿蒙开发团队：页面底部「鸿蒙 DevEco 插件」卡片 →「下载 DevEco IDE 插件（推荐）」，在 DevEco「设置 → 插件 → 从磁盘安装」后，DevEco 里有 SLB-Shield 菜单与图形化设置页；也可以下载独立构建插件包，或直接填工程目录一键装入。
+6. iOS 开发团队：页面底部「iOS Xcode 插件」卡片 → 下载 Xcode 插件，解压后在 Xcode「File → Add Package Dependencies… → Add Local…」添加，右键工程 → SLBShieldConnect 接入，之后 Product → Archive 即加固版；也可以直接填工程目录 → 接入工程。
+7. 鸿蒙开发团队：页面底部「鸿蒙 DevEco 插件」卡片 →「下载 DevEco IDE 插件（推荐）」，在 DevEco「设置 → 插件 → 从磁盘安装」后，DevEco 里有 SLB-Shield 菜单与图形化设置页；也可以下载独立构建插件包，或直接填工程目录一键装入。
 
 数据位置（构建记录、报告、缓存）：macOS `~/Library/Application Support/OmniShield/`，Windows `%APPDATA%\OmniShield\`。构建记录里有混淆映射（还原崩溃堆栈用），不要外传。
 

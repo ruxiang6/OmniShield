@@ -591,6 +591,35 @@ export async function start({ port = 8790, data, local = false, token, host, qui
           res.writeHead(200, { 'content-type': 'application/zip', 'content-length': statSync(f).size, 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(basename(f))}` })
           return createReadStream(f).pipe(res)
         }
+        // iOS Xcode 插件：下载插件包（Swift 包 + 自带引擎）；本地客户端还可直接把加固接入 / 移出指定 Xcode 工程
+        if (seg[0] === 'xcode-plugin') {
+          const xp = await import('../xcode-plugin/lib.mjs')
+          if (req.method === 'POST' && seg[1] === 'install') {
+            if (!local) return send(res, 403, { error: '只有本地客户端可以直接接入工程，请下载插件包后在 Xcode 里添加' })
+            const b = JSON.parse((await readBody(req)).toString('utf8') || '{}')
+            try {
+              if (b.remove) {
+                const r = xp.uninstall(String(b.dir || ''))
+                return send(res, 200, { ok: true, msg: `已从 ${r.proj} 移除：编译设置已还原（slbshield/config.json 等保留）` })
+              }
+              const r = await xp.install(String(b.dir || ''))
+              return send(res, 200, { ok: true, msg: `已接入 ${r.proj}（改动 ${r.changed} 个构建配置）。之后 Release 构建 / Product → Archive 即自动加固，Debug 不受影响。` })
+            } catch (e) {
+              return send(res, 400, { ok: false, error: e.message })
+            }
+          }
+          const dist = join(HERE, '..', 'xcode-plugin', 'dist')
+          const pick = () => (existsSync(dist) ? readdirSync(dist).filter((x) => x.endsWith('.zip')).map((x) => join(dist, x)).sort().pop() : null)
+          let f = pick()
+          if (!f) {
+            const { spawnSync } = await import('child_process')
+            spawnSync(process.execPath, [join(HERE, '..', 'xcode-plugin', 'pack.mjs')], { encoding: 'utf8', timeout: 300000 })
+            f = pick()
+          }
+          if (!f) return send(res, 500, { error: '生成 Xcode 插件包失败' })
+          res.writeHead(200, { 'content-type': 'application/zip', 'content-length': statSync(f).size, 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(basename(f))}` })
+          return createReadStream(f).pipe(res)
+        }
         // 鸿蒙 DevEco IDE 插件（出现在 DevEco 插件列表、带图形化设置页）：用预先打好的安装包；本机装了 DevEco 时现场编译
         if (seg[0] === 'deveco-plugin') {
           const out = join(HERE, '..', 'platforms', 'harmony', 'deveco-plugin', 'out')

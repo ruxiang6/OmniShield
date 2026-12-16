@@ -65,8 +65,13 @@ pre{max-width:100%}
   <a class="l2" href="#deveco-build">构建 release 包</a>
   <a class="l2" href="#deveco-after">报告、移除、更新</a>
   <a class="l2" href="#deveco-noide">不装 IDE 插件的方式</a>
-  <a href="#native">三、原生代码混淆（LLVM）</a>
-  <a href="#server">四、服务器部署</a>
+  <a href="#xcode">三、iOS Xcode 插件</a>
+  <a class="l2" href="#xcode-install">添加插件并接入工程</a>
+  <a class="l2" href="#xcode-build">构建与验证</a>
+  <a class="l2" href="#xcode-config">设置</a>
+  <a class="l2" href="#xcode-other">移除、CI 与不用插件的方式</a>
+  <a href="#native">四、原生代码混淆（LLVM）</a>
+  <a href="#server">五、服务器部署</a>
   <a class="l2" href="#server-docker">Docker 一键部署</a>
   <a class="l2" href="#server-https">HTTPS 与域名</a>
   <a class="l2" href="#server-bare">不用 Docker</a>
@@ -74,10 +79,10 @@ pre{max-width:100%}
   <a class="l2" href="#server-ci">接入 CI</a>
   <a class="l2" href="#server-risk">运行时风控后端</a>
   <a class="l2" href="#server-ops">备份、升级与安全</a>
-  <a href="#report">五、看懂加固报告</a>
-  <a href="#restack">六、崩溃堆栈还原</a>
-  <a href="#faq">七、常见问题</a>
-  <a href="#cli">八、命令行速查</a>
+  <a href="#report">六、看懂加固报告</a>
+  <a href="#restack">七、崩溃堆栈还原</a>
+  <a href="#faq">八、常见问题</a>
+  <a href="#cli">九、命令行速查</a>
 </nav>
 <main>
 
@@ -87,6 +92,7 @@ pre{max-width:100%}
 <div class="cards">
   <a href="#client"><b>本地客户端</b><span>个人 / 少量应用。下载安装后拖入安装包或工程，全程在本机完成，文件不上传。</span></a>
   <a href="#deveco"><b>鸿蒙 DevEco 插件</b><span>鸿蒙开发团队首选。装一次插件，之后在 DevEco 里照常打 release 包，得到的就是加固版。</span></a>
+  <a href="#xcode"><b>iOS Xcode 插件</b><span>iOS 开发团队首选。Xcode 里右键工程一键接入，之后 Product → Archive 得到的就是加固版。</span></a>
   <a href="#server"><b>服务器部署</b><span>团队共用、接入 CI。网页上传加固，同时提供运行时风控后端与控制台。</span></a>
   <a href="#cli"><b>命令行</b><span>脚本 / 流水线里直接调用 <code>node shield.mjs harden …</code>。</span></a>
 </div>
@@ -234,8 +240,56 @@ pre{max-width:100%}
 <div class="tip">「构建插件」装在每个工程里，所以它本身不会出现在 DevEco「设置 → 插件」列表；要在列表里看到并使用图形化设置，请安装上面的 IDE 插件。</div>
 </section>
 
+<section id="xcode">
+<h2>三、iOS Xcode 插件</h2>
+<p>在 Xcode 里右键工程一键接入，之后 <b>Product → Archive</b>（或任何 Release 构建）得到的就是加固版：Swift / Objective-C / C / C++ 在编译器（LLVM IR）层做指令替换、基本块分裂、虚假控制流、控制流间接化，字符串加密存放、启动时解密，并链入运行时防护（越狱、调试器、注入、Hook、方法交换、重签名、代理、截屏录屏等检测）。<b>Debug 运行调试完全不受影响。</b>源码文件不改动，只在 Release 配置里加编译设置，移除即还原。</p>
+<div class="tip">要求：Xcode 14 及以上（Swift 包插件）；构建的电脑上需要 Node.js 20+（<code>brew install node</code>）。真机 Archive 需要 Xcode 里已下载对应 iOS 平台（Xcode → Settings → Components）。</div>
+
+<h3 id="xcode-install">1. 添加插件并接入工程</h3>
+<div class="step"><div class="n">1</div><div class="b">获取插件包 <code>SLB-Shield-Xcode插件-版本.zip</code>：客户端 / 服务器工具页的「iOS Xcode 插件」卡片 →「下载 Xcode 插件」，然后<b>解压</b>（放在一个长期保留的位置，Xcode 会引用这个目录）。
+<figure><img src="img/tool-xcode.png" alt="Xcode 插件卡片"><figcaption>工具页里的 iOS Xcode 插件卡片（本地客户端还能直接填工程目录一键接入）</figcaption></figure></div></div>
+<div class="step"><div class="n">2</div><div class="b">Xcode 打开你的工程 → 菜单 <b>File → Add Package Dependencies…</b> → 左下角 <b>Add Local…</b> → 选解压出的「SLB-Shield-Xcode插件-版本」目录 → <b>Add Package</b>。如果弹出选择产品的对话框，不用勾选任何目标（插件包里没有库，只有命令）。
+<figure><img src="img/xcode-addlocal.png" alt="Add Local"><figcaption>Add Package Dependencies 窗口底部：Add Local… 选目录，再点 Add Package</figcaption></figure></div></div>
+<div class="step"><div class="n">3</div><div class="b">左侧项目导航栏<b>右键最上面的工程</b>（蓝色图标），菜单里出现 <b>SLBShield</b> 分组 → 点 <b>SLBShieldConnect</b>（接入）。
+<figure><img src="img/xcode-menu.png" alt="右键菜单" style="width:min(300px,100%)"><figcaption>右键菜单里的 SLBShieldConnect / SLBShieldRemove</figcaption></figure></div></div>
+<div class="step"><div class="n">4</div><div class="b">确认要处理的工程（默认已选中）→ <b>Run</b>。
+<figure><img src="img/xcode-run.png" alt="运行插件"><figcaption>运行插件前的确认：选中工程，点 Run</figcaption></figure></div></div>
+<div class="step"><div class="n">5</div><div class="b">Xcode 询问是否允许插件修改工程文件（说明里写着会做什么）→ <b>Allow Command to Change Files</b>。勾上「Don't ask again」以后就不再问。
+<figure><img src="img/xcode-allow.png" alt="允许修改" style="width:min(643px,100%)"><figcaption>允许插件在工程目录放入 slbshield/ 并修改 Release 编译设置</figcaption></figure></div></div>
+<div class="step"><div class="n">6</div><div class="b">左侧最后一个图标（<b>Report Navigator</b>）→ <b>Plug-in</b> 可以看到接入结果：「✔ 已接入 …（改动 N 个构建配置）」。
+<figure><img src="img/xcode-report.png" alt="接入结果"><figcaption>Report Navigator 里的插件输出</figcaption></figure></div></div>
+<p>接入后工程目录多了 <code>slbshield/</code>（加固引擎、编译器包装、配置、运行时防护库），<code>project.pbxproj</code> 的 Release 配置里加了：C / ObjC 编译器（CC）、Swift 编译器（SWIFT_EXEC）、关闭内置编译驱动、App 目标链接运行时防护库；每处都带 <code>SLBSHIELD = YES</code> 标记。</p>
+
+<h3 id="xcode-build">2. 构建与验证</h3>
+<p>照常 <b>Product → Archive</b>（或 Release 构建）。构建日志（Report Navigator → Build）里能看到：</p>
+<pre>omni-swiftc: 已混淆 Swift 模块（2 个文件，28 个函数：指令替换 6、块分裂 18、虚假控制流 28、间接跳转 0、字符串加密 1）
+SLB-Shield：已生成运行时防护库（iphonesimulator：arm64 / x86_64，构建号 …）</pre>
+<p>实测（iOS 模拟器，Swift + ObjC + C 示例工程）：运行结果与原版逐字一致；原版可执行文件里能直接看到的密钥串、格式串，加固版里找不到；调试器附加时加固版立即退出（原版照常运行）；Debug 构建不加固；移除后 project.pbxproj 与接入前逐字节一致。</p>
+
+<h3 id="xcode-config">3. 设置</h3>
+<p>工程目录 <code>slbshield/config.json</code>（改完下次构建生效；防护策略变了会自动重新生成防护库）：</p>
+<table>
+<tr><th>项</th><th>默认</th><th>说明</th></tr>
+<tr><td><code>enable</code></td><td>true</td><td>临时关掉加固（不用移除）</td></tr>
+<tr><td><code>configurations</code></td><td>["Release"]</td><td>哪些构建配置加固（接入时生效；改了请重新执行 SLBShieldConnect）</td></tr>
+<tr><td><code>nativeObfuscation</code></td><td>all</td><td><b>all</b> 全部混淆（最强，原生代码运行约慢 1～2 倍）/ <b>key</b> 只混淆 keyFunctions / <b>off</b> 不做控制流混淆（字符串加密照常）</td></tr>
+<tr><td><code>keyFunctions</code></td><td>[]</td><td>关键函数：Swift 写 <code>Signer.sign</code> 或 <code>sign</code>，ObjC / C 写函数名，C++ 写 <code>类名::方法</code>，可用 <code>*</code> 通配</td></tr>
+<tr><td><code>strings</code></td><td>true</td><td>字符串加密（ObjC 运行库直接读取的类名、方法名等自动保留）</td></tr>
+<tr><td><code>guard</code></td><td>true</td><td>运行时防护；各检测项的处置在 <code>slbshield/policy.json</code>：<code>{"ios": {"detections": {"debugger": {"action": "exit"}, "jailbreak": {"action": "report"}}}}</code>（ignore / log / report / warn / block / exit）</td></tr>
+</table>
+<p>建议把 <code>slbshield/</code> 提交到代码仓库（<code>lib/</code>、<code>build/</code>、<code>reports/</code> 已在其 .gitignore 里），团队和 CI 拉下代码就带上加固。</p>
+
+<h3 id="xcode-other">4. 移除、CI 与不用插件的方式</h3>
+<ul>
+<li><b>移除</b>：右键工程 → <b>SLBShieldRemove</b>（编译设置精确还原，config.json / policy.json 保留）。</li>
+<li><b>CI</b>：工程接入并提交后，CI 里照常 <code>xcodebuild archive …</code> 即自动加固（构建机需要 Node.js）。也可以在 CI 里用命令行接入：<code>node SLB-Shield-Xcode插件-版本/install.mjs &lt;工程目录&gt;</code>。</li>
+<li><b>不用 Xcode 插件</b>：本地客户端的「iOS Xcode 插件」卡片直接填工程目录 → 接入工程；或命令行 <code>node install.mjs &lt;工程目录&gt;</code>（<code>--remove</code> 移除）。效果完全相同。</li>
+<li><b>已上架的 IPA</b>（无源码）：用客户端 / 命令行的 IPA 加固（注入防护动态库 + 重签名），见<a href="#client-options">一、4</a>。</li>
+</ul>
+</section>
+
 <section id="native">
-<h2>三、原生代码混淆（LLVM 编译器级）</h2>
+<h2>四、原生代码混淆（LLVM 编译器级）</h2>
 <p>工程里的 C/C++ 原生模块，除了源码级的字符串加密 / 平坦化，还会在编译器（LLVM IR）层再做一轮：指令替换（等价的混合布尔-算术表达式）、基本块分裂、虚假控制流、控制流间接化。用的是 DevEco 自带的编译器，产物仍是普通 .so，不违反华为规则。</p>
 <table>
 <tr><th>选项</th><th>效果</th><th>性能</th><th>适合</th></tr>
@@ -248,7 +302,7 @@ pre{max-width:100%}
 </section>
 
 <section id="server">
-<h2>四、服务器部署</h2>
+<h2>五、服务器部署</h2>
 <p>服务器模式 = 加固服务（网页上传 / CI 接口）+ 运行时风控后端 + 管理控制台，一个进程，默认端口 8790。</p>
 <div class="warn">服务器（Linux / Docker）支持：安卓、H5 / 小程序、桌面 Electron、Linux ELF、Windows PE。iOS / macOS 需要 Xcode、鸿蒙需要 DevEco，只能在对应的 Mac / PC 上用客户端、DevEco 插件或命令行加固。</div>
 <h3 id="server-docker">1. Docker 一键部署（推荐）</h3>
@@ -321,7 +375,7 @@ curl -s -H "Authorization: Bearer $TOKEN" -o app-shield.apk https://shield.examp
 </section>
 
 <section id="report">
-<h2>五、看懂加固报告</h2>
+<h2>六、看懂加固报告</h2>
 <table>
 <tr><th>标记</th><th>含义</th><th>怎么处理</th></tr>
 <tr><td>✔ 绿色</td><td>已完成 / 复检通过</td><td>无需处理</td></tr>
@@ -332,7 +386,7 @@ curl -s -H "Authorization: Bearer $TOKEN" -o app-shield.apk https://shield.examp
 </section>
 
 <section id="restack">
-<h2>六、崩溃堆栈还原</h2>
+<h2>七、崩溃堆栈还原</h2>
 <p>加固后函数名与行号被混淆，用户发来的崩溃堆栈需要还原：</p>
 <pre># 客户端 / 命令行（构建号见报告或日志里的 build=…）
 node shield.mjs restack 20261216-xxxxxxxx 崩溃堆栈.txt
@@ -342,9 +396,11 @@ node slbshield/restack.mjs 20261216-xxxxxxxx 崩溃堆栈.txt</pre>
 </section>
 
 <section id="faq">
-<h2>七、常见问题</h2>
+<h2>八、常见问题</h2>
 <h3>DevEco「插件」列表里看不到 SLB-Shield？</h3>
 <p>装的是独立的「构建插件包」（装在每个工程里）就不会出现在列表；请按<a href="#deveco-install">二、1</a> 用「从磁盘安装插件」装 IDE 插件 zip，并重启 DevEco。</p>
+<h3>Xcode 右键菜单里没有 SLBShield？</h3>
+<p>确认已按<a href="#xcode-install">三、1</a> 用 Add Local… 添加了插件目录（项目导航栏底部 Package Dependencies 里能看到）；右键的是最上面的工程而不是某个文件夹；Xcode 14 以下不支持包插件。</p>
 <h3>构建出来的包没有加固？</h3>
 <ul><li>确认构建模式是 release（debug 默认不加固，日志会提示「本次为 debug 构建，不加固」）。</li>
 <li>确认设置页「构建时自动加固」是勾选的、工程已接入（SLB-Shield 菜单里「移除」可点即已接入）。</li>
@@ -360,7 +416,7 @@ node slbshield/restack.mjs 20261216-xxxxxxxx 崩溃堆栈.txt</pre>
 </section>
 
 <section id="cli">
-<h2>八、命令行速查</h2>
+<h2>九、命令行速查</h2>
 <pre>node shield.mjs doctor                                       # 检查各方向工具
 node shield.mjs                                              # 菜单：选方向 → 拖入路径
 node shield.mjs harden app.apk --ks 证书.jks --ks-pass 口令 --ks-alias 别名

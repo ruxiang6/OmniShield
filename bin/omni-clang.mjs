@@ -47,10 +47,14 @@ try {
     process.exit(1)
   }
   // 2. 改写
-  const passes = new Set((omni.obf || process.env.OMNI_OBF || 'sub,split,bcf,ind').split(',').map((x) => x.trim()).filter(Boolean))
+  const passes = new Set((omni.obf || process.env.OMNI_OBF || 'sub,split,bcf,ind,str').split(',').map((x) => x.trim()).filter(Boolean))
   const include = (omni.funcs || process.env.OMNI_OBF_FUNCS || '').split(',').map((x) => x.trim()).filter(Boolean)
   const r = obfuscateIR(readFileSync(ll, 'utf8'), { passes, include, ratio: +(omni.ratio || process.env.OMNI_OBF_RATIO || 0.6) })
-  writeFileSync(ll, r.ir)
+  // ObjC ARC 的「保持存活」标记调用（llvm.objc.clang.arc.use / noop.use）本应由优化流水线里的 ObjCARCContract 删除；
+  // 代码生成阶段关闭了 IR 优化（否则混淆会被还原），这里直接去掉（运行时本就不做任何事）
+  writeFileSync(ll, r.ir.replace(/^\s*(?:(?:tail|notail|musttail)\s+)?call void \(\.\.\.\) @llvm\.objc\.clang\.arc\.(?:noop\.)?use\([^\n]*\n/gm, ''))
+  // 目标三元组取自 IR 并显式传给代码生成（Xcode 把 -target 放在响应文件里；不传时 clang 会按本机默认平台改写模块三元组，生成 macOS 目标文件）
+  const triple = (/^target triple = "([^"]+)"/m.exec(r.ir) || [])[1]
   if (process.env.OMNI_OBF_VERBOSE) process.stderr.write(`omni-clang: ${srcs[0]} ${JSON.stringify(r.stats)}\n`)
   if (omni.stats) appendFileSync(omni.stats, JSON.stringify({ src: srcs[0], ...r.stats }) + '\n')
   // 3. 只做代码生成（不再跑 IR 优化，否则会把混淆还原）；有间接跳转时关掉尾合并 / 尾复制（被取地址的块经尾复制后地址会算错），并关掉 arm64 -O0 默认的 GlobalISel（间接跳转目标块里的 PHI 实测会残留到机器码阶段导致后端崩溃）
@@ -67,7 +71,7 @@ try {
   const cg = omni.codegen || process.env.OMNI_OBF_CODEGEN || (passes.has('ind') ? '-O0' : null)
   if (cg) for (let i = keep.length - 1; i >= 0; i--) if (/^-O/.test(keep[i])) keep.splice(i, 1)
   if (cg) keep.push(cg)
-  st = run([...keep.filter((a) => !/^-M/.test(a)), '-Wno-override-module', '-Xclang', '-disable-llvm-passes', ...(passes.has('ind') ? ['-mllvm', '-global-isel=false', '-mllvm', '-enable-tail-merge=false', '-mllvm', '-disable-tail-duplicate', '-mllvm', '-disable-early-taildup', '-mllvm', '-tail-dup-placement=false'] : []), '-c', ll, '-o', out])
+  st = run([...keep.filter((a) => !/^-M/.test(a)), ...(triple ? ['-target', triple] : []), '-Wno-override-module', '-Xclang', '-disable-llvm-passes', ...(passes.has('ind') ? ['-mllvm', '-global-isel=false', '-mllvm', '-enable-tail-merge=false', '-mllvm', '-disable-tail-duplicate', '-mllvm', '-disable-early-taildup', '-mllvm', '-tail-dup-placement=false'] : []), '-c', ll, '-o', out])
   process.exit(st)
 } finally {
   rmSync(T, { recursive: true, force: true })

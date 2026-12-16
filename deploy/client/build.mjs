@@ -25,7 +25,7 @@ function builderCli() {
   throw new Error('找不到 electron-builder：在引擎目录执行 npm install -D electron-builder')
 }
 // 引擎里随客户端发布的内容（测试、构建记录、报告、证书、文档、部署脚本以外）
-const ENGINE = ['shield.mjs', 'policy.json', 'package.json', 'core', 'platforms', 'server', 'vendor', 'lib', 'bin', 'hvigor-plugin', 'deploy/client/main.cjs', 'LICENSE'] // bin：LLVM 编译器级混淆（omni-clang）
+const ENGINE = ['shield.mjs', 'policy.json', 'package.json', 'core', 'platforms', 'server', 'vendor', 'lib', 'bin', 'hvigor-plugin', 'xcode-plugin', 'deploy/client/main.cjs', 'LICENSE'] // bin：LLVM 编译器级混淆（omni-clang）
 const T = {
   'mac-arm64': { os: 'darwin', cpu: 'arm64', builder: ['--mac', 'dmg', '--arm64'] },
   'mac-x64': { os: 'darwin', cpu: 'x64', builder: ['--mac', 'dmg', '--x64'] },

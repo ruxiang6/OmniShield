@@ -132,6 +132,16 @@ a{color:var(--acc)}
     <div id="plugMsg" class="mut" style="font-size:13px"></div>
   </div>
 
+  <div class="card" id="xcode">
+    <div class="row" style="margin:0"><b>iOS Xcode 插件</b><span class="mut" style="font-size:12px">在 Xcode 里照常 Product → Archive（Release），得到的就是加固版：Swift / ObjC / C 编译器级混淆 + 字符串加密 + 运行时防护（Debug 不受影响）</span></div>
+    <div class="row"><button class="primary" id="xcDl">下载 Xcode 插件</button><span class="mut" style="font-size:12px">解压 → Xcode「File → Add Package Dependencies… → Add Local…」选解压出的目录 → 项目导航栏右键工程 →「SLBShieldConnect」；<a href="/guide/#xcode" target="_blank">图文步骤</a></span></div>
+    <div class="row hide" id="xcLocal">
+      <input id="xcDir" placeholder="或直接填 Xcode 工程目录（含 .xcodeproj），例如 /Users/me/MyBankiOS" style="flex:1;min-width:260px">
+      <button class="ghost" id="xcIn">接入工程</button><button class="ghost" id="xcOut">移除</button>
+    </div>
+    <div id="xcMsg" class="mut" style="font-size:13px"></div>
+  </div>
+
   <div class="card">
     <div class="row" style="margin:0"><b>最近任务</b><span style="flex:1"></span><button class="ghost" id="refresh" style="padding:4px 12px">刷新</button></div>
     <div id="hist" class="mut">—</div>
@@ -347,6 +357,32 @@ async function ideDownload() {
   } catch (e) { $('#plugMsg').innerHTML = `<span class="err">${esc(e.message)}</span>` }
 }
 $('#ideDl').onclick = ideDownload
+async function xcDownload() {
+  $('#xcMsg').textContent = '正在准备 Xcode 插件包…'
+  try {
+    const r = await fetch('/api/admin/xcode-plugin', { headers: H() })
+    if (r.status === 401) { $('#auth').classList.remove('hide'); throw new Error('需要管理员令牌') }
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `下载失败（${r.status}）`)
+    const name = decodeURIComponent((/filename\*=UTF-8''([^;]+)/.exec(r.headers.get('content-disposition') || '') || [])[1] || 'SLB-Shield-Xcode插件.zip')
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(await r.blob())
+    a.download = name
+    a.click()
+    $('#xcMsg').innerHTML = `<span class="ok">已下载 ${esc(name)}</span>：解压 → Xcode「File → Add Package Dependencies… → Add Local…」选解压出的目录 → 右键工程 →「SLBShieldConnect」→ 允许修改文件`
+  } catch (e) { $('#xcMsg').innerHTML = `<span class="err">${esc(e.message)}</span>` }
+}
+async function xcInstall(remove) {
+  const dir = $('#xcDir').value.trim().replace(/^['"]|['"]$/g, '')
+  if (!dir) { $('#xcMsg').innerHTML = '<span class="err">请填写 Xcode 工程目录</span>'; return }
+  $('#xcMsg').textContent = remove ? '正在移除…' : '正在接入（复制引擎、生成运行时防护库）…'
+  try {
+    const r = await api('/api/admin/xcode-plugin/install', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ dir, remove }) })
+    $('#xcMsg').innerHTML = r.ok ? `<span class="ok">${esc(r.msg)}</span>` : `<span class="err">${esc(r.error)}</span>`
+  } catch (e) { $('#xcMsg').innerHTML = `<span class="err">${esc(e.message)}</span>` }
+}
+$('#xcDl').onclick = xcDownload
+$('#xcIn').onclick = () => xcInstall(false)
+$('#xcOut').onclick = () => xcInstall(true)
 try { if (!localStorage.getItem('shield-guided')) $('#welcome').classList.remove('hide') } catch {}
 $('#welcomeOff').onclick = () => { $('#welcome').classList.add('hide'); try { localStorage.setItem('shield-guided', '1') } catch {} }
 $('#plugDl').onclick = plugDownload
@@ -354,7 +390,7 @@ $('#plugIn').onclick = () => plugInstall(false)
 $('#plugOut').onclick = () => plugInstall(true)
 $('#refresh').onclick = hist
 $('#login').onclick = () => { token = $('#tok').value.trim(); try { sessionStorage.setItem('shield-token', token) } catch {} $('#auth').classList.add('hide'); hist(); loadDirs() }
-fetch('/api/mode').then((r) => r.json()).then((m) => { local = m.local; $('#mode').textContent = m.local ? '本机' : '服务器'; if (m.local) $('#plugLocal').classList.remove('hide'); if (!token && !m.local) $('#auth').classList.remove('hide'); hist(); loadDirs() })
+fetch('/api/mode').then((r) => r.json()).then((m) => { local = m.local; $('#mode').textContent = m.local ? '本机' : '服务器'; if (m.local) { $('#plugLocal').classList.remove('hide'); $('#xcLocal').classList.remove('hide') } if (!token && !m.local) $('#auth').classList.remove('hide'); hist(); loadDirs() })
 </script>
 </body>
 </html>
