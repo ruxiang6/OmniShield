@@ -37,6 +37,7 @@ if (process.env.OMNI_OBF_OFF || !srcs.length || (!XCODE && args.some((a) => NOCO
   if (!process.env.OMNI_OBF_OFF && (args.includes('-output-file-map') || args.includes('-frontend'))) process.stderr.write('omni-swiftc: 非整模块（Debug 增量）编译调用，原样透传、不混淆\n')
   process.exit(sh(swiftc, rawArgs))
 }
+await (await import(join(HERE, '..', 'core', 'compile-gate.mjs'))).compileGate('omni-swiftc', args)
 const oi = args.indexOf('-o')
 const compileOnly = args.includes('-c') || args.includes('-emit-object')
 const lib = args.includes('-emit-library')

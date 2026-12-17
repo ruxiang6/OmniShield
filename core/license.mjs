@@ -1,8 +1,10 @@
 // 商业授权（商业版）：授权文件 = SLBL1.<内容 base64url>.<Ed25519 签名 base64url>，签名私钥只在厂商手里（scripts/license-issue.mjs），
 // 引擎只内置公钥——授权内容无法伪造或篡改。
 //   内容：{ v, id, customer, issued, expires, machines: [机器码…]（空 = 不绑机器）, platforms: ['android', 'ios', 'harmony', 'web', 'desktop'] 或 ['*'],
-//          server: 是否允许服务器部署, maxApps: 可加固的不同应用数（0 = 不限） }
-//   校验时机：每次加固（platforms/index.mjs hardenInput，所有入口——命令行、客户端、服务器任务、IDE / 构建插件——都经过这里）与服务器启动。
+//          server: 是否允许服务器部署, maxApps: 可加固的不同应用数（0 = 不限）, apps: [应用标识…]（可空；包名 / Bundle ID，支持 * 通配，
+//          有值时只允许加固这些应用——CI 授权用：流水线机器每次是新的，本地计数无法累计，改为签进授权的应用白名单） }
+//   校验时机：每次加固（platforms/index.mjs hardenInput，所有入口——命令行、客户端、服务器任务、IDE / 构建插件——都经过这里）、
+//             编译器级混淆（bin/omni-clang、omni-swiftc，Xcode 插件 / NDK / CMake 直接调用，checkLicense 只读不记账）与服务器启动。
 //   本地状态（~/.slb-shield/license-state.json，带 HMAC）：最近一次使用时间（系统时间被回拨超过 1 天即拒绝）、已加固的应用（应用数上限）。
 //   说明：本地状态文件被删除后应用计数会重置（离线授权的固有限制；服务器部署按服务器统计）。代码本身的防篡改见交付保护（编译 + 混淆 + 完整性）。
 import { createHash, createHmac, createPublicKey, verify } from 'crypto'
@@ -106,6 +108,26 @@ export function licenseStatus(now = Date.now()) {
   return { ok: true, machine, from: f.from, lic, daysLeft, apps: Object.keys(st.apps || {}).length }
 }
 
+/** 应用标识是否在授权的应用白名单里（白名单为空 = 不限）；* 通配，不区分大小写 */
+export function appAllowed(lic, appId) {
+  const pats = (lic && lic.apps) || []
+  if (!pats.length) return true
+  const id = String(appId || '').toLowerCase()
+  return pats.some((p) => new RegExp(`^${String(p).toLowerCase().replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')}$`).test(id))
+}
+
+/**
+ * 只读检查（不记账、不写状态文件，可并发调用）：编译器级混淆每个编译单元调用一次。返回 { ok, reason }
+ */
+export function checkLicense({ platform, server } = {}, now = Date.now()) {
+  const s = licenseStatus(now)
+  if (!s.ok) return { ok: false, reason: `商业授权：${s.reason}` }
+  const plats = s.lic.platforms || []
+  if (platform && !plats.includes('*') && !plats.includes(platform)) return { ok: false, reason: `商业授权：本授权不含「${PLAT_ZH[platform] || platform}」加固（已授权：${plats.map((x) => PLAT_ZH[x] || x).join('、') || '无'}）` }
+  if (server && s.lic.server !== true) return { ok: false, reason: '商业授权：本授权不含服务器部署' }
+  return { ok: true, lic: s.lic, daysLeft: s.daysLeft }
+}
+
 /**
  * 加固前检查并记账：platform = 本次加固方向；appId = 应用标识（包名 / Bundle ID，可空）；server = 服务器启动检查
  * 不通过抛错（带原因）；临近到期返回提醒文字
@@ -119,6 +141,7 @@ export function requireLicense({ platform, appId, server } = {}, now = Date.now(
   if (server && lic.server !== true) throw new Error('商业授权：本授权不含服务器部署')
   const st = readState(lic, s.machine)
   const apps = st.apps || {}
+  if (appId && !appAllowed(lic, appId)) throw new Error(`商业授权：本授权只允许加固 ${lic.apps.join('、')}，${appId} 不在其中`)
   if (appId) {
     const k = createHash('sha256').update(String(appId)).digest('hex').slice(0, 16)
     if (!apps[k] && lic.maxApps > 0 && Object.keys(apps).length >= lic.maxApps) throw new Error(`商业授权：已达到授权的应用数上限（${lic.maxApps} 个），新应用 ${appId} 不能加固`)

@@ -9,6 +9,7 @@ services:
     environment:
       # 管理员令牌（不设则首次启动自动生成，写在 /data/config.json，并打印在日志里）
       SHIELD_ADMIN_TOKEN: ${SHIELD_ADMIN_TOKEN:-}
+      SHIELD_CI_TOKEN: ${SHIELD_CI_TOKEN:-}
       # 授权公钥 PEM（校验客户端授权码，可选），也可放 /data/license-public.pem
       SHIELD_LICENSE_PUBKEY: ${SHIELD_LICENSE_PUBKEY:-}
       # 签名私钥 PEM（桌面 Electron 加固的签名清单需要；只做其他方向可不设）

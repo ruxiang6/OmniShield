@@ -89,6 +89,11 @@ pre{max-width:100%}
   <a href="#restack">八、崩溃堆栈还原</a>
   <a href="#faq">九、常见问题</a>
   <a href="#cli">十、命令行速查</a>
+  <a href="#ci">十一、CI 流水线接入</a>
+  <a class="l2" href="#ci-mode">选哪种模式</a>
+  <a class="l2" href="#ci-server">服务器模式</a>
+  <a class="l2" href="#ci-local">本地模式</a>
+  <a class="l2" href="#ci-license">CI 授权</a>
 </nav>
 <main>
 
@@ -429,20 +434,7 @@ server { listen 80; server_name shield.example.com; return 301 https://$host$req
 </table>
 <figure><img src="img/console.png" alt="控制台"><figcaption>控制台（输入管理员令牌后显示数据）</figcaption></figure>
 <h3 id="server-ci">5. 接入 CI</h3>
-<pre># 上传 → 轮询 → 下载（Authorization: Bearer 管理员令牌）
-ID=$(curl -s -H "Authorization: Bearer $TOKEN" -H 'content-type: application/octet-stream' \
-  --data-binary @app-release.apk "https://shield.example.com/api/admin/jobs/auto?name=app.apk&amp;target=android&amp;preset=standard" | jq -r .id)
-until [ "$(curl -s -H "Authorization: Bearer $TOKEN" https://shield.example.com/api/admin/jobs/$ID | jq -r .state)" != running ]; do sleep 5; done
-curl -s -H "Authorization: Bearer $TOKEN" -o app-shield.apk https://shield.example.com/api/admin/jobs/$ID/result</pre>
-<table>
-<tr><th>参数</th><th>说明</th></tr>
-<tr><td><code>name</code></td><td>文件名（决定识别方式：.apk / .aab / .ipa / .zip 工程…）</td></tr>
-<tr><td><code>target</code></td><td>限定方向：android / ios / harmony / web / desktop（可逗号多选）</td></tr>
-<tr><td><code>preset</code></td><td>standard（标准）/ strict（金融严格）</td></tr>
-<tr><td><code>nativeObf</code>、<code>keyFuncs</code></td><td>原生代码混淆：all / key / off；key 时用 keyFuncs 列出函数</td></tr>
-<tr><td><code>channels</code></td><td>安卓多渠道（逗号分隔），结果为 zip</td></tr>
-<tr><td><code>vmp</code></td><td>安卓代码虚拟化的类 / 方法</td></tr>
-</table>
+<p>GitHub Actions / GitLab CI / Jenkins 构建后自动加固，详细步骤见下面的「<a href="#ci">十一、CI 流水线接入</a>」。流水线用最小权限的 <b>CI 令牌</b>，不要用管理员令牌。</p>
 <p>鸿蒙工程的 CI：工程接入构建插件后，CI 里直接 <code>hvigorw assembleApp -p buildMode=release</code> 即得加固版。</p>
 <h3 id="server-risk">6. 运行时风控后端</h3>
 <ol>
@@ -519,6 +511,64 @@ CC=…/bin/omni-clang CXX=…/bin/omni-clang++ make             # 任意 C/C++ �
 <p>通用参数：<code>--policy 策略.json</code>（与默认策略深合并）、<code>--out 输出路径</code>、<code>--target 方向</code>。</p>
 </section>
 
+
+<section id="ci">
+<h2>十一、CI 流水线接入（GitHub Actions / GitLab CI / Jenkins）</h2>
+<p>构建出安装包后自动加固，加固包与加固报告作为流水线产物归档。模板在引擎目录的 <code>ci/</code>：<code>github-actions/</code>、<code>gitlab/.gitlab-ci.yml</code>、<code>jenkins/Jenkinsfile</code>，以及 CI 客户端 <code>shield-ci.mjs</code>（单文件、零依赖，Node 18+）。完整说明见 <code>docs/CI接入.md</code>。</p>
+
+<h3 id="ci-mode">1. 选哪种模式</h3>
+<table>
+<tr><th></th><th>服务器模式（推荐）</th><th>本地模式</th></tr>
+<tr><td>加固在哪里做</td><td>本加固服务器</td><td>流水线机器上，由构建插件或加固引擎完成</td></tr>
+<tr><td>授权</td><td>在服务器上（须含服务器部署）</td><td>流水线密钥 <code>SHIELD_LICENSE</code>（CI 授权）</td></tr>
+<tr><td>流水线密钥</td><td><code>SHIELD_TOKEN</code>（CI 令牌）</td><td><code>SHIELD_LICENSE</code></td></tr>
+<tr><td>签名</td><td>服务器用流水线上传的证书重签名，任务结束即删除证书</td><td>沿用工程自己的签名配置</td></tr>
+</table>
+<div class="tip">iOS 推荐本地模式（Xcode 插件 + macOS runner）；服务器模式重签名 iOS 需要服务器跑在 Mac 上。接入了构建插件的工程 release 构建本身就会加固：这类工程要用本地模式，或者先在 <code>slbshield/config.json</code> 里把 <code>enable</code> 设为 false。</div>
+
+<h3 id="ci-server">2. 服务器模式</h3>
+<div class="step"><div class="n">1</div><div class="b">管理员在工具页 <b>「CI 流水线接入」</b> 卡片新建 CI 令牌（每条流水线一个，用项目或流水线名命名）。令牌只显示一次，复制后填进流水线密钥。
+<figure><img src="img/tool-ci.png" alt="CI 令牌"><figcaption>CI 令牌只能提交与下载自己的加固任务，不能改策略、看设备数据；点「吊销」立即失效</figcaption></figure></div></div>
+<div class="step"><div class="n">2</div><div class="b">在流水线里配置变量 <code>SHIELD_SERVER</code>（服务器地址）与密钥 <code>SHIELD_TOKEN</code>（CI 令牌）。安卓再配 <code>ANDROID_KEYSTORE_BASE64</code> / <code>ANDROID_KS_PASS</code> / <code>ANDROID_KS_ALIAS</code>，鸿蒙再配 <code>HARMONY_P12_BASE64</code> 等签名材料。</div></div>
+<div class="step"><div class="n">3</div><div class="b">把对应 CI 的模板复制进业务仓库，删掉用不到的方向，按工程改开头的构建命令与产物路径：
+<ul>
+<li>GitHub Actions：<code>.github/workflows/slb-shield-server.yml</code></li>
+<li>GitLab：<code>.gitlab-ci.yml</code></li>
+<li>Jenkins：<code>Jenkinsfile</code>，用 Pipeline script from SCM</li>
+</ul></div></div>
+<p>模板里做的事：</p>
+<pre>curl -fsSL -H "Authorization: Bearer $SHIELD_TOKEN" "$SHIELD_SERVER/api/admin/ci-client" -o shield-ci.mjs
+node shield-ci.mjs status        # 连通、令牌、服务器授权
+SHIELD_KS_PASS=*** node shield-ci.mjs harden app/build/outputs/apk/release/app-release*.apk \
+  --target android --ks release.jks --ks-alias release --channels huawei,xiaomi --out shield-out/android/</pre>
+<p><code>shield-ci harden</code> 依次完成：</p>
+<ol>
+<li>上传签名证书（只用于本任务）和安装包（目录会先打成 zip）；</li>
+<li>实时输出加固日志；</li>
+<li>下载加固包与报告（<code>.report.json / .html</code>），并打印报告里的警告和错误。</li>
+</ol>
+<p>退出码：0 成功；1 加固失败；2 参数、连接或令牌问题；3 超时。口令只从环境变量读取（<code>SHIELD_KS_PASS</code>、<code>SHIELD_KEY_PASS</code>、<code>SHIELD_P12_PASS</code>），通过请求头传给服务器，不进访问日志。</p>
+
+<h3 id="ci-local">3. 本地模式</h3>
+<div class="step"><div class="n">1</div><div class="b">开发者在 IDE 里把工程接入构建插件（Android Studio / DevEco / Xcode 插件「一键接入」），<b>把 <code>slbshield/</code> 随工程提交</b>。iOS 的 <code>slbshield/lib/</code> 运行时防护库也要提交；缺失时在 xcodebuild 前执行 <code>node slbshield/run.mjs --prepare</code>。</div></div>
+<div class="step"><div class="n">2</div><div class="b">流水线密钥 <code>SHIELD_LICENSE</code> 填 CI 授权内容，即 .slb 文件里以 <code>SLBL1.</code> 开头的那一行。安卓工程的 release 签名配置从环境变量读证书，写法见 <code>docs/CI接入.md</code>「安卓签名」。</div></div>
+<div class="step"><div class="n">3</div><div class="b">各方向在流水线里照常构建，构建时自动加固：
+<ul>
+<li>安卓：<code>./gradlew assembleRelease</code></li>
+<li>鸿蒙：<code>hvigorw assembleApp … -p buildMode=release</code></li>
+<li>iOS：<code>xcodebuild … archive</code></li>
+<li>H5 / 桌面：先 <code>node shield-ci.mjs engine --out slbshield-engine</code> 下载引擎，然后 <code>npm install --omit=dev</code>，再 <code>node slbshield-engine/shield.mjs harden …</code></li>
+</ul></div></div>
+
+<h3 id="ci-license">4. CI 授权</h3>
+<p>流水线机器通常每次都是新机器，所以本地模式用 <b>CI 授权</b>：</p>
+<ul>
+<li>不绑定机器；</li>
+<li>必须写应用白名单（包名 / Bundle ID / 鸿蒙 bundleName / 小程序 appid / H5 的 package.json name，支持 <code>*</code> 通配）；</li>
+<li>期限建议较短，到期续签。</li>
+</ul>
+<p>授权不对时（没有授权、过期、不含该方向、应用不在白名单里），构建会失败并写明原因，不会悄悄产出未加固的包。编译器级混淆（Xcode 插件、NDK / CMake 的 omni-clang）同样校验授权。</p>
+</section>
 </main>
 </div>
 <script>

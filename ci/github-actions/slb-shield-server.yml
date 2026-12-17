@@ -1,0 +1,124 @@
+# SLB-Shield 加固 · GitHub Actions · 服务器模式
+# 构建 → 上传到加固服务器加固 → 取回加固包与报告 → 归档。授权在加固服务器上，流水线只需要 CI 令牌。
+#
+# 用法：复制到业务仓库 .github/workflows/slb-shield-server.yml，删掉用不到的方向（job），按下面配置：
+#   Settings → Secrets and variables → Actions
+#     Variables：SHIELD_SERVER            加固服务器地址，如 https://shield.example.com
+#     Secrets：  SHIELD_TOKEN             CI 令牌（加固服务器管理页「CI 令牌」里新建）
+#                ANDROID_KEYSTORE_BASE64  安卓 release 签名证书（base64 -i release.jks）
+#                ANDROID_KS_PASS / ANDROID_KEY_PASS（可空，默认同 KS_PASS）/ ANDROID_KS_ALIAS
+#                HARMONY_P12_BASE64 / HARMONY_CER_BASE64 / HARMONY_P7B_BASE64 / HARMONY_P12_PASS / HARMONY_KEY_PASS / HARMONY_KEY_ALIAS
+#   下面 env 里的构建命令、产物路径按工程实际情况改。
+# 加固失败（含授权问题）时 shield-ci 退出码非 0，流水线失败；日志里有原因。
+name: slb-shield-server
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+env:
+  SHIELD_SERVER: ${{ vars.SHIELD_SERVER }}
+  SHIELD_TOKEN: ${{ secrets.SHIELD_TOKEN }}
+  # 安卓
+  ANDROID_PROJECT: .
+  ANDROID_BUILD_CMD: ./gradlew assembleRelease --no-daemon
+  ANDROID_APK: app/build/outputs/apk/release/app-release*.apk   # 签名包 app-release.apk / 未签名包 app-release-unsigned.apk
+  ANDROID_CHANNELS: ''            # 多渠道，如 huawei,xiaomi；空 = 不分渠道
+  # H5
+  WEB_PROJECT: .
+  WEB_BUILD_CMD: npm ci && npm run build
+  WEB_DIST: dist
+  # 鸿蒙（需要装了 Command Line Tools for HarmonyOS 的自托管 runner）
+  HARMONY_PROJECT: .
+  HARMONY_BUILD_CMD: hvigorw assembleHap --mode module -p product=default -p buildMode=release --no-daemon
+  HARMONY_HAP: entry/build/default/outputs/default/entry-default-signed.hap
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: actions/setup-node@v4
+        with: { node-version: '20' }
+      - name: 构建 release APK
+        working-directory: ${{ env.ANDROID_PROJECT }}
+        run: ${{ env.ANDROID_BUILD_CMD }}
+      - name: 取 CI 客户端、检查加固服务器
+        run: |
+          curl -fsSL -H "Authorization: Bearer $SHIELD_TOKEN" "$SHIELD_SERVER/api/admin/ci-client" -o "$RUNNER_TEMP/shield-ci.mjs"
+          node "$RUNNER_TEMP/shield-ci.mjs" status
+      - name: 加固（服务器用流水线的 release 证书重新签名）
+        working-directory: ${{ env.ANDROID_PROJECT }}
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          SHIELD_KS_PASS: ${{ secrets.ANDROID_KS_PASS }}
+          SHIELD_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+          KS_ALIAS: ${{ secrets.ANDROID_KS_ALIAS }}
+        run: |
+          echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          node "$RUNNER_TEMP/shield-ci.mjs" harden "$ANDROID_APK" --target android \
+            --ks "$RUNNER_TEMP/release.jks" --ks-alias "$KS_ALIAS" \
+            ${ANDROID_CHANNELS:+--channels "$ANDROID_CHANNELS"} \
+            --out "$GITHUB_WORKSPACE/shield-out/android/"
+          rm -f "$RUNNER_TEMP/release.jks"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-shield
+          path: shield-out/android/
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '20' }
+      - name: 构建 H5
+        working-directory: ${{ env.WEB_PROJECT }}
+        run: ${{ env.WEB_BUILD_CMD }}
+      - name: 加固
+        working-directory: ${{ env.WEB_PROJECT }}
+        run: |
+          curl -fsSL -H "Authorization: Bearer $SHIELD_TOKEN" "$SHIELD_SERVER/api/admin/ci-client" -o "$RUNNER_TEMP/shield-ci.mjs"
+          node "$RUNNER_TEMP/shield-ci.mjs" harden "$WEB_DIST" --target web --out "$GITHUB_WORKSPACE/shield-out/web/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-shield
+          path: shield-out/web/
+
+  harmony:
+    # 鸿蒙构建需要 Command Line Tools for HarmonyOS（hvigorw、ohpm、SDK），GitHub 托管 runner 没有：用打了 harmony 标签的自托管 runner
+    runs-on: [self-hosted, harmony]
+    steps:
+      - uses: actions/checkout@v4
+      - name: 构建 HAP
+        working-directory: ${{ env.HARMONY_PROJECT }}
+        run: |
+          ohpm install --all
+          ${{ env.HARMONY_BUILD_CMD }}
+      - name: 加固（服务器用流水线的发布证书重新签名）
+        working-directory: ${{ env.HARMONY_PROJECT }}
+        env:
+          P12_B64: ${{ secrets.HARMONY_P12_BASE64 }}
+          CER_B64: ${{ secrets.HARMONY_CER_BASE64 }}
+          P7B_B64: ${{ secrets.HARMONY_P7B_BASE64 }}
+          SHIELD_P12_PASS: ${{ secrets.HARMONY_P12_PASS }}
+          SHIELD_KEY_PASS: ${{ secrets.HARMONY_KEY_PASS }}
+          KEY_ALIAS: ${{ secrets.HARMONY_KEY_ALIAS }}
+        run: |
+          curl -fsSL -H "Authorization: Bearer $SHIELD_TOKEN" "$SHIELD_SERVER/api/admin/ci-client" -o "$RUNNER_TEMP/shield-ci.mjs"
+          echo "$P12_B64" | base64 -d > "$RUNNER_TEMP/release.p12"
+          echo "$CER_B64" | base64 -d > "$RUNNER_TEMP/release.cer"
+          echo "$P7B_B64" | base64 -d > "$RUNNER_TEMP/release.p7b"
+          node "$RUNNER_TEMP/shield-ci.mjs" harden "$HARMONY_HAP" --target harmony \
+            --p12 "$RUNNER_TEMP/release.p12" --cert "$RUNNER_TEMP/release.cer" --profile "$RUNNER_TEMP/release.p7b" --key-alias "$KEY_ALIAS" \
+            --out "$GITHUB_WORKSPACE/shield-out/harmony/"
+          rm -f "$RUNNER_TEMP"/release.*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: harmony-shield
+          path: shield-out/harmony/
+
+  # iOS：服务器模式需要加固服务器跑在 Mac 上（重签名要 Xcode）；Linux / Docker 部署的服务器请改用本地模式（slb-shield-local.yml 的 ios 任务）

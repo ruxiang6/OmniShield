@@ -38,11 +38,13 @@ docker compose -f deploy/server/docker-compose.yml logs | grep 管理员令牌  
 CI 示例：
 
 ```bash
-ID=$(curl -s -H "Authorization: Bearer $TOKEN" -H 'content-type: application/octet-stream' \
-  --data-binary @app-release.apk "https://shield.example.com/api/admin/jobs/auto?name=app.apk&target=android" | jq -r .id)
-until [ "$(curl -s -H "Authorization: Bearer $TOKEN" https://shield.example.com/api/admin/jobs/$ID | jq -r .state)" != running ]; do sleep 5; done
-curl -s -H "Authorization: Bearer $TOKEN" -o app-shield.apk https://shield.example.com/api/admin/jobs/$ID/result
+# CI 令牌：工具页「CI 流水线接入」新建（最小权限），或 POST /api/admin/ci-tokens {"name":"…"}（管理员令牌）
+curl -fsSL -H "Authorization: Bearer $SHIELD_TOKEN" "$SHIELD_SERVER/api/admin/ci-client" -o shield-ci.mjs
+node shield-ci.mjs status
+SHIELD_KS_PASS=*** node shield-ci.mjs harden app-release.apk --target android --ks release.jks --ks-alias release --out shield-out/
 ```
+
+GitHub Actions / GitLab CI / Jenkins 模板见 `ci/`，完整步骤见 `docs/CI接入.md`。
 
 ## 4. 环境变量
 
@@ -50,6 +52,7 @@ curl -s -H "Authorization: Bearer $TOKEN" -o app-shield.apk https://shield.examp
 |---|---|
 | `PORT` / `SHIELD_HOST` | 监听端口 / 地址（默认 8790 / 0.0.0.0） |
 | `SHIELD_ADMIN_TOKEN` | 管理员令牌（不设则自动生成） |
+| `SHIELD_CI_TOKEN` | 可选：一个固定的 CI 令牌（最小权限，名称 env）；也可以在工具页「CI 流水线接入」里新建多个 |
 | `SHIELD_DATA`、`SHIELD_BUILDS_DIR`、`SHIELD_REPORTS_DIR`、`SHIELD_CACHE_DIR` | 数据、构建记录、报告、缓存目录 |
 | `ANDROID_HOME`、`JAVA_HOME`、`DEVECO_SDK_HOME` | 外部工具链位置 |
 | `SHIELD_LICENSE_PUBKEY` | 授权公钥（可选） |

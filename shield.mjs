@@ -227,7 +227,7 @@ try {
       const l = st.lic
       const PZ = { android: '安卓', ios: 'iOS', harmony: '鸿蒙', web: 'H5 / 小程序', desktop: '桌面' }
       log.ok(`授权有效：${l.customer}（${l.id}），到期 ${new Date(l.expires).toISOString().slice(0, 10)}（剩 ${st.daysLeft} 天）`)
-      log.info(`加固方向：${(l.platforms || []).includes('*') ? '全部' : (l.platforms || []).map((x) => PZ[x] || x).join('、')}；服务器部署：${l.server ? '含' : '不含'}；应用数：${l.maxApps || '不限'}（已用 ${st.apps}）；机器：${(l.machines || []).length ? `绑定 ${l.machines.length} 台（本机 ${st.machine}）` : '不绑定'}`)
+      log.info(`加固方向：${(l.platforms || []).includes('*') ? '全部' : (l.platforms || []).map((x) => PZ[x] || x).join('、')}；服务器部署：${l.server ? '含' : '不含'}；应用数：${l.maxApps || '不限'}（已用 ${st.apps}）${(l.apps || []).length ? `；只允许应用：${l.apps.join('、')}` : ''}；机器：${(l.machines || []).length ? `绑定 ${l.machines.length} 台（本机 ${st.machine}）` : '不绑定'}`)
       if (st.daysLeft <= 30) log.warn(`授权将于 ${st.daysLeft} 天后到期，请及时续期`)
       break
     }

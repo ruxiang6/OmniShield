@@ -64,12 +64,12 @@ a{color:var(--acc)}
       <a href="/guide/" target="_blank" class="primary" style="text-decoration:none;padding:6px 14px;border-radius:8px;color:#fff;background:var(--acc)">打开使用引导</a>
       <button class="ghost" id="welcomeOff" style="padding:5px 12px">知道了</button></div>
   </div>
-  <div class="card">
+  <div class="card" id="stepDirs">
     <div class="row" style="margin:0"><b>第一步：选择本次加固的方向</b><span class="mut" style="font-size:12px">（可多选；拖进来的文件必须属于所选方向）</span></div>
     <div class="dirs" id="dirs"></div>
     <details><summary>查看架构：公共能力与各方向的实现目录</summary><div id="arch" class="mut" style="font-size:12px;margin-top:6px"></div></details>
   </div>
-  <div class="card">
+  <div class="card" id="stepDrop">
     <div class="row" style="margin:0 0 8px"><b>第二步：拖入安装包或工程</b></div>
     <div id="drop">
       <div class="big">把安装包或工程拖到这里</div>
@@ -176,6 +176,17 @@ a{color:var(--acc)}
       <button class="ghost" id="xcIn">接入工程</button><button class="ghost" id="xcOut">移除</button>
     </div>
     <div id="xcMsg" class="mut" style="font-size:13px"></div>
+  </div>
+
+  <div class="card hide" id="ci">
+    <div class="row" style="margin:0"><b>CI 流水线接入</b><span class="mut" style="font-size:12px">GitHub Actions / GitLab CI / Jenkins 构建后自动上传本服务器加固、取回加固包与报告。流水线用「CI 令牌」（只能提交与下载自己的加固任务，不能改策略、看设备数据）；<a href="/guide/#ci" target="_blank">接入步骤</a></span></div>
+    <div class="row">
+      <input id="ciName" placeholder="令牌名称，如 mobile-bank-gitlab" style="width:240px">
+      <button class="primary" id="ciNew">新建 CI 令牌</button>
+      <button class="ghost" id="ciClient">下载 CI 客户端 shield-ci.mjs</button>
+    </div>
+    <div id="ciMsg" class="mut" style="font-size:13px"></div>
+    <div id="ciList" class="mut" style="font-size:13px"></div>
   </div>
 
   <div class="card">
@@ -497,6 +508,42 @@ $('#licInstall').onclick = async () => {
     licLoad()
   } catch (e) { $('#licMsg').innerHTML = `<span class="err">${esc(e.message)}</span>` }
 }
+// CI 令牌（服务器部署才显示；本机客户端不需要）
+async function ciLoad() {
+  if (local) return
+  try {
+    const r = await fetch('/api/admin/ci-tokens', { headers: H() })
+    if (!r.ok) return
+    $('#ci').classList.remove('hide')
+    const list = await r.json()
+    $('#ciList').innerHTML = list.length
+      ? list.map((t) => `<div class="row" style="margin:4px 0"><code>${esc(t.name)}</code><span>${t.fromEnv ? '（环境变量 SHIELD_CI_TOKEN）' : esc((t.createdAt || '').slice(0, 10))}</span>${t.fromEnv ? '' : `<button class="ghost" data-revoke="${esc(t.name)}" style="padding:2px 10px">吊销</button>`}</div>`).join('')
+      : '还没有 CI 令牌'
+    for (const b of document.querySelectorAll('[data-revoke]')) b.onclick = async () => {
+      if (!confirm(`吊销 CI 令牌「${b.dataset.revoke}」？用它的流水线会立即失败（401）`)) return
+      await fetch('/api/admin/ci-tokens/' + encodeURIComponent(b.dataset.revoke), { method: 'DELETE', headers: H() })
+      ciLoad()
+    }
+  } catch {}
+}
+$('#ciNew').onclick = async () => {
+  const name = $('#ciName').value.trim()
+  if (!name) { $('#ciMsg').innerHTML = '<span class="err">请填令牌名称（按流水线 / 项目起名，便于审计与吊销）</span>'; return }
+  const r = await fetch('/api/admin/ci-tokens', { method: 'POST', headers: { ...H(), 'content-type': 'application/json' }, body: JSON.stringify({ name }) })
+  const j = await r.json()
+  if (!r.ok) { $('#ciMsg').innerHTML = `<span class="err">${esc(j.error || '新建失败')}</span>`; return }
+  $('#ciMsg').innerHTML = `<span class="ok">已新建「${esc(j.name)}」。令牌只显示这一次，请立即填进流水线密钥 SHIELD_TOKEN：</span><br><code style="user-select:all">${esc(j.token)}</code><br>服务器地址 SHIELD_SERVER：<code style="user-select:all">${esc(location.origin)}</code>`
+  $('#ciName').value = ''
+  ciLoad()
+}
+$('#ciClient').onclick = async () => {
+  const r = await fetch('/api/admin/ci-client', { headers: H() })
+  if (!r.ok) { $('#ciMsg').innerHTML = '<span class="err">下载失败</span>'; return }
+  const a = document.createElement('a')
+  a.href = URL.createObjectURL(await r.blob())
+  a.download = 'shield-ci.mjs'
+  a.click()
+}
 licLoad()
 try { if (!localStorage.getItem('shield-guided')) $('#welcome').classList.remove('hide') } catch {}
 $('#welcomeOff').onclick = () => { $('#welcome').classList.add('hide'); try { localStorage.setItem('shield-guided', '1') } catch {} }
@@ -504,8 +551,8 @@ $('#plugDl').onclick = plugDownload
 $('#plugIn').onclick = () => plugInstall(false)
 $('#plugOut').onclick = () => plugInstall(true)
 $('#refresh').onclick = hist
-$('#login').onclick = () => { token = $('#tok').value.trim(); try { sessionStorage.setItem('shield-token', token) } catch {} $('#auth').classList.add('hide'); hist(); loadDirs() }
-fetch('/api/mode').then((r) => r.json()).then((m) => { local = m.local; $('#mode').textContent = m.local ? '本机' : '服务器'; if (m.local) { $('#plugLocal').classList.remove('hide'); $('#xcLocal').classList.remove('hide'); $('#adLocal').classList.remove('hide') } if (!token && !m.local) $('#auth').classList.remove('hide'); hist(); loadDirs() })
+$('#login').onclick = () => { token = $('#tok').value.trim(); try { sessionStorage.setItem('shield-token', token) } catch {} $('#auth').classList.add('hide'); hist(); loadDirs(); ciLoad(); licLoad() }
+fetch('/api/mode').then((r) => r.json()).then((m) => { local = m.local; $('#mode').textContent = m.local ? '本机' : '服务器'; if (m.local) { $('#plugLocal').classList.remove('hide'); $('#xcLocal').classList.remove('hide'); $('#adLocal').classList.remove('hide') } if (!token && !m.local) $('#auth').classList.remove('hide'); hist(); loadDirs(); ciLoad() })
 </script>
 </body>
 </html>

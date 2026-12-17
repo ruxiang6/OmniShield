@@ -1,0 +1,173 @@
+# SLB-Shield 加固 · GitLab CI
+# 两种模式，用变量 SHIELD_MODE 选：
+#   server（默认）：构建 → 上传加固服务器加固 → 取回加固包与报告。授权在加固服务器上，流水线只需要 CI 令牌。
+#   local：工程已接入构建插件，release 构建时在 runner 上加固；H5 用加固引擎命令行。授权用 SHIELD_LICENSE（CI 授权）。
+#
+# 用法：复制为业务仓库根目录 .gitlab-ci.yml（已有则把 jobs 合并进去），删掉用不到的方向。
+#   Settings → CI/CD → Variables（敏感项勾 Masked + Protected）：
+#     SHIELD_SERVER     加固服务器地址（server 模式必填；local 模式用于现场接入插件 / 下载引擎，可空）
+#     SHIELD_TOKEN      CI 令牌（加固服务器管理页「CI 令牌」里新建）
+#     SHIELD_LICENSE    CI 授权内容（local 模式）
+#     ANDROID_KEYSTORE_BASE64 / ANDROID_KS_PASS / ANDROID_KEY_PASS / ANDROID_KS_ALIAS   安卓 release 签名
+#     HARMONY_P12_BASE64 / HARMONY_CER_BASE64 / HARMONY_P7B_BASE64 / HARMONY_P12_PASS / HARMONY_KEY_PASS / HARMONY_KEY_ALIAS   鸿蒙发布签名（server 模式）
+# 镜像：安卓用带 Android SDK + Node 的镜像（默认 cimg/android:2024.10.1-node，可换成内网镜像）；鸿蒙用打了 harmony 标签的 shell runner。
+
+stages: [build, harden]
+
+variables:
+  SHIELD_MODE: server
+  ANDROID_IMAGE: cimg/android:2024.10.1-node
+  NODE_IMAGE: node:20
+  ANDROID_PROJECT: .
+  ANDROID_BUILD_CMD: ./gradlew assembleRelease --no-daemon
+  ANDROID_APK: app/build/outputs/apk/release/app-release*.apk   # 签名包 app-release.apk / 未签名包 app-release-unsigned.apk
+  ANDROID_CHANNELS: ''
+  WEB_PROJECT: .
+  WEB_BUILD_CMD: npm ci && npm run build
+  WEB_DIST: dist
+  HARMONY_PROJECT: .
+  HARMONY_BUILD_CMD: hvigorw assembleHap --mode module -p product=default -p buildMode=release --no-daemon
+  HARMONY_HAP: entry/build/default/outputs/default/entry-default-signed.hap
+
+.server: &server
+  rules:
+    - if: $SHIELD_MODE == "server"
+.local: &local
+  rules:
+    - if: $SHIELD_MODE == "local"
+.ci-client:
+  script:
+    # 整行用 | 块写法：命令里的 "Authorization: Bearer" 含「冒号 + 空格」，直接写会被 YAML 当成键值对
+    - |
+      curl -fsSL -H "Authorization: Bearer $SHIELD_TOKEN" "$SHIELD_SERVER/api/admin/ci-client" -o "$CI_PROJECT_DIR/.shield-ci.mjs"
+    - node "$CI_PROJECT_DIR/.shield-ci.mjs" status
+
+# ── 安卓 ──────────────────────────────────────────
+android:build:
+  <<: *server
+  stage: build
+  image: $ANDROID_IMAGE
+  script:
+    - cd "$ANDROID_PROJECT" && sh -c "$ANDROID_BUILD_CMD"
+  artifacts:
+    paths: ["$ANDROID_PROJECT/$ANDROID_APK"]
+    expire_in: 1 day
+
+android:harden:
+  <<: *server
+  stage: harden
+  image: $ANDROID_IMAGE
+  needs: [android:build]
+  script:
+    - !reference [.ci-client, script]
+    - echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > /tmp/release.jks
+    - export SHIELD_KS_PASS="$ANDROID_KS_PASS" SHIELD_KEY_PASS="${ANDROID_KEY_PASS:-$ANDROID_KS_PASS}"
+    - node "$CI_PROJECT_DIR/.shield-ci.mjs" harden "$ANDROID_PROJECT/$ANDROID_APK" --target android --ks /tmp/release.jks --ks-alias "$ANDROID_KS_ALIAS" ${ANDROID_CHANNELS:+--channels "$ANDROID_CHANNELS"} --out "$CI_PROJECT_DIR/shield-out/android/"
+  after_script:
+    - rm -f /tmp/release.jks
+  artifacts:
+    paths: [shield-out/android/]
+
+android:local:
+  <<: *local
+  stage: build
+  image: $ANDROID_IMAGE
+  script:
+    - cd "$ANDROID_PROJECT"
+    # 仓库里没提交 slbshield/（插件 + 引擎）时，从加固服务器现场接入
+    - |
+      if [ ! -f slbshield/engine/shield.mjs ]; then
+        curl -fsSL -H "Authorization: Bearer $SHIELD_TOKEN" "$SHIELD_SERVER/api/admin/ci-client" -o /tmp/shield-ci.mjs
+        node /tmp/shield-ci.mjs plugin android --out /tmp/plugin.zip --install .
+      fi
+    - node slbshield/engine/shield.mjs license status
+    # 工程 release signingConfig 从环境变量读证书（见 docs/CI接入.md「安卓签名」）
+    - if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > /tmp/release.jks; export ANDROID_KEYSTORE_FILE=/tmp/release.jks; fi
+    - sh -c "$ANDROID_BUILD_CMD"
+  after_script:
+    - rm -f /tmp/release.jks
+  artifacts:
+    paths:
+      - $ANDROID_PROJECT/app/build/outputs/apk/release/
+      - $ANDROID_PROJECT/slbshield/reports/
+
+# ── H5 ───────────────────────────────────────────
+web:build:
+  <<: *server
+  stage: build
+  image: $NODE_IMAGE
+  script:
+    - cd "$WEB_PROJECT" && sh -c "$WEB_BUILD_CMD"
+  artifacts:
+    paths: ["$WEB_PROJECT/$WEB_DIST"]
+    expire_in: 1 day
+
+web:harden:
+  <<: *server
+  stage: harden
+  image: $NODE_IMAGE
+  needs: [web:build]
+  script:
+    - !reference [.ci-client, script]
+    - node "$CI_PROJECT_DIR/.shield-ci.mjs" harden "$WEB_PROJECT/$WEB_DIST" --target web --out "$CI_PROJECT_DIR/shield-out/web/"
+  artifacts:
+    paths: [shield-out/web/]
+
+web:local:
+  <<: *local
+  stage: build
+  image: $NODE_IMAGE
+  script:
+    - cd "$WEB_PROJECT" && sh -c "$WEB_BUILD_CMD"
+    # 引擎：加固服务器下载（或把供应商给的引擎包解压到 /tmp/slbshield-engine）
+    - |
+      if [ ! -f /tmp/slbshield-engine/shield.mjs ]; then
+        curl -fsSL -H "Authorization: Bearer $SHIELD_TOKEN" "$SHIELD_SERVER/api/admin/ci-client" -o /tmp/shield-ci.mjs
+        node /tmp/shield-ci.mjs engine --out /tmp/slbshield-engine
+      fi
+    - (cd /tmp/slbshield-engine && npm install --omit=dev --no-audit --no-fund)
+    - SHIELD_REPORTS_DIR="$CI_PROJECT_DIR/shield-out/web-reports" node /tmp/slbshield-engine/shield.mjs harden "$WEB_DIST" --target web --out "$CI_PROJECT_DIR/shield-out/web"
+  artifacts:
+    paths: [shield-out/]
+
+# ── 鸿蒙（shell runner，装了 Command Line Tools for HarmonyOS 与 Node，打 harmony 标签）──
+harmony:build:
+  <<: *server
+  stage: build
+  tags: [harmony]
+  script:
+    - cd "$HARMONY_PROJECT" && ohpm install --all && sh -c "$HARMONY_BUILD_CMD"
+  artifacts:
+    paths: ["$HARMONY_PROJECT/$HARMONY_HAP"]
+    expire_in: 1 day
+
+harmony:harden:
+  <<: *server
+  stage: harden
+  tags: [harmony]
+  needs: [harmony:build]
+  script:
+    - !reference [.ci-client, script]
+    - echo "$HARMONY_P12_BASE64" | base64 -d > /tmp/release.p12
+    - echo "$HARMONY_CER_BASE64" | base64 -d > /tmp/release.cer
+    - echo "$HARMONY_P7B_BASE64" | base64 -d > /tmp/release.p7b
+    - export SHIELD_P12_PASS="$HARMONY_P12_PASS" SHIELD_KEY_PASS="$HARMONY_KEY_PASS"
+    - node "$CI_PROJECT_DIR/.shield-ci.mjs" harden "$HARMONY_PROJECT/$HARMONY_HAP" --target harmony --p12 /tmp/release.p12 --cert /tmp/release.cer --profile /tmp/release.p7b --key-alias "$HARMONY_KEY_ALIAS" --out "$CI_PROJECT_DIR/shield-out/harmony/"
+  after_script:
+    - rm -f /tmp/release.p12 /tmp/release.cer /tmp/release.p7b
+  artifacts:
+    paths: [shield-out/harmony/]
+
+harmony:local:
+  <<: *local
+  stage: build
+  tags: [harmony]
+  script:
+    - cd "$HARMONY_PROJECT"
+    - node slbshield/engine/shield.mjs license status
+    - ohpm install --all
+    - hvigorw assembleApp --mode project -p product=default -p buildMode=release --no-daemon
+  artifacts:
+    paths:
+      - $HARMONY_PROJECT/build/outputs/
+      - $HARMONY_PROJECT/slbshield/reports/

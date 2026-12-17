@@ -69,7 +69,8 @@ export async function install(dir, opts = {}) {
   const cfg = { ...DEFAULT_CONFIG, ...(prev || {}), ...(opts.config || {}) }
   writeFileSync(cfgFile, JSON.stringify(cfg, null, 2) + '\n')
   if (!existsSync(join(home, 'policy.json'))) writeFileSync(join(home, 'policy.json'), JSON.stringify({ _说明: '与默认策略深合并：ios.detections.<检测项>.action = ignore / log / report / warn / block / exit；server.url 风控服务器', ios: { detections: {} } }, null, 2) + '\n')
-  writeFileSync(join(home, '.gitignore'), '# 构建时生成的运行时防护库与报告\nlib/\nreports/\nbuild/\n')
+  // lib/（运行时防护库）要随工程提交：Xcode 规划构建时就要求它存在，新检出的工程（同事 / CI）里没有会构建失败
+  writeFileSync(join(home, '.gitignore'), '# 构建报告与临时文件（lib/ 运行时防护库要随工程提交）\nreports/\nbuild/\nlib/.lock-*\n')
   // 运行时防护库：Xcode 规划构建时就要求链接输入文件存在，所以接入时先生成真机 / 模拟器两份（构建时策略变了会自动重新生成）
   if (cfg.guard !== false) {
     mkdirSync(join(home, 'lib'), { recursive: true })

@@ -2,7 +2,7 @@
 //   入口（命令行菜单 / 本机加固工具 / 服务端）先让用户选方向，再按方向识别输入、调用对应的加固实现。
 //   新增一个方向：在 platforms/ 下建目录，实现 harden 入口，在 DIRECTIONS 里登记即可。
 import { execFileSync } from 'child_process'
-import { closeSync, existsSync, openSync, readSync, readdirSync, rmSync, statSync } from 'fs'
+import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync } from 'fs'
 import { basename, extname, join, resolve } from 'path'
 import { zipList } from '../core/cli.mjs'
 import { log } from '../core/util.mjs'
@@ -187,6 +187,28 @@ export function detect(input) {
  * 商业授权（商业版；开源版不检查）：加固前查授权是否有效、是否含本方向（服务器部署时还要含服务器部署）；
  * 加固后按本次构建记录里的应用标识记账，超出授权的应用数即删除刚生成的产物并拒绝
  */
+/** 工程目录里声明的应用标识：鸿蒙 AppScope/app.json5 的 bundleName、Xcode 工程的 PRODUCT_BUNDLE_IDENTIFIER（取第一个不含变量的）、小程序 project.config.json 的 appid、H5 发布目录（或上一级）package.json 的 name */
+export function projectAppId(input) {
+  try {
+    const d = resolve(input)
+    if (!statSync(d).isDirectory()) return null
+    const a5 = join(d, 'AppScope', 'app.json5')
+    if (existsSync(a5)) return /bundleName['"]?\s*:\s*['"]([^'"]+)/.exec(readFileSync(a5, 'utf8'))?.[1] || null
+    const xp = readdirSync(d).find((f) => f.endsWith('.xcodeproj'))
+    if (xp && existsSync(join(d, xp, 'project.pbxproj'))) {
+      const ids = [...readFileSync(join(d, xp, 'project.pbxproj'), 'utf8').matchAll(/PRODUCT_BUNDLE_IDENTIFIER = "?([^";]+)"?;/g)].map((m) => m[1]).filter((x) => !x.includes('$') && !/tests?$/i.test(x))
+      return ids[0] || null
+    }
+    // 微信小程序：project.config.json 的 appid；H5 发布目录（dist 等）：目录或上一级 package.json 的 name
+    const pc = join(d, 'project.config.json')
+    if (existsSync(pc)) return JSON.parse(readFileSync(pc, 'utf8')).appid || null
+    if (readdirSync(d).some((n) => /\.html?$/i.test(n))) {
+      for (const pj of [join(d, 'package.json'), join(d, '..', 'package.json')]) if (existsSync(pj)) return JSON.parse(readFileSync(pj, 'utf8')).name || null
+    }
+  } catch {}
+  return null
+}
+
 async function licensed(platform, input, o, run) {
   const { EDITION } = await import('../core/edition.mjs')
   if (EDITION !== 'commercial') return run()
@@ -198,8 +220,9 @@ async function licensed(platform, input, o, run) {
   const r = await run()
   const { listBuilds } = await import('../core/build-record.mjs')
   const rec = listBuilds().find((b) => String(b.createdAt || '') >= t0 && b.app?.name)
-  // 应用标识：构建记录里的包名 / Bundle ID；没有构建记录的方向（H5、鸿蒙安装包检测、混合应用）按输入名去掉扩展名与版本号
-  const appId = rec?.app?.name || basename(resolve(input)).replace(/\.[A-Za-z0-9]+$/, '').replace(/[-_. ]?v?\d+(\.\d+)+.*$/i, '').toLowerCase() || null
+  // 应用标识：工程目录取工程里声明的包名 / Bundle ID（CI 里检出目录名不固定）；否则构建记录里的包名 / Bundle ID；
+  //           没有构建记录的方向（H5、鸿蒙安装包检测、混合应用）按输入名去掉扩展名与版本号
+  const appId = projectAppId(input) || rec?.app?.name || basename(resolve(input)).replace(/\.[A-Za-z0-9]+$/, '').replace(/[-_. ]?v?\d+(\.\d+)+.*$/i, '').toLowerCase() || null
   if (appId) {
     try {
       requireLicense({ platform, appId, server })

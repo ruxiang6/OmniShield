@@ -1,0 +1,158 @@
+// SLB-Shield 加固 · Jenkins（声明式流水线）
+// 两种模式（构建参数 SHIELD_MODE）：
+//   server：构建 → 上传加固服务器加固 → 取回加固包与报告并归档。授权在加固服务器上，流水线只需要 CI 令牌。
+//   local ：工程已接入构建插件，release 构建时在构建机上加固；H5 用加固引擎命令行。授权用 CI 授权（SHIELD_LICENSE）。
+//
+// 用法：放到业务仓库根目录（Pipeline script from SCM），按需删掉用不到的方向。
+//   Jenkins → Manage Credentials 新建（ID 与下面一致；用不到的方向可不建）：
+//     shield-token          Secret text   CI 令牌（加固服务器管理页「CI 令牌」里新建）
+//     shield-license        Secret text   CI 授权内容（local 模式）
+//     android-keystore      Secret file   安卓 release 签名证书 .jks
+//     android-ks-pass       Secret text   证书口令（密钥口令相同时只建这一个）
+//     harmony-p12 / harmony-cer / harmony-p7b   Secret file   鸿蒙发布证书、证书文件、Profile（server 模式）
+//     harmony-p12-pass      Secret text
+//   需要的插件：Pipeline、Credentials Binding（Jenkins 推荐插件里都有）。构建机要有 Node 18+、curl；安卓要 JDK 17 + Android SDK；
+//   鸿蒙要 Command Line Tools for HarmonyOS。Windows 构建机把 sh 换成 bat（命令相同，变量写成 %VAR%）。
+pipeline {
+  agent any
+  parameters {
+    choice(name: 'SHIELD_MODE', choices: ['server', 'local'], description: 'server：上传加固服务器；local：构建插件 / 引擎在构建机上加固')
+    string(name: 'SHIELD_SERVER', defaultValue: 'https://shield.example.com', description: '加固服务器地址（local 模式用于现场接入插件、下载引擎，可空）')
+    booleanParam(name: 'ANDROID', defaultValue: true, description: '安卓')
+    booleanParam(name: 'WEB', defaultValue: false, description: 'H5')
+    booleanParam(name: 'HARMONY', defaultValue: false, description: '鸿蒙')
+  }
+  environment {
+    SHIELD_SERVER = "${params.SHIELD_SERVER}"
+    ANDROID_PROJECT = '.'
+    ANDROID_BUILD_CMD = './gradlew assembleRelease --no-daemon'
+    ANDROID_APK = 'app/build/outputs/apk/release/app-release*.apk' // 签名包 / 未签名包（app-release-unsigned.apk）都能匹配
+    ANDROID_KS_ALIAS = 'release'
+    ANDROID_CHANNELS = ''
+    WEB_PROJECT = '.'
+    WEB_BUILD_CMD = 'npm ci && npm run build'
+    WEB_DIST = 'dist'
+    HARMONY_PROJECT = '.'
+    HARMONY_BUILD_CMD = 'hvigorw assembleHap --mode module -p product=default -p buildMode=release --no-daemon'
+    HARMONY_HAP = 'entry/build/default/outputs/default/entry-default-signed.hap'
+    HARMONY_KEY_ALIAS = 'release'
+  }
+  options { timestamps(); timeout(time: 90, unit: 'MINUTES') }
+  stages {
+    stage('准备') {
+      steps {
+        withCredentials([string(credentialsId: 'shield-token', variable: 'SHIELD_TOKEN')]) {
+          // Jenkins 工作区在多次构建间保留：先清掉上次的加固产物，避免把旧包一起归档
+          sh '''
+            rm -rf "$WORKSPACE/shield-out"
+            if [ "$SHIELD_MODE" = server ] || [ -n "$SHIELD_SERVER" ]; then
+              curl -fsSL -H "Authorization: Bearer $SHIELD_TOKEN" "$SHIELD_SERVER/api/admin/ci-client" -o "$WORKSPACE/.shield-ci.mjs"
+              if [ "$SHIELD_MODE" = server ]; then node "$WORKSPACE/.shield-ci.mjs" status; fi
+            fi
+          '''
+        }
+      }
+    }
+
+    stage('安卓 · 服务器加固') {
+      when { expression { params.ANDROID && params.SHIELD_MODE == 'server' } }
+      steps {
+        dir(env.ANDROID_PROJECT) { sh 'sh -c "$ANDROID_BUILD_CMD"' }
+        withCredentials([string(credentialsId: 'shield-token', variable: 'SHIELD_TOKEN'),
+                         file(credentialsId: 'android-keystore', variable: 'KS_FILE'),
+                         string(credentialsId: 'android-ks-pass', variable: 'SHIELD_KS_PASS')]) {
+          sh '''
+            node "$WORKSPACE/.shield-ci.mjs" harden "$ANDROID_PROJECT/$ANDROID_APK" --target android \
+              --ks "$KS_FILE" --ks-alias "$ANDROID_KS_ALIAS" ${ANDROID_CHANNELS:+--channels "$ANDROID_CHANNELS"} \
+              --out "$WORKSPACE/shield-out/android/"
+          '''
+        }
+        archiveArtifacts artifacts: 'shield-out/android/**', fingerprint: true
+      }
+    }
+
+    stage('安卓 · 插件加固') {
+      when { expression { params.ANDROID && params.SHIELD_MODE == 'local' } }
+      steps {
+        dir(env.ANDROID_PROJECT) {
+          withCredentials([string(credentialsId: 'shield-token', variable: 'SHIELD_TOKEN'),
+                           string(credentialsId: 'shield-license', variable: 'SHIELD_LICENSE'),
+                           file(credentialsId: 'android-keystore', variable: 'ANDROID_KEYSTORE_FILE'),
+                           string(credentialsId: 'android-ks-pass', variable: 'ANDROID_KS_PASS')]) {
+            // 仓库里没提交 slbshield/ 时从加固服务器现场接入；工程 signingConfig 从环境变量读证书（见 docs/CI接入.md）
+            sh '''
+              if [ ! -f slbshield/engine/shield.mjs ]; then node "$WORKSPACE/.shield-ci.mjs" plugin android --out "$WORKSPACE/.plugin.zip" --install .; fi
+              node slbshield/engine/shield.mjs license status
+              sh -c "$ANDROID_BUILD_CMD"
+            '''
+          }
+        }
+        archiveArtifacts artifacts: "${env.ANDROID_PROJECT}/app/build/outputs/apk/release/**,${env.ANDROID_PROJECT}/slbshield/reports/**", fingerprint: true, allowEmptyArchive: false
+      }
+    }
+
+    stage('H5 · 服务器加固') {
+      when { expression { params.WEB && params.SHIELD_MODE == 'server' } }
+      steps {
+        dir(env.WEB_PROJECT) { sh 'sh -c "$WEB_BUILD_CMD"' }
+        withCredentials([string(credentialsId: 'shield-token', variable: 'SHIELD_TOKEN')]) {
+          sh 'node "$WORKSPACE/.shield-ci.mjs" harden "$WEB_PROJECT/$WEB_DIST" --target web --out "$WORKSPACE/shield-out/web/"'
+        }
+        archiveArtifacts artifacts: 'shield-out/web/**', fingerprint: true
+      }
+    }
+
+    stage('H5 · 引擎加固') {
+      when { expression { params.WEB && params.SHIELD_MODE == 'local' } }
+      steps {
+        dir(env.WEB_PROJECT) { sh 'sh -c "$WEB_BUILD_CMD"' }
+        withCredentials([string(credentialsId: 'shield-token', variable: 'SHIELD_TOKEN'),
+                         string(credentialsId: 'shield-license', variable: 'SHIELD_LICENSE')]) {
+          // 引擎：加固服务器下载（或把供应商给的引擎包解压到 $WORKSPACE/.slbshield-engine）
+          sh '''
+            if [ ! -f "$WORKSPACE/.slbshield-engine/shield.mjs" ]; then node "$WORKSPACE/.shield-ci.mjs" engine --out "$WORKSPACE/.slbshield-engine"; fi
+            (cd "$WORKSPACE/.slbshield-engine" && npm install --omit=dev --no-audit --no-fund)
+            cd "$WEB_PROJECT"
+            SHIELD_REPORTS_DIR="$WORKSPACE/shield-out/web-reports" node "$WORKSPACE/.slbshield-engine/shield.mjs" harden "$WEB_DIST" --target web --out "$WORKSPACE/shield-out/web"
+          '''
+        }
+        archiveArtifacts artifacts: 'shield-out/**', fingerprint: true
+      }
+    }
+
+    stage('鸿蒙 · 服务器加固') {
+      when { expression { params.HARMONY && params.SHIELD_MODE == 'server' } }
+      steps {
+        dir(env.HARMONY_PROJECT) { sh 'ohpm install --all && sh -c "$HARMONY_BUILD_CMD"' }
+        withCredentials([string(credentialsId: 'shield-token', variable: 'SHIELD_TOKEN'),
+                         file(credentialsId: 'harmony-p12', variable: 'P12'), file(credentialsId: 'harmony-cer', variable: 'CER'), file(credentialsId: 'harmony-p7b', variable: 'P7B'),
+                         string(credentialsId: 'harmony-p12-pass', variable: 'SHIELD_P12_PASS')]) {
+          sh '''
+            node "$WORKSPACE/.shield-ci.mjs" harden "$HARMONY_PROJECT/$HARMONY_HAP" --target harmony \
+              --p12 "$P12" --cert "$CER" --profile "$P7B" --key-alias "$HARMONY_KEY_ALIAS" --out "$WORKSPACE/shield-out/harmony/"
+          '''
+        }
+        archiveArtifacts artifacts: 'shield-out/harmony/**', fingerprint: true
+      }
+    }
+
+    stage('鸿蒙 · 插件加固') {
+      when { expression { params.HARMONY && params.SHIELD_MODE == 'local' } }
+      steps {
+        dir(env.HARMONY_PROJECT) {
+          withCredentials([string(credentialsId: 'shield-license', variable: 'SHIELD_LICENSE')]) {
+            sh '''
+              node slbshield/engine/shield.mjs license status
+              ohpm install --all
+              hvigorw assembleApp --mode project -p product=default -p buildMode=release --no-daemon
+            '''
+          }
+        }
+        archiveArtifacts artifacts: "${env.HARMONY_PROJECT}/build/outputs/**,${env.HARMONY_PROJECT}/slbshield/reports/**", fingerprint: true
+      }
+    }
+  }
+  post {
+    always { sh 'rm -f "$WORKSPACE/.plugin.zip"' }
+  }
+}

@@ -1,0 +1,136 @@
+# SLB-Shield 加固 · GitHub Actions · 本地模式（构建插件 / 引擎在流水线机器上加固）
+# 工程已接入构建插件（Android Studio / DevEco / Xcode 插件，或插件包里的 install.mjs），release 构建时自动加固；
+# H5 / 桌面用加固引擎命令行。授权放在流水线密钥 SHIELD_LICENSE 里（向供应商申请「CI 授权」：不绑机器 + 应用白名单）。
+#
+# 用法：复制到业务仓库 .github/workflows/slb-shield-local.yml，删掉用不到的方向（job），按下面配置：
+#   Settings → Secrets and variables → Actions
+#     Secrets：  SHIELD_LICENSE           CI 授权内容（.slb 文件里那一行 SLBL1.…）
+#                ANDROID_KEYSTORE_BASE64 / ANDROID_KS_PASS / …   工程自己的 release 签名（插件沿用工程的 signingConfig）
+#     Variables：SHIELD_SERVER（可选）    有加固服务器时：仓库里没提交 slbshield/ 也能现场接入插件、下载引擎
+#     Secrets：  SHIELD_TOKEN（可选）     同上，CI 令牌
+# 插件（slbshield/ 目录，含引擎）建议随工程提交：流水线不依赖加固服务器；升级插件时重新运行安装脚本再提交。
+name: slb-shield-local
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+env:
+  SHIELD_LICENSE: ${{ secrets.SHIELD_LICENSE }}
+  SHIELD_SERVER: ${{ vars.SHIELD_SERVER }}
+  SHIELD_TOKEN: ${{ secrets.SHIELD_TOKEN }}
+  ANDROID_PROJECT: .
+  ANDROID_BUILD_CMD: ./gradlew assembleRelease --no-daemon
+  WEB_PROJECT: .
+  WEB_BUILD_CMD: npm ci && npm run build
+  WEB_DIST: dist
+  HARMONY_PROJECT: .
+  HARMONY_BUILD_CMD: hvigorw assembleApp --mode project -p product=default -p buildMode=release --no-daemon
+  IOS_PROJECT: .
+  IOS_BUILD_CMD: xcodebuild -scheme App -configuration Release -archivePath build/App.xcarchive archive
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: actions/setup-node@v4
+        with: { node-version: '20' }
+      - name: 接入插件（仓库里没提交 slbshield/ 时从加固服务器现场接入）
+        working-directory: ${{ env.ANDROID_PROJECT }}
+        run: |
+          if [ ! -f slbshield/engine/shield.mjs ]; then
+            curl -fsSL -H "Authorization: Bearer $SHIELD_TOKEN" "$SHIELD_SERVER/api/admin/ci-client" -o "$RUNNER_TEMP/shield-ci.mjs"
+            node "$RUNNER_TEMP/shield-ci.mjs" plugin android --out "$RUNNER_TEMP/plugin.zip" --install .
+          fi
+      - name: 检查授权与加固环境
+        working-directory: ${{ env.ANDROID_PROJECT }}
+        run: node slbshield/engine/shield.mjs license status
+      - name: release 构建（插件自动加固并用工程的 release 签名重新签名）
+        working-directory: ${{ env.ANDROID_PROJECT }}
+        # 工程 release signingConfig 从环境变量读证书（写法见 docs/CI接入.md「安卓签名」）：
+        #   storeFile file(System.getenv('ANDROID_KEYSTORE_FILE') ?: 'release.jks'); storePassword System.getenv('ANDROID_KS_PASS') …
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KS_PASS: ${{ secrets.ANDROID_KS_PASS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+          ANDROID_KS_ALIAS: ${{ secrets.ANDROID_KS_ALIAS }}
+        run: |
+          if [ -n "$KS_B64" ]; then echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.jks"; export ANDROID_KEYSTORE_FILE="$RUNNER_TEMP/release.jks"; fi
+          ${{ env.ANDROID_BUILD_CMD }}
+          rm -f "$RUNNER_TEMP/release.jks"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-shield
+          path: |
+            ${{ env.ANDROID_PROJECT }}/app/build/outputs/apk/release/
+            ${{ env.ANDROID_PROJECT }}/app/build/outputs/bundle/release/
+            ${{ env.ANDROID_PROJECT }}/slbshield/reports/
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '20' }
+      - name: 构建 H5
+        working-directory: ${{ env.WEB_PROJECT }}
+        run: ${{ env.WEB_BUILD_CMD }}
+      - name: 取加固引擎（加固服务器下载；或把供应商给的引擎包解压到 $RUNNER_TEMP/slbshield-engine）
+        run: |
+          if [ ! -f "$RUNNER_TEMP/slbshield-engine/shield.mjs" ]; then
+            curl -fsSL -H "Authorization: Bearer $SHIELD_TOKEN" "$SHIELD_SERVER/api/admin/ci-client" -o "$RUNNER_TEMP/shield-ci.mjs"
+            node "$RUNNER_TEMP/shield-ci.mjs" engine --out "$RUNNER_TEMP/slbshield-engine"
+          fi
+          cd "$RUNNER_TEMP/slbshield-engine" && npm install --omit=dev --no-audit --no-fund
+      - name: 加固
+        working-directory: ${{ env.WEB_PROJECT }}
+        env:
+          SHIELD_REPORTS_DIR: ${{ github.workspace }}/shield-out/web-reports
+        run: node "$RUNNER_TEMP/slbshield-engine/shield.mjs" harden "$WEB_DIST" --target web --out "$GITHUB_WORKSPACE/shield-out/web"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-shield
+          path: shield-out/
+
+  harmony:
+    # 自托管 runner（装了 Command Line Tools for HarmonyOS、Node）；工程已接入 hvigor 插件（slbshield/）
+    runs-on: [self-hosted, harmony]
+    steps:
+      - uses: actions/checkout@v4
+      - name: release 构建（插件自动加固）
+        working-directory: ${{ env.HARMONY_PROJECT }}
+        run: |
+          node slbshield/engine/shield.mjs license status
+          ohpm install --all
+          ${{ env.HARMONY_BUILD_CMD }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: harmony-shield
+          path: |
+            ${{ env.HARMONY_PROJECT }}/build/outputs/
+            ${{ env.HARMONY_PROJECT }}/slbshield/reports/
+
+  ios:
+    # macOS runner；工程已接入 Xcode 插件（slbshield/ + 编译设置），Release / Archive 自动做编译器级混淆与运行时防护
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '20' }
+      - name: 检查授权（SHIELD_LICENSE 来自流水线密钥；Xcode 的编译任务继承环境变量，不用写到本机）
+        working-directory: ${{ env.IOS_PROJECT }}
+        run: |
+          node slbshield/engine/shield.mjs license status
+          # 运行时防护库（slbshield/lib/）没随工程提交时现场生成（Xcode 规划构建时就要求它存在）
+          node slbshield/run.mjs --prepare
+      - name: Archive（插件自动做编译器级混淆与运行时防护）
+        working-directory: ${{ env.IOS_PROJECT }}
+        run: ${{ env.IOS_BUILD_CMD }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-archive
+          path: ${{ env.IOS_PROJECT }}/build/

@@ -32,6 +32,7 @@ if (process.env.OMNI_OBF_OFF || omni.off !== undefined || !compileOnly || srcs.l
   if (archs.length > 1 && compileOnly) process.stderr.write('omni-clang: 一次编多个架构，本文件未混淆（请按架构分别编译）\n')
   process.exit(run(args))
 }
+await (await import(join(HERE, '..', 'core', 'compile-gate.mjs'))).compileGate('omni-clang', [...real, ...args])
 const oi = args.indexOf('-o')
 const out = oi >= 0 ? args[oi + 1] : basename(srcs[0]).replace(SRC, '.o')
 const T = mkdtempSync(join(tmpdir(), 'omni-cc-'))

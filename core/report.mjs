@@ -13,6 +13,13 @@ export function writeReport(rep) {
   const base = join(REPORTS_DIR, `${stamp}-${rep.kind}-${rep.buildId || 'scan'}`)
   writeFileSync(`${base}.json`, JSON.stringify(rep, null, 2))
   writeFileSync(`${base}.html`, html(rep))
+  // 服务器任务：同时存一份到任务目录（按任务下载报告，CI 归档用）
+  if (process.env.SHIELD_REPORT_COPY) {
+    ensureDir(process.env.SHIELD_REPORT_COPY)
+    const cb = join(process.env.SHIELD_REPORT_COPY, `${stamp}-${rep.kind}-${rep.buildId || 'scan'}`)
+    writeFileSync(`${cb}.json`, JSON.stringify(rep, null, 2))
+    writeFileSync(`${cb}.html`, html(rep))
+  }
   appendFileSync(join(REPORTS_DIR, 'history.jsonl'), JSON.stringify({ createdAt: rep.createdAt, kind: rep.kind, buildId: rep.buildId, ok: rep.ok, errors: rep.errors, warns: rep.warns, ms: rep.ms, target: rep.target }) + '\n')
   return `${base}.html`
 }

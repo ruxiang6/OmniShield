@@ -1,4 +1,4 @@
-// SLB-Shield Xcode 构建入口（slbshield/bin/clang、slbshield/bin/swiftc 调用）：node run.mjs <clang|swiftc> <编译器参数…>
+// SLB-Shield Xcode 构建入口（slbshield/bin/clang、slbshield/bin/swiftc 调用）：node run.mjs <clang|swiftc> <编译器参数…>；node run.mjs --prepare 预先生成运行时防护库
 //   按 slbshield/config.json 决定混淆方式（all / key / off + 字符串加密），交给引擎里的 omni-clang / omni-swiftc；
 //   第一次编译某个平台（真机 / 模拟器）时生成运行时防护静态库 lib/libslbguard-<平台>.a（防护代码本身也经字符串加密与控制流混淆），
 //   策略 / 配置 / 引擎更新后自动重新生成。
@@ -18,6 +18,13 @@ let cfg = {}
 try {
   cfg = JSON.parse(readFileSync(join(HOME, 'config.json'), 'utf8'))
 } catch {}
+// 准备运行时防护库（真机 + 模拟器）：Xcode 规划构建时就要求链接输入文件存在；新检出的工程里没有时（旧版本接入的工程忽略了 lib/），
+// CI 在 xcodebuild 前执行：node slbshield/run.mjs --prepare
+if (tool === '--prepare') {
+  if (cfg.guard !== false) for (const p of ['iphoneos', 'iphonesimulator']) ensureGuard(p, args[0] || '12.0')
+  console.log(`✔ 运行时防护库已就绪：${join(HOME, 'lib')}`)
+  process.exit(0)
+}
 if (tool === '--build-guard') {
   await buildGuard(args[0], args[1])
   process.exit(0)

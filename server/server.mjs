@@ -19,7 +19,7 @@
 // 启动：node shield.mjs serve --port 8790 [--data 数据目录]   或 docker compose up -d（见 server/Dockerfile）
 import http from 'http'
 import { spawn } from 'child_process'
-import { createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, timingSafeEqual, verify, sign, diffieHellman, hkdfSync, createCipheriv } from 'crypto'
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, timingSafeEqual, verify, sign, diffieHellman, hkdfSync, createCipheriv } from 'crypto'
 import { appendFileSync, copyFileSync, createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'fs'
 import { dirname, join, basename, relative } from 'path'
 import { fileURLToPath } from 'url'
@@ -161,6 +161,52 @@ export async function start({ port = 8790, data, local = false, token, host, qui
     return a.length === b.length && timingSafeEqual(a, b)
   }
 
+  // 构建插件包：优先用预先打好的（插件目录 dist/、数据目录缓存），但比引擎源码旧就重新打包——插件自带引擎，旧包会把旧引擎发给客户
+  let srcStamp = { t: 0, at: 0 }
+  const engineMtime = () => {
+    if (Date.now() - srcStamp.at < 60000) return srcStamp.t
+    let m = 0
+    const walk = (p) => {
+      let st
+      try {
+        st = statSync(p)
+      } catch {
+        return
+      }
+      if (st.isDirectory()) {
+        for (const e of readdirSync(p)) if (!/^(node_modules|dist|out|build|test|fixtures|\.\w+)$/.test(e)) walk(join(p, e))
+      } else if (/\.(mjs|ts|json|gradle|swift|c|h|inc|java)$/.test(p)) m = Math.max(m, st.mtimeMs)
+    }
+    for (const x of ['shield.mjs', 'policy.json', 'package.json', 'core', 'platforms', 'bin', 'android-plugin', 'hvigor-plugin', 'xcode-plugin']) walk(join(SHIELD, x))
+    srcStamp = { t: m, at: Date.now() }
+    return m
+  }
+  const pluginZip = async (kind, re, build) => {
+    const cands = [join(SHIELD, kind, 'dist'), join(DATA, kind)].filter(existsSync).flatMap((d) => readdirSync(d).filter((x) => re.test(x)).map((x) => join(d, x)))
+    const f = cands.sort((a, b) => statSync(a).mtimeMs - statSync(b).mtimeMs).pop()
+    if (f && statSync(f).mtimeMs >= engineMtime()) return f
+    return await build(join(DATA, kind))
+  }
+
+  // CI 令牌（最小权限，给流水线用）：只能提交加固任务、上传签名材料、查看 / 下载自己提交的任务、下载构建插件与 CI 客户端、查看授权状态；
+  // 不能改策略、吊销、看设备与风险数据。数据目录 ci-tokens.json 只存令牌的 SHA-256；环境变量 SHIELD_CI_TOKEN 可再配一个（名称 env）
+  const tokenHash = (t) => createHash('sha256').update(String(t)).digest('hex')
+  const ciTokens = () => readJson('ci-tokens.json', [])
+  const ciOf = (req) => {
+    const h = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '')
+    if (!h) return null
+    const eq = (a, b) => a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b))
+    if (process.env.SHIELD_CI_TOKEN && eq(h, process.env.SHIELD_CI_TOKEN)) return 'env'
+    const hh = tokenHash(h)
+    const t = ciTokens().find((x) => eq(x.sha256, hh))
+    return t ? t.name : null
+  }
+  const CI_ALLOWED = (method, seg) =>
+    (seg[0] === 'jobs' && method === 'POST' && seg[1] === 'auto') ||
+    (seg[0] === 'jobs' && method === 'GET' && (!seg[2] || ['log', 'result', 'report'].includes(seg[2]))) ||
+    (seg[0] === 'uploads' && method === 'POST') ||
+    (['license', 'ci-client', 'engine', 'android-plugin', 'hvigor-plugin', 'xcode-plugin'].includes(seg[0]) && method === 'GET' && !seg[1])
+
   // 简单限流：每个 IP 每分钟 120 次客户端请求
   const rate = new Map()
   const limited = (ip) => {
@@ -299,7 +345,7 @@ export async function start({ port = 8790, data, local = false, token, host, qui
     const logf = createWriteStream(join(dir, 'log.txt'))
     // 客户端（Electron）里 process.execPath 是 Electron 本身：以 Node 模式运行加固引擎
     // 服务器部署（非本地客户端）：加固时授权须含「服务器部署」
-    const p = spawn(process.execPath, [join(SHIELD, 'shield.mjs'), ...args], { cwd, env: { ...process.env, FORCE_COLOR: '0', SHIELD_SERVER_MODE: local ? '' : '1', ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}) } })
+    const p = spawn(process.execPath, [join(SHIELD, 'shield.mjs'), ...args], { cwd, env: { ...process.env, FORCE_COLOR: '0', SHIELD_SERVER_MODE: local ? '' : '1', SHIELD_REPORT_COPY: join(dir, 'report'), ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}) } })
     p.stdout.pipe(logf, { end: false })
     p.stderr.pipe(logf, { end: false })
     p.on('close', async (code) => {
@@ -311,6 +357,9 @@ export async function start({ port = 8790, data, local = false, token, host, qui
         j.state = 'failed'
       }
       j.finishedAt = new Date().toISOString()
+      // 用完即删的上传（CI 每次带来的签名证书等，cleanup=1）：不在服务器上长期留存签名材料
+      for (const f of j.cleanup || []) rmSync(f, { force: true })
+      delete j.cleanup
       logf.end()
       saveJob(j)
     })
@@ -357,7 +406,16 @@ export async function start({ port = 8790, data, local = false, token, host, qui
     const out = join(dir, 'output', outName)
     mkdirSync(join(dir, 'output'), { recursive: true })
     const args = ['harden', target, '--out', out]
-    const q = (k) => u.searchParams.get(k)
+    // 参数：查询串或请求头 x-shield-<参数名>（口令等敏感参数请放请求头，查询串会进访问日志 / 代理日志）
+    const q = (k) => {
+      const h = req.headers[`x-shield-${k.toLowerCase()}`]
+      if (h === undefined) return u.searchParams.get(k)
+      try {
+        return decodeURIComponent(String(h))
+      } catch {
+        return String(h)
+      }
+    }
     // 用户在界面上选的加固方向：输入不属于这些方向时直接报错，不会误加固
     if (/^[a-z,]{1,80}$/.test(q('target') || '')) args.push('--target', q('target'))
     if (q('ks')) args.push('--ks', join(F('uploads'), basename(q('ks'))), '--ks-pass', q('ksPass') || '', '--ks-alias', q('ksAlias') || '', '--key-pass', q('keyPass') || q('ksPass') || '')
@@ -390,6 +448,7 @@ export async function start({ port = 8790, data, local = false, token, host, qui
       args.push('--policy', pf)
     }
     j.target = relative(dir, target)
+    if (q('cleanup') === '1') j.cleanup = ['ks', 'p12', 'cert', 'profile'].filter((k) => q(k)).map((k) => join(F('uploads'), basename(q(k))))
     spawnShield(j, dir, args, dir, async () => {
       if (!existsSync(out)) throw new Error('没有产出文件')
       if (statSync(out).isDirectory()) {
@@ -547,8 +606,54 @@ export async function start({ port = 8790, data, local = false, token, host, qui
       if (path.startsWith('/api/saas/')) return await saas.handle(req, res, u, path, ipOf(req))
       // 管理接口
       if (path.startsWith('/api/admin/')) {
-        if (!isAdmin(req)) return send(res, 401, { error: 'unauthorized' })
         const seg = path.split('/').slice(3)
+        const ci = isAdmin(req) ? null : ciOf(req)
+        if (!ci && !isAdmin(req)) return send(res, 401, { error: 'unauthorized' })
+        if (ci && !CI_ALLOWED(req.method, seg)) return send(res, 403, { error: 'CI 令牌没有这个权限（只能提交 / 查看 / 下载自己的加固任务、下载插件与 CI 客户端、查看授权状态）' })
+        // CI 令牌只能看自己提交的任务
+        if (ci && seg[0] === 'jobs' && seg[1] && seg[1] !== 'auto' && (jobs.get(seg[1]) || {}).by !== ci) return send(res, 404, { error: 'job' })
+        // CI 令牌管理（只有管理员）：GET 列表、POST {name} 新建（令牌只在这次返回）、DELETE /ci-tokens/<名称> 吊销
+        if (seg[0] === 'ci-tokens') {
+          const list = ciTokens()
+          if (req.method === 'POST') {
+            const b = JSON.parse((await readBody(req)).toString('utf8') || '{}')
+            const name = String(b.name || '').trim()
+            if (!/^[\w.\-\u4e00-\u9fa5]{1,40}$/.test(name) || name === 'env') return send(res, 400, { error: '名称：1–40 个字母、数字、汉字、. _ -' })
+            if (list.some((x) => x.name === name)) return send(res, 400, { error: '已有同名令牌' })
+            const token = `slbci_${randomBytes(24).toString('base64url')}`
+            writeJson('ci-tokens.json', [...list, { name, sha256: tokenHash(token), createdAt: new Date().toISOString() }])
+            event({ type: 'admin', action: 'ci-token-create', name })
+            return send(res, 200, { name, token })
+          }
+          if (req.method === 'DELETE' && seg[1]) {
+            const name = decodeURIComponent(seg[1])
+            writeJson('ci-tokens.json', list.filter((x) => x.name !== name))
+            event({ type: 'admin', action: 'ci-token-revoke', name })
+            return send(res, 200, { ok: true })
+          }
+          return send(res, 200, [...list.map(({ name, createdAt }) => ({ name, createdAt })), ...(process.env.SHIELD_CI_TOKEN ? [{ name: 'env', createdAt: '', fromEnv: true }] : [])])
+        }
+        // 加固引擎包（CI 本地加固用：流水线下载后 npm install --omit=dev，再 node shield.mjs harden …；授权用 SHIELD_LICENSE）
+        if (seg[0] === 'engine') {
+          const f = await pluginZip('engine', /\.zip$/, async (d) => {
+            const { engineDir } = await import('../hvigor-plugin/lib.mjs')
+            const src = engineDir()
+            mkdirSync(d, { recursive: true })
+            for (const x of readdirSync(d)) rmSync(join(d, x), { force: true })
+            const ver = JSON.parse(readFileSync(join(SHIELD, 'package.json'), 'utf8')).version || '1.0.0'
+            const out = join(d, `SLB-Shield-engine-${ver}.zip`)
+            await zipDir(src, out)
+            return out
+          })
+          res.writeHead(200, { 'content-type': 'application/zip', 'content-length': statSync(f).size, 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(basename(f))}` })
+          return createReadStream(f).pipe(res)
+        }
+        // CI 客户端（单文件、零依赖）：流水线里下载后 node shield-ci.mjs harden …
+        if (seg[0] === 'ci-client') {
+          const f = join(SHIELD, 'ci', 'shield-ci.mjs')
+          if (!existsSync(f)) return send(res, 404, { error: 'no ci client' })
+          return send(res, 200, readFileSync(f), 'text/javascript; charset=utf-8')
+        }
         if (seg[0] === 'saas') return await saas.admin(req, res, seg.slice(1))
         // 商业授权：查看状态 / 安装授权（开源版没有授权检查）
         if (seg[0] === 'license') {
@@ -562,7 +667,7 @@ export async function start({ port = 8790, data, local = false, token, host, qui
           }
           const st = L.licenseStatus()
           const l = st.lic || {}
-          return send(res, 200, { edition: EDITION, ok: st.ok, reason: st.reason || '', machine: st.machine, customer: l.customer, id: l.id, expires: l.expires, daysLeft: st.daysLeft, platforms: l.platforms, server: !!l.server, serverNeeded: !local, maxApps: l.maxApps || 0, apps: st.apps || 0 })
+          return send(res, 200, { edition: EDITION, ok: st.ok, reason: st.reason || '', machine: st.machine, customer: l.customer, id: l.id, expires: l.expires, daysLeft: st.daysLeft, platforms: l.platforms, server: !!l.server, serverNeeded: !local, maxApps: l.maxApps || 0, apps: st.apps || 0, allowApps: l.apps || [] })
         }
         if (seg[0] === 'overview') {
           const ds = store.deviceStats()
@@ -662,10 +767,7 @@ export async function start({ port = 8790, data, local = false, token, host, qui
               return send(res, 400, { ok: false, error: e.message })
             }
           }
-          const { pack } = await import('../hvigor-plugin/pack.mjs')
-          const dist = join(HERE, '..', 'hvigor-plugin', 'dist')
-          let f = existsSync(dist) ? readdirSync(dist).filter((x) => x.endsWith('.zip')).map((x) => join(dist, x)).sort().pop() : null
-          if (!f) f = pack(join(DATA, 'hvigor-plugin'))
+          const f = await pluginZip('hvigor-plugin', /\.zip$/, async (d) => (await import('../hvigor-plugin/pack.mjs')).pack(d))
           res.writeHead(200, { 'content-type': 'application/zip', 'content-length': statSync(f).size, 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(basename(f))}` })
           return createReadStream(f).pipe(res)
         }
@@ -686,14 +788,11 @@ export async function start({ port = 8790, data, local = false, token, host, qui
               return send(res, 400, { ok: false, error: e.message })
             }
           }
-          const dist = join(HERE, '..', 'xcode-plugin', 'dist')
-          const pick = () => (existsSync(dist) ? readdirSync(dist).filter((x) => x.endsWith('.zip')).map((x) => join(dist, x)).sort().pop() : null)
-          let f = pick()
-          if (!f) {
+          const f = await pluginZip('xcode-plugin', /\.zip$/, async (d) => {
             const { spawnSync } = await import('child_process')
-            spawnSync(process.execPath, [join(HERE, '..', 'xcode-plugin', 'pack.mjs')], { encoding: 'utf8', timeout: 300000 })
-            f = pick()
-          }
+            spawnSync(process.execPath, [join(HERE, '..', 'xcode-plugin', 'pack.mjs'), d], { encoding: 'utf8', timeout: 300000 })
+            return existsSync(d) ? readdirSync(d).filter((x) => x.endsWith('.zip')).map((x) => join(d, x)).pop() : null
+          }).catch(() => null)
           if (!f) return send(res, 500, { error: '生成 Xcode 插件包失败' })
           res.writeHead(200, { 'content-type': 'application/zip', 'content-length': statSync(f).size, 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(basename(f))}` })
           return createReadStream(f).pipe(res)
@@ -716,9 +815,7 @@ export async function start({ port = 8790, data, local = false, token, host, qui
               return send(res, 400, { ok: false, error: e.message })
             }
           }
-          const dist = join(HERE, '..', 'android-plugin', 'dist')
-          let f = existsSync(dist) ? readdirSync(dist).filter((x) => x.endsWith('.zip')).map((x) => join(dist, x)).sort().pop() : null
-          if (!f) f = await (await import('../android-plugin/pack.mjs')).pack(join(DATA, 'android-plugin'))
+          const f = await pluginZip('android-plugin', /\.zip$/, async (d) => (await import('../android-plugin/pack.mjs')).pack(d))
           res.writeHead(200, { 'content-type': 'application/zip', 'content-length': statSync(f).size, 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(basename(f))}` })
           return createReadStream(f).pipe(res)
         }
@@ -751,7 +848,11 @@ export async function start({ port = 8790, data, local = false, token, host, qui
           return createReadStream(f).pipe(res)
         }
         if (seg[0] === 'jobs') {
-          if (req.method === 'POST' && seg[1] === 'auto') return send(res, 200, await autoJob(req, u))
+          if (req.method === 'POST' && seg[1] === 'auto') {
+            const r = await autoJob(req, u, ci ? { meta: { by: ci } } : {})
+            if (ci) event({ type: 'ci', action: 'job', name: ci, id: r.id })
+            return send(res, 200, r)
+          }
           if (req.method === 'POST' && seg[1] === 'harden') {
             const { id, dir, j } = runJob('harden', null, { name: u.searchParams.get('name') || 'upload.zip' })
             const work = join(dir, 'work')
@@ -784,11 +885,19 @@ export async function start({ port = 8790, data, local = false, token, host, qui
             spawnShield(j, dir, ['scan', join(dir, name)], dir, null)
             return send(res, 200, { id })
           }
-          if (!seg[1]) return send(res, 200, [...jobs.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 100))
+          if (!seg[1]) return send(res, 200, [...jobs.values()].filter((x) => !ci || x.by === ci).sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 100))
           const j = jobs.get(seg[1])
           if (!j) return send(res, 404, { error: 'job' })
           const dir = join(F('jobs'), j.id)
           if (seg[2] === 'log') return send(res, 200, existsSync(join(dir, 'log.txt')) ? readFileSync(join(dir, 'log.txt')) : '', 'text/plain; charset=utf-8')
+          if (seg[2] === 'report') {
+            // 本任务的加固报告（JSON；?format=html 为网页版）；一个任务产出多个报告时（混合应用）取最后一个
+            const rd = join(dir, 'report')
+            const ext = u.searchParams.get('format') === 'html' ? '.html' : '.json'
+            const f = existsSync(rd) ? readdirSync(rd).filter((x) => x.endsWith(ext)).sort().pop() : null
+            if (!f) return send(res, 404, { error: 'no report' })
+            return send(res, 200, readFileSync(join(rd, f)), ext === '.html' ? 'text/html; charset=utf-8' : 'application/json; charset=utf-8')
+          }
           if (seg[2] === 'result') {
             const f = j.result ? join(dir, 'output', j.result) : join(dir, 'result.zip')
             if (!existsSync(f)) return send(res, 404, { error: 'no result' })
