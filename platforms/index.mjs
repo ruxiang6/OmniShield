@@ -2,9 +2,10 @@
 //   入口（命令行菜单 / 本机加固工具 / 服务端）先让用户选方向，再按方向识别输入、调用对应的加固实现。
 //   新增一个方向：在 platforms/ 下建目录，实现 harden 入口，在 DIRECTIONS 里登记即可。
 import { execFileSync } from 'child_process'
-import { closeSync, existsSync, openSync, readSync, readdirSync, statSync } from 'fs'
-import { extname, join, resolve } from 'path'
+import { closeSync, existsSync, openSync, readSync, readdirSync, rmSync, statSync } from 'fs'
+import { basename, extname, join, resolve } from 'path'
 import { zipList } from '../core/cli.mjs'
+import { log } from '../core/util.mjs'
 import { hardenBundle, isBundle } from './bundle.mjs'
 
 /** 公共能力（core/）：所有方向都可以用 */
@@ -182,8 +183,41 @@ export function detect(input) {
 }
 
 /** 按方向加固一个输入：targets（可选）限定允许的方向，输入不属于所选方向时报错 */
+/**
+ * 商业授权（商业版；开源版不检查）：加固前查授权是否有效、是否含本方向（服务器部署时还要含服务器部署）；
+ * 加固后按本次构建记录里的应用标识记账，超出授权的应用数即删除刚生成的产物并拒绝
+ */
+async function licensed(platform, input, o, run) {
+  const { EDITION } = await import('../core/edition.mjs')
+  if (EDITION !== 'commercial') return run()
+  const { requireLicense } = await import('../core/license.mjs')
+  const server = process.env.SHIELD_SERVER_MODE === '1'
+  const pre = requireLicense({ platform, server })
+  if (pre.notice) log.warn(pre.notice)
+  const t0 = new Date(Date.now() - 1000).toISOString()
+  const r = await run()
+  const { listBuilds } = await import('../core/build-record.mjs')
+  const rec = listBuilds().find((b) => String(b.createdAt || '') >= t0 && b.app?.name)
+  // 应用标识：构建记录里的包名 / Bundle ID；没有构建记录的方向（H5、鸿蒙安装包检测、混合应用）按输入名去掉扩展名与版本号
+  const appId = rec?.app?.name || basename(resolve(input)).replace(/\.[A-Za-z0-9]+$/, '').replace(/[-_. ]?v?\d+(\.\d+)+.*$/i, '').toLowerCase() || null
+  if (appId) {
+    try {
+      requireLicense({ platform, appId, server })
+    } catch (e) {
+      const out = r?.result?.output || o.opt('out')
+      if (out && existsSync(resolve(out))) rmSync(resolve(out), { recursive: true, force: true })
+      throw e
+    }
+  }
+  return r
+}
+
 export async function hardenInput(input, policy, o, targets = null) {
   const d = detect(input)
+  return licensed(d.platform === 'bundle' ? null : d.platform, input, o, () => hardenInputInner(input, d, policy, o, targets))
+}
+
+async function hardenInputInner(input, d, policy, o, targets) {
   if (d.platform === 'bundle') {
     // 混合应用：逐个产物按各自方向加固（--out 为输出目录），targets 限定时只要包含安卓或鸿蒙即可
     if (targets && !targets.some((t) => t === 'android' || t === 'harmony')) throw new Error(`${input} 是混合应用包（安卓 + 鸿蒙），不在本次选择的加固方向里`)

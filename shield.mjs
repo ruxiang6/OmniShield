@@ -203,6 +203,34 @@ try {
       } else await channelize(apk, chs, opt('out-dir'))
       break
     }
+    case 'license': {
+      // 商业授权：shield license machine（本机机器码，发给供应商）| status（当前授权）| install <授权文件或内容>
+      const L = await import('./core/license.mjs')
+      const sub = positional[0]
+      if (sub === 'machine') {
+        console.log(L.machineId() || '（读取机器码失败）')
+        break
+      }
+      if (sub === 'install') {
+        const src = positional[1]
+        if (!src) throw new Error('用法：shield license install <授权文件 .slb 或授权内容>')
+        const tok = existsSync(resolve(src)) ? readFileSync(resolve(src), 'utf8') : src
+        const r = L.installLicense(tok)
+        if (!r.ok) throw new Error(r.reason)
+        log.ok(`授权已安装 → ${r.path}`)
+      }
+      const st = L.licenseStatus()
+      if (!st.ok) {
+        log.bad(st.reason)
+        process.exit(1)
+      }
+      const l = st.lic
+      const PZ = { android: '安卓', ios: 'iOS', harmony: '鸿蒙', web: 'H5 / 小程序', desktop: '桌面' }
+      log.ok(`授权有效：${l.customer}（${l.id}），到期 ${new Date(l.expires).toISOString().slice(0, 10)}（剩 ${st.daysLeft} 天）`)
+      log.info(`加固方向：${(l.platforms || []).includes('*') ? '全部' : (l.platforms || []).map((x) => PZ[x] || x).join('、')}；服务器部署：${l.server ? '含' : '不含'}；应用数：${l.maxApps || '不限'}（已用 ${st.apps}）；机器：${(l.machines || []).length ? `绑定 ${l.machines.length} 台（本机 ${st.machine}）` : '不绑定'}`)
+      if (st.daysLeft <= 30) log.warn(`授权将于 ${st.daysLeft} 天后到期，请及时续期`)
+      break
+    }
     case 'perf': {
       // 加固前后性能对比（安卓）：shield perf 原包.apk 加固包.apk [--serial 设备号] [--rounds 3] [--starts 6] [--cpu-sec 20] [--steady-after 30] [--monkey 500] [--out 报告.md]
       //   阈值默认按常见 RFP（冷启动 ≤ +300 ms、包体 ≤ +20%、CPU ≤ +5 个百分点、内存 ≤ +10%），可用策略 perf.thresholds 覆盖；全部达标退出码 0

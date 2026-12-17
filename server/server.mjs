@@ -298,7 +298,8 @@ export async function start({ port = 8790, data, local = false, token, host, qui
   function spawnShield(j, dir, args, cwd, after) {
     const logf = createWriteStream(join(dir, 'log.txt'))
     // 客户端（Electron）里 process.execPath 是 Electron 本身：以 Node 模式运行加固引擎
-    const p = spawn(process.execPath, [join(SHIELD, 'shield.mjs'), ...args], { cwd, env: { ...process.env, FORCE_COLOR: '0', ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}) } })
+    // 服务器部署（非本地客户端）：加固时授权须含「服务器部署」
+    const p = spawn(process.execPath, [join(SHIELD, 'shield.mjs'), ...args], { cwd, env: { ...process.env, FORCE_COLOR: '0', SHIELD_SERVER_MODE: local ? '' : '1', ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}) } })
     p.stdout.pipe(logf, { end: false })
     p.stderr.pipe(logf, { end: false })
     p.on('close', async (code) => {
@@ -549,6 +550,20 @@ export async function start({ port = 8790, data, local = false, token, host, qui
         if (!isAdmin(req)) return send(res, 401, { error: 'unauthorized' })
         const seg = path.split('/').slice(3)
         if (seg[0] === 'saas') return await saas.admin(req, res, seg.slice(1))
+        // 商业授权：查看状态 / 安装授权（开源版没有授权检查）
+        if (seg[0] === 'license') {
+          const { EDITION } = await import('../core/edition.mjs')
+          if (EDITION !== 'commercial') return send(res, 200, { edition: EDITION, ok: true })
+          const L = await import('../core/license.mjs')
+          if (req.method === 'POST') {
+            const b = JSON.parse((await readBody(req)).toString('utf8') || '{}')
+            const r = L.installLicense(String(b.token || ''))
+            if (!r.ok) return send(res, 400, { ok: false, error: r.reason })
+          }
+          const st = L.licenseStatus()
+          const l = st.lic || {}
+          return send(res, 200, { edition: EDITION, ok: st.ok, reason: st.reason || '', machine: st.machine, customer: l.customer, id: l.id, expires: l.expires, daysLeft: st.daysLeft, platforms: l.platforms, server: !!l.server, serverNeeded: !local, maxApps: l.maxApps || 0, apps: st.apps || 0 })
+        }
         if (seg[0] === 'overview') {
           const ds = store.deviceStats()
           const byCode = {}

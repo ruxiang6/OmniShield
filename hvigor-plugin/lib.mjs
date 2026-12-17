@@ -17,11 +17,12 @@ const ENGINE_SKIP = /(^|\/)(deveco-plugin|test|fixtures)(\/|$)/
 export function engineDir() {
   const bundled = join(HERE, 'slbshield', 'engine')
   if (existsSync(join(bundled, 'shield.mjs'))) return bundled
-  // 开发仓库：先导出开源副本（去掉内部资料、扫描密钥）；客户端 / 服务器里没有导出脚本，引擎本身就是发布副本，直接取
+  // 开发仓库：先导出商业版引擎副本（去掉内部资料、扫描密钥）；客户端 / 服务器里没有导出脚本，引擎本身就是发布副本，直接取
   let oss = SHIELD
   if (existsSync(join(SHIELD, 'scripts', 'export-oss.mjs'))) {
     oss = join(tmpdir(), 'slbshield-engine-oss')
-    const r = spawnSync(process.execPath, [join(SHIELD, 'scripts', 'export-oss.mjs'), oss], { encoding: 'utf8' })
+    // 商业版引擎：去掉内部资料、扫描密钥，但保留核心能力（开源导出会把核心模块换成占位实现）
+    const r = spawnSync(process.execPath, [join(SHIELD, 'scripts', 'export-oss.mjs'), oss, '--commercial'], { encoding: 'utf8' })
     if (r.status !== 0) throw new Error(`导出引擎失败：${(r.stdout + r.stderr).slice(-800)}`)
   }
   const out = join(tmpdir(), 'slbshield-engine')

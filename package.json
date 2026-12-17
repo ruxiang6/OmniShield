@@ -9,7 +9,7 @@
   "scripts": {
     "prepare-app": "node shield.mjs prepare",
     "serve": "node shield.mjs serve",
-    "test": "node test/web.mjs",
+    "test": "node test/oss-smoke.mjs",
     "build:client": "node deploy/client/build.mjs",
     "doctor": "node shield.mjs doctor"
   },

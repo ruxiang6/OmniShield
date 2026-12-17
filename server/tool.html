@@ -50,6 +50,15 @@ a{color:var(--acc)}
   <a href="/console" target="_blank" class="mut" style="font-size:13px">控制台</a>
 </header>
 <main>
+  <div class="card hide" id="lic">
+    <div class="row" style="margin:0"><b>商业授权</b><span id="licState" class="mut" style="font-size:13px"></span></div>
+    <div class="row hide" id="licForm">
+      <span class="mut" style="font-size:13px">本机机器码 <code id="licMachine"></code>（发给供应商申请授权）</span>
+      <textarea id="licToken" rows="2" placeholder="粘贴授权内容（SLBL1. 开头）或授权文件里的文字" style="flex:1;min-width:280px"></textarea>
+      <button class="primary" id="licInstall">安装授权</button>
+    </div>
+    <div id="licMsg" class="mut" style="font-size:13px"></div>
+  </div>
   <div class="card hide" id="welcome" style="border-color:var(--acc);background:var(--accbg)">
     <div class="row" style="margin:0"><b>第一次使用？</b><span class="mut" style="font-size:13px">使用引导里有客户端、鸿蒙 DevEco 插件、服务器部署的每一步截图说明</span><span style="flex:1"></span>
       <a href="/guide/" target="_blank" class="primary" style="text-decoration:none;padding:6px 14px;border-radius:8px;color:#fff;background:var(--acc)">打开使用引导</a>
@@ -462,6 +471,33 @@ $('#adOut').onclick = () => adInstall(true)
 $('#xcDl').onclick = xcDownload
 $('#xcIn').onclick = () => xcInstall(false)
 $('#xcOut').onclick = () => xcInstall(true)
+async function licLoad() {
+  try {
+    const r = await fetch('/api/admin/license', { headers: H() })
+    if (!r.ok) return
+    const L = await r.json()
+    if (L.edition !== 'commercial') return
+    const PZ = { android: '安卓', ios: 'iOS', harmony: '鸿蒙', web: 'H5 / 小程序', desktop: '桌面' }
+    const bad = !L.ok || (L.serverNeeded && !L.server)
+    $('#lic').classList.toggle('hide', !bad && L.daysLeft > 30)
+    $('#licForm').classList.toggle('hide', !bad && L.daysLeft > 30)
+    $('#licMachine').textContent = L.machine || '（读取失败）'
+    $('#licState').innerHTML = bad
+      ? `<span class="err">${esc(L.ok ? '本授权不含服务器部署' : L.reason)}</span>`
+      : `<span class="${L.daysLeft <= 30 ? 'warn' : 'ok'}">${esc(L.customer)}：到期 ${new Date(L.expires).toISOString().slice(0, 10)}（剩 ${L.daysLeft} 天）；方向 ${(L.platforms || []).includes('*') ? '全部' : (L.platforms || []).map((x) => PZ[x] || x).join('、')}；应用 ${L.apps} / ${L.maxApps || '不限'}</span>`
+  } catch {}
+}
+$('#licInstall').onclick = async () => {
+  const token = $('#licToken').value.trim()
+  if (!token) { $('#licMsg').innerHTML = '<span class="err">请粘贴授权内容</span>'; return }
+  try {
+    const r = await fetch('/api/admin/license', { method: 'POST', headers: { ...H(), 'content-type': 'application/json' }, body: JSON.stringify({ token }) })
+    const j = await r.json()
+    $('#licMsg').innerHTML = r.ok && j.ok ? '<span class="ok">授权已安装</span>' : `<span class="err">${esc(j.error || j.reason || '安装失败')}</span>`
+    licLoad()
+  } catch (e) { $('#licMsg').innerHTML = `<span class="err">${esc(e.message)}</span>` }
+}
+licLoad()
 try { if (!localStorage.getItem('shield-guided')) $('#welcome').classList.remove('hide') } catch {}
 $('#welcomeOff').onclick = () => { $('#welcome').classList.add('hide'); try { localStorage.setItem('shield-guided', '1') } catch {} }
 $('#plugDl').onclick = plugDownload
