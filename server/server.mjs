@@ -20,7 +20,7 @@
 import http from 'http'
 import { spawn } from 'child_process'
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, timingSafeEqual, verify, sign, diffieHellman, hkdfSync, createCipheriv } from 'crypto'
-import { appendFileSync, copyFileSync, createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'fs'
+import { appendFileSync, chmodSync, copyFileSync, createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'fs'
 import { dirname, join, basename, relative } from 'path'
 import { fileURLToPath } from 'url'
 import { canonical, edSign, PROJECT_ROOT } from '../core/util.mjs'
@@ -46,6 +46,19 @@ export async function start({ port = 8790, data, local = false, token, host, qui
   const DATA = data || process.env.SHIELD_DATA || join(SHIELD, 'server-data')
   mkdirSync(join(DATA, 'jobs'), { recursive: true })
   const F = (n) => join(DATA, n)
+  // 现场数据保护：服务器部署（或配置了主密钥的本机客户端）时，密钥、配置、构建记录在磁盘上加密；数据目录只有本用户可读写
+  const SS = await import('../core/secure-store.mjs')
+  let masterSource = ''
+  if (!local || process.env.SHIELD_MASTER_KEY || process.env.SHIELD_MASTER_KEY_FILE) {
+    masterSource = SS.initMasterKey(DATA, F).source
+    try {
+      chmodSync(DATA, 0o700)
+    } catch {}
+    // 迁移：老版本留下的明文转成密文
+    for (const f of readdirSync(DATA)) if (/\.json$|^server-key\.pem$|^server-ec\.pem$|^attest-secret$/.test(f) && statSync(F(f)).isFile()) SS.sealInPlace(F(f))
+    const { BUILDS_DIR: BD } = await import('../core/build-record.mjs')
+    if (existsSync(BD)) for (const d of readdirSync(BD)) if (existsSync(join(BD, d, 'build.json'))) SS.sealInPlace(join(BD, d, 'build.json'))
+  }
   // 配置类 JSON 读取缓存 1 秒（高并发上报时不再逐条读盘）；本进程写入时同步更新缓存
   const jcache = new Map()
   const readJson = (n, d) => {
@@ -53,7 +66,7 @@ export async function start({ port = 8790, data, local = false, token, host, qui
     if (c && Date.now() - c.t < 1000) return c.v === undefined ? d : c.v
     let v
     try {
-      v = JSON.parse(readFileSync(F(n), 'utf8'))
+      v = JSON.parse(SS.readMaybeSealed(F(n)).toString('utf8'))
     } catch {
       v = undefined
     }
@@ -61,30 +74,39 @@ export async function start({ port = 8790, data, local = false, token, host, qui
     return v === undefined ? d : v
   }
   const writeJson = (n, v) => {
-    writeFileSync(F(n), JSON.stringify(v, null, 2))
+    SS.writeMaybeSealed(F(n), JSON.stringify(v, null, 2))
     jcache.set(n, { t: Date.now(), v })
   }
 
   // ── 密钥与配置 ────────────────────────────────
   if (!existsSync(F('server-key.pem'))) {
     const { privateKey } = generateKeyPairSync('ed25519')
-    writeFileSync(F('server-key.pem'), privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 })
+    SS.writeMaybeSealed(F('server-key.pem'), privateKey.export({ type: 'pkcs8', format: 'pem' }))
   }
-  const serverKey = createPrivateKey(readFileSync(F('server-key.pem')))
+  const serverKey = createPrivateKey(SS.readMaybeSealed(F('server-key.pem')))
   const serverPub = createPublicKey(serverKey).export({ type: 'spki', format: 'pem' }).toString()
   // 移动端用 ECDSA P-256 验签（Android 13 以下没有 Ed25519；iOS / 鸿蒙同样原生支持 P-256）
   if (!existsSync(F('server-ec.pem'))) {
     const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
-    writeFileSync(F('server-ec.pem'), privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 })
+    SS.writeMaybeSealed(F('server-ec.pem'), privateKey.export({ type: 'pkcs8', format: 'pem' }))
   }
-  const serverEc = createPrivateKey(readFileSync(F('server-ec.pem')))
+  const serverEc = createPrivateKey(SS.readMaybeSealed(F('server-ec.pem')))
   const serverEcPub = createPublicKey(serverEc).export({ type: 'spki', format: 'der' }).toString('base64')
+  // 管理员令牌：只存摘要（adminTokenHash）；首次生成时在启动日志里显示一次，忘记了用 node shield.mjs admin-token --reset 重置
+  let newAdminToken = ''
   const cfg = readJson('config.json', null) || (() => {
-    const c = { adminToken: randomBytes(24).toString('base64url'), maxDevicesPerLicense: 2, ticketHours: 24 }
+    newAdminToken = randomBytes(24).toString('base64url')
+    const c = { adminTokenHash: createHash('sha256').update(newAdminToken).digest('hex'), maxDevicesPerLicense: 2, ticketHours: 24 }
     writeJson('config.json', c)
     return c
   })()
-  const adminToken = token || process.env.SHIELD_ADMIN_TOKEN || cfg.adminToken
+  if (cfg.adminToken && !cfg.adminTokenHash) {
+    // 老版本明文存的令牌：转成摘要（令牌本身不变，管理员照常使用）
+    cfg.adminTokenHash = createHash('sha256').update(cfg.adminToken).digest('hex')
+    delete cfg.adminToken
+    writeJson('config.json', cfg)
+  }
+  const adminToken = token || process.env.SHIELD_ADMIN_TOKEN || ''
   // 授权公钥：用来验证客户的 RUA1 授权码（与应用内置公钥同一把）
   const licensePub = (() => {
     if (process.env.SHIELD_LICENSE_PUBKEY) return process.env.SHIELD_LICENSE_PUBKEY
@@ -142,7 +164,7 @@ export async function start({ port = 8790, data, local = false, token, host, qui
   const saveUpload = (req, file, limit = 1 << 30) =>
     new Promise((resolve, reject) => {
       let n = 0
-      const w = createWriteStream(file)
+      const w = createWriteStream(file, { mode: 0o600 })
       req.on('data', (c) => {
         n += c.length
         if (n > limit) {
@@ -156,9 +178,11 @@ export async function start({ port = 8790, data, local = false, token, host, qui
     })
   const isAdmin = (req) => {
     const h = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '')
-    const a = Buffer.from(h)
-    const b = Buffer.from(adminToken)
-    return a.length === b.length && timingSafeEqual(a, b)
+    if (!h) return false
+    // 指定了令牌（参数 / 环境变量）就比令牌，否则比数据目录里存的摘要
+    const a = adminToken ? Buffer.from(h) : Buffer.from(createHash('sha256').update(h).digest('hex'))
+    const b = Buffer.from(adminToken || readJson('config.json', cfg).adminTokenHash || '')
+    return b.length > 0 && a.length === b.length && timingSafeEqual(a, b)
   }
 
   // 构建插件包：优先用预先打好的（插件目录 dist/、数据目录缓存），但比引擎源码旧就重新打包——插件自带引擎，旧包会把旧引擎发给客户
@@ -274,8 +298,8 @@ export async function start({ port = 8790, data, local = false, token, host, qui
   // ── 平台官方设备证明 ──
   const attestSecret = () => {
     const f = F('attest-secret')
-    if (!existsSync(f)) writeFileSync(f, randomBytes(32).toString('hex'), { mode: 0o600 })
-    return Buffer.from(readFileSync(f, 'utf8').trim(), 'hex')
+    if (!existsSync(f)) SS.writeMaybeSealed(f, randomBytes(32).toString('hex'))
+    return Buffer.from(SS.readMaybeSealed(f).toString('utf8').trim(), 'hex')
   }
   const usedChallenges = new Map() // 挑战 → 过期时间（一次性；多进程模式下本接口只在主进程处理）
   async function platformAttest(body, ip, mc) {
@@ -330,6 +354,29 @@ export async function start({ port = 8790, data, local = false, token, host, qui
     if (j) jobs.set(j.id, { ...j, state: j.state === 'running' ? 'failed' : j.state })
   }
   const saveJob = (j) => writeFileSync(join(F('jobs'), j.id, 'job.json'), JSON.stringify(j, null, 2))
+  // 数据保留：加固任务目录（客户的安装包、产物、日志）超过保留天数删除；上传的签名材料超过保留小时删除（运行中的任务不动）
+  const RETAIN_DAYS = process.env.SHIELD_JOB_RETENTION_DAYS !== undefined ? +process.env.SHIELD_JOB_RETENTION_DAYS : local ? 0 : 14
+  const UPLOAD_TTL_H = +(process.env.SHIELD_UPLOAD_TTL_HOURS || 24)
+  const sweep = (now = Date.now()) => {
+    let jobsGone = 0
+    let upsGone = 0
+    if (RETAIN_DAYS > 0)
+      for (const [id, j] of jobs) {
+        const t = Date.parse(j.finishedAt || j.createdAt || '')
+        if (j.state !== 'running' && t && now - t > RETAIN_DAYS * 86400_000) {
+          rmSync(join(F('jobs'), id), { recursive: true, force: true })
+          jobs.delete(id)
+          jobsGone++
+        }
+      }
+    if (existsSync(F('uploads')))
+      for (const u of readdirSync(F('uploads'))) {
+        const st = statSync(join(F('uploads'), u))
+        if (now - st.mtimeMs > UPLOAD_TTL_H * 3600_000) rmSync(join(F('uploads'), u), { force: true }), upsGone++
+      }
+    if (jobsGone || upsGone) event({ type: 'retention', jobs: jobsGone, uploads: upsGone })
+    return { jobs: jobsGone, uploads: upsGone }
+  }
   // SaaS 自助注册与试用（H-12）：config.json 的 saas.enabled 打开
   // 在线租约（厂商授权服务器才开，见 server/lease.mjs）
   const leaseSvc = await (await import('./lease.mjs')).createLeaseService({ DATA, readJson, writeJson, event })
@@ -968,11 +1015,19 @@ export async function start({ port = 8790, data, local = false, token, host, qui
   }
   server.snapshot = () => ({ overrides: overrides(), revoked: revoked().devices, signatures: rc.signatures(), fuses: rc.state.fuses, ratePerMin: +process.env.SHIELD_RATE_PER_MIN || cfg.ratePerMin || 120 })
   server.store = store
+  // 数据保留：启动时清一次，之后每小时一次
+  sweep()
+  const sweepTimer = setInterval(sweep, 3600_000)
+  sweepTimer.unref()
+  server.on('close', () => clearInterval(sweepTimer))
+  server.sweep = sweep
   server.on('close', () => store.close())
   if (quiet) return server
   console.log(`SLB-Shield ${local ? '本机加固工具' : '服务端'}已启动  http://127.0.0.1:${port}/   数据目录 ${DATA}`)
   console.log(`  构建记录目录：${BUILDS_DIR}`)
-  console.log(`  管理员令牌：${process.env.SHIELD_ADMIN_TOKEN ? '（来自环境变量 SHIELD_ADMIN_TOKEN）' : adminToken}`)
+  console.log(`  管理员令牌：${process.env.SHIELD_ADMIN_TOKEN ? '（来自环境变量 SHIELD_ADMIN_TOKEN）' : newAdminToken ? `${newAdminToken}（只显示这一次，数据目录里只存摘要；忘记了用 node shield.mjs admin-token --reset 重置）` : '（数据目录里只存摘要；忘记了用 node shield.mjs admin-token --reset 重置）'}`)
+  if (masterSource) console.log(`  数据加密：主密钥来自${masterSource === 'env' ? '环境变量 SHIELD_MASTER_KEY' : masterSource === 'file' ? `文件 ${process.env.SHIELD_MASTER_KEY_FILE}` : `数据目录 ${F('master.key')}（建议改用 SHIELD_MASTER_KEY_FILE 指向数据目录以外的文件 / Docker secret，并把这个文件移走）`}`)
+  console.log(`  数据保留：加固任务 ${RETAIN_DAYS ? `${RETAIN_DAYS} 天` : '不自动清理'}，上传的签名材料 ${UPLOAD_TTL_H} 小时（SHIELD_JOB_RETENTION_DAYS / SHIELD_UPLOAD_TTL_HOURS）`)
   console.log(`  服务端公钥（填进 policy.server.serverPublicKey）：\n${serverPub}`)
   console.log(`  移动端服务端公钥（填进 policy.server.serverEcPublicKey）：${serverEcPub}`)
   if (!licensePub) console.log('  ! 未配置授权公钥（SHIELD_LICENSE_PUBKEY 或 数据目录/license-public.pem），在线证明将不能校验授权码')

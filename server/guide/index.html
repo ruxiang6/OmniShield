@@ -398,12 +398,15 @@ BUILD SUCCESSFUL in 7s</pre>
 <div class="warn">服务器（Linux / Docker）支持：安卓、H5 / 小程序、桌面 Electron、Linux ELF、Windows PE。iOS / macOS 需要 Xcode、鸿蒙需要 DevEco，只能在对应的 Mac / PC 上用客户端、DevEco 插件或命令行加固。</div>
 <h3 id="server-docker">1. Docker 一键部署（推荐）</h3>
 <pre>git clone &lt;仓库地址&gt; omnishield &amp;&amp; cd omnishield
+# 数据加密主密钥（首次）：与数据目录分开保存、分开备份
+openssl rand -base64 32 &gt; deploy/server/master.key &amp;&amp; chmod 600 deploy/server/master.key
 docker compose -f deploy/server/docker-compose.yml up -d
-# 首次启动会生成管理员令牌，从日志里取：
+# 首次启动会生成管理员令牌（只显示这一次），从日志里取：
 docker compose -f deploy/server/docker-compose.yml logs | grep 管理员令牌</pre>
 <ul>
 <li>镜像内置 JDK 17、Android SDK、apktool、clang / lld，无需另装。</li>
-<li>数据（管理员令牌、服务端密钥、构建记录、报告）在 <code>deploy/server/data/</code>，备份这个目录即可。</li>
+<li>数据（服务端密钥、配置、构建记录、报告）在 <code>deploy/server/data/</code>：密钥、配置、构建记录用主密钥加密存放；查看 / 修改配置用 <code>node shield.mjs datafile cat|put config.json</code>。</li>
+<li>容器以非 root 运行、根文件系统只读、去掉全部 Linux 能力；加固任务目录默认 14 天、上传的签名材料 24 小时后自动删除。</li>
 <li>端口默认只绑定 <code>127.0.0.1:8790</code>，对外请加 HTTPS 反向代理（下一节）。也可在启动前设置环境变量 <code>SHIELD_ADMIN_TOKEN</code> 指定令牌。</li>
 </ul>
 <h3 id="server-https">2. HTTPS 与域名（nginx）</h3>
@@ -445,9 +448,10 @@ server { listen 80; server_name shield.example.com; return 301 https://$host$req
 </ol>
 <h3 id="server-ops">7. 备份、升级与安全</h3>
 <ul>
-<li><b>备份</b>：<code>deploy/server/data/</code>（含构建记录，还原崩溃堆栈要用）。</li>
+<li><b>备份</b>：<code>deploy/server/data/</code>（含构建记录，还原崩溃堆栈要用）与主密钥 <code>master.key</code>，两者分开存放。</li>
+<li><b>换主密钥</b>：<code>SHIELD_NEW_MASTER_KEY=$(openssl rand -base64 32) node shield.mjs rekey</code>（服务器停止时执行）。</li>
 <li><b>升级</b>：<code>git pull &amp;&amp; docker compose -f deploy/server/docker-compose.yml up -d --build</code>，数据目录保留。</li>
-<li><b>令牌</b>：管理员令牌等同于服务器全部权限，只在 HTTPS 下使用、定期更换（删掉 <code>data/config.json</code> 里的 <code>adminToken</code> 后重启会重新生成）。</li>
+<li><b>令牌</b>：管理员令牌等同于服务器全部权限，只在 HTTPS 下使用、定期更换（<code>node shield.mjs admin-token --reset</code> 重置，数据目录里只存摘要）。</li>
 <li><b>隔离</b>：加固任务会执行上传工程的构建，建议服务器单独部署、不与其他业务混用。</li>
 </ul>
 </section>

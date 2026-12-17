@@ -7,6 +7,8 @@ import cluster from 'cluster'
 import http from 'http'
 import { createPrivateKey, randomBytes, sign } from 'crypto'
 import { readFileSync } from 'fs'
+// 工作进程继承主进程的主密钥环境变量（SHIELD_MASTER_KEY / SHIELD_MASTER_KEY_FILE），密文照常读
+import { readMaybeSealed } from '../core/secure-store.mjs'
 import { join } from 'path'
 import { fileURLToPath } from 'url'
 import { canonical, edSign } from '../core/util.mjs'
@@ -61,8 +63,8 @@ export async function startCluster({ port = 8790, data, token, workers = 4 } = {
 function runWorker() {
   const DATA = process.env.SHIELD_DATA
   const UP = +process.env.SHIELD_UPSTREAM
-  const serverKey = createPrivateKey(readFileSync(join(DATA, 'server-key.pem')))
-  const serverEc = createPrivateKey(readFileSync(join(DATA, 'server-ec.pem')))
+  const serverKey = createPrivateKey(readMaybeSealed(join(DATA, 'server-key.pem')))
+  const serverEc = createPrivateKey(readMaybeSealed(join(DATA, 'server-ec.pem')))
   let S = { overrides: { global: {}, builds: {} }, revoked: [], signatures: {}, fuses: [], ratePerMin: 120 }
   let revokedSet = new Set()
   process.on('message', (m) => {
@@ -110,7 +112,7 @@ function runWorker() {
   }
   let wcfg = null
   try {
-    wcfg = JSON.parse(readFileSync(join(process.env.SHIELD_DATA, 'config.json'), 'utf8'))
+    wcfg = JSON.parse(readMaybeSealed(join(process.env.SHIELD_DATA, 'config.json')).toString('utf8'))
   } catch {}
   const srv = createServerFor(wcfg, process.env.SHIELD_DATA, (req, res) => {
     const path = req.url.split('?')[0]

@@ -6,11 +6,13 @@
 
 ```bash
 git clone <仓库地址> omnishield && cd omnishield
+openssl rand -base64 32 > deploy/server/master.key && chmod 600 deploy/server/master.key   # 数据加密主密钥（首次）
 docker compose -f deploy/server/docker-compose.yml up -d
-docker compose -f deploy/server/docker-compose.yml logs | grep 管理员令牌   # 首次启动生成的管理员令牌
+docker compose -f deploy/server/docker-compose.yml logs | grep 管理员令牌   # 首次启动生成的管理员令牌（只显示这一次）
 ```
 
-- 数据（管理员令牌、服务端密钥、构建记录、报告、缓存）在 `deploy/server/data/`，备份这个目录即可。
+- 数据（服务端密钥、配置、构建记录、报告、缓存）在 `deploy/server/data/`，其中的密钥、配置、构建记录是密文，见下面「数据加密与主密钥」。
+- **主密钥 `deploy/server/master.key` 与数据目录分开保存、分开备份**，丢了数据目录里的密文就解不开。
 - 镜像内置 JDK 17、Android SDK（build-tools + platform）、apktool、clang/lld，支持安卓、H5 / 小程序、桌面 Electron、Linux ELF、Windows PE 方向。
 - 端口默认只绑定 `127.0.0.1`，请在前面加 HTTPS 反向代理（`nginx.conf.example`）。
 
@@ -21,6 +23,53 @@ docker compose -f deploy/server/docker-compose.yml logs | grep 管理员令牌  
 - 供应商生成发布引擎与镜像：`node scripts/build-engine.mjs /tmp/omnishield-release && docker build -f /tmp/omnishield-release/deploy/server/Dockerfile -t omnishield /tmp/omnishield-release`。
 - 客户部署后，在工具页「商业授权」安装授权。授权须含服务器部署，并且要带本版本引擎的密钥：新签发的授权都带；更早的授权会提示「授权文件里没有本版本引擎的密钥」，需要找供应商换发。
 - 发布引擎的文件不要改动（包括格式化、加日志）。改了以后加固会报「引擎文件被改动……解密校验失败」，重新安装即可。
+
+### 数据加密与主密钥
+
+服务器在磁盘上加密以下数据：
+
+- 服务端私钥（`server-key.pem`、`server-ec.pem`）；
+- 平台设备证明密钥（`attest-secret`）；
+- 全部配置（`config.json`、`riskctl.json`、CI 令牌、SaaS 账号等）；
+- 构建记录（`builds/*/build.json`，含在线托管密钥与混淆种子）。
+
+算法是 AES-256-GCM，以文件名作为附加数据，互换文件会被识别。
+
+**主密钥来源**（按顺序）：
+
+1. 环境变量 `SHIELD_MASTER_KEY`；
+2. `SHIELD_MASTER_KEY_FILE` 指向的文件，例如 Docker secret、密钥管理系统 / KMS 挂载的文件；
+3. 都没有时，在数据目录生成 `master.key`。这样只能防部分泄露，启动日志会提示改用前两种。
+
+| 情况 | 结果 |
+|---|---|
+| 老版本的明文数据 | 首次启动时自动转成密文 |
+| 主密钥不对 | 拒绝启动，并说明原因（不会把数据当坏的覆盖） |
+
+运维命令（在服务器停止时执行；Docker 部署用 `docker compose run --rm omnishield node shield.mjs …`）：
+
+| 命令 | 用途 |
+|---|---|
+| `node shield.mjs datafile cat config.json` | 查看加密的配置。数据目录里的配置是密文，不能直接用编辑器改 |
+| `node shield.mjs datafile put config.json < 新配置.json` | 修改配置：校验 JSON 后加密写回 |
+| `SHIELD_NEW_MASTER_KEY=$(openssl rand -base64 32) node shield.mjs rekey` | 更换主密钥：先用当前主密钥全部解开，再用新主密钥重新加密，任何一个解不开就不动 |
+| `node shield.mjs admin-token --reset` | 重置管理员令牌。令牌在数据目录里只存摘要；首次生成时只在启动日志里显示一次 |
+
+`--data <数据目录>` 可指定数据目录，默认取 `SHIELD_DATA`。
+
+**数据保留**：
+
+- 加固任务目录（客户上传的安装包、产物、日志）默认保留 14 天，由 `SHIELD_JOB_RETENTION_DAYS` 设置，0 表示不自动清理；
+- 上传的签名证书默认保留 24 小时，由 `SHIELD_UPLOAD_TTL_HOURS` 设置；
+- CI 带来的签名材料在任务结束时即删；
+- 启动时清理一次，之后每小时清理一次；运行中的任务不动。
+
+**容器加固**（`docker-compose.yml`）：
+
+- 以非 root 用户运行；
+- 根文件系统只读，可写的只有数据卷和内存里的 `/tmp`；
+- 去掉全部 Linux 能力，禁止提权，限制进程数；
+- 数据目录权限 700，新建文件 600。
 
 ## 2. 裸机（不用 Docker）
 
@@ -68,8 +117,10 @@ GitHub Actions / GitLab CI / Jenkins 模板见 `ci/`，完整步骤见 `docs/CI�
 
 ## 5. 安全建议
 
-- 管理员令牌等同于服务器全部权限，只在 HTTPS 下使用，定期更换（删掉 `data/config.json` 里的 `adminToken` 后重启会重新生成）。
-- 构建记录含加壳种子与混淆映射，`data/builds/` 不要外传。
+- 管理员令牌等同于服务器全部权限，只在 HTTPS 下使用，定期更换（`node shield.mjs admin-token --reset`）。
+- 构建记录含加壳种子与托管密钥，已加密存放；混淆映射文件（`mapping.txt`、`maps/`）是明文，`data/builds/` 不要外传。
+- 设备与风险事件库（`store.db`）未做文件级加密，请放在加密卷上（云盘加密 / LUKS / BitLocker）。
+- 客户自带的 TLS 证书私钥（`config.json` 里 `tls.key` 指向的文件）按客户自己的方式保管。
 - 加固任务会执行客户上传的工程构建（源码模式），建议服务器单独部署、不与其他业务混用。
 
 ## 风控引擎（特征库、熔断、风险情报、预警）
@@ -97,7 +148,7 @@ GitHub Actions / GitLab CI / Jenkins 模板见 `ci/`，完整步骤见 `docs/CI�
 
 - 存储：数据目录下 `shield.db`（SQLite，Node 自带 `node:sqlite`，WAL + 批量事务写入）；运行环境没有 `node:sqlite` 时自动退回 JSON 文件。旧版 `devices.json` 首次启动自动导入。
 - 多进程：`node shield.mjs serve --workers 4`（或环境变量 `SHIELD_WORKERS=4`）。工作进程共享对外端口，自己处理风险上报和策略拉取（校验、限流、签名），写入每 100 ms 汇总给主进程；主进程是唯一写入者，负责入库和风控（熔断计数、评分、预警结果在多进程下保持一致），控制台 / 管理 / 在线证明由主进程处理。工作进程异常退出会自动拉起。
-- 限流：默认每个 IP 每分钟 120 次，运营商 NAT 下可在 `config.json` 设 `ratePerMin`（或环境变量 `SHIELD_RATE_PER_MIN`）。
+- 限流：默认每个 IP 每分钟 120 次，运营商 NAT 下可在 `config.json`（`datafile put`）设 `ratePerMin`（或环境变量 `SHIELD_RATE_PER_MIN`）。
 - 压测：`node test/loadtest.mjs --workers 1,4,8 --seconds 10`（真实签名接口，上报 90% + 拉策略 10%，10 万台模拟设备；压完核对入库数）。
 
 本机实测（10 核 Apple M4，压测进程与服务端同机，2026-12-10）：
@@ -112,7 +163,7 @@ GitHub Actions / GitLab CI / Jenkins 模板见 `ci/`，完整步骤见 `docs/CI�
 
 ## SaaS 自助注册与试用（可选）
 
-`config.json` 加 `"saas": { "enabled": true, "codeWebhook": "https://你的邮件或短信网关", "trialJobs": 3, "trialMaxMB": 50, "dailyJobs": 50, "maxMB": 1024, "retentionDays": 180, "scanCmd": "clamscan --no-summary {file}" }`。
+`config.json`（`node shield.mjs datafile put config.json`）加 `"saas": { "enabled": true, "codeWebhook": "https://你的邮件或短信网关", "trialJobs": 3, "trialMaxMB": 50, "dailyJobs": 50, "maxMB": 1024, "retentionDays": 180, "scanCmd": "clamscan --no-summary {file}" }`。
 用户接口 `/api/saas/register | verify | login | me | realname | apikey | jobs`；管理接口 `/api/admin/saas/accounts | review | suspend | blocklist`。
 合规（YD/T 3474）：实名（企业 + 统一社会信用代码，管理员审核）、加固前哈希黑名单与扫描器、每次提交 / 完成写审计（原包与产物 SHA-256），原包按 retentionDays 保留。
 
@@ -129,7 +180,7 @@ GitHub Actions / GitLab CI / Jenkins 模板见 `ci/`，完整步骤见 `docs/CI�
 
 **开启**：加固策略里 `{"attest": {"enable": true}}`（或按端 `{"attest": {"harmony": true}}`），并配置 `server.url`。
 
-**服务端参数**：写在数据目录的 `config.json`：
+**服务端参数**：写在数据目录的 `config.json`（密文存放，用 `node shield.mjs datafile cat|put config.json` 查看 / 修改）：
 
 ```json
 {

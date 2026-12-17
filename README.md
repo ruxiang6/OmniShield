@@ -97,6 +97,7 @@ Android Studio → Settings → Plugins → Install Plugin from Disk… 选 `SLB
 ### 服务器（团队 / CI）
 
 ```bash
+openssl rand -base64 32 > deploy/server/master.key && chmod 600 deploy/server/master.key   # 数据加密主密钥（首次）
 docker compose -f deploy/server/docker-compose.yml up -d
 ```
 
@@ -178,6 +179,6 @@ CC=$PWD/bin/omni-clang CXX=$PWD/bin/omni-clang++ make    # 任意 C/C++ 工程�
 
 User manual (Chinese, with screenshots): [docs/使用手册.md](docs/使用手册.md). HarmonyOS teams can install the DevEco Studio IDE plugin (menu “SLB-Shield”, one-click project hook-up, graphical settings incl. LLVM obfuscation mode: all / key functions only / off).
 
-Quick start: `npm install && node shield.mjs doctor && node shield.mjs harden app.apk --target android`. Server: `docker compose -f deploy/server/docker-compose.yml up -d`. Desktop client: see Releases (macOS arm64/x64, Windows x64/ia32).
+Quick start: `npm install && node shield.mjs doctor && node shield.mjs harden app.apk --target android`. Server: `openssl rand -base64 32 > deploy/server/master.key && docker compose -f deploy/server/docker-compose.yml up -d` (the master key encrypts server keys, config and build records at rest; keep it apart from the data volume). Desktop client: see Releases (macOS arm64/x64, Windows x64/ia32).
 
 License: **AGPL-3.0** — free to use and modify (including commercially); if you distribute a modified version or offer it as a network service, you must publish its full source under AGPL-3.0. Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md). Use it only on applications you are authorized to protect.

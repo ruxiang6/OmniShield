@@ -1,4 +1,6 @@
-# 服务器部署：在仓库根目录执行  docker compose -f deploy/server/docker-compose.yml up -d
+# 服务器部署：在仓库根目录执行（首次先生成主密钥，见 deploy/server/README.md「数据加密与主密钥」）
+#   openssl rand -base64 32 > deploy/server/master.key && chmod 600 deploy/server/master.key
+#   docker compose -f deploy/server/docker-compose.yml up -d
 # 生产环境请在前面加 HTTPS 反向代理（见 nginx.conf.example），并把证书公钥指纹（node shield.mjs pin https://域名）填进加固策略 server.pins
 services:
   omnishield:
@@ -6,11 +8,27 @@ services:
     restart: unless-stopped
     ports: ["127.0.0.1:8790:8790"]   # 只给本机反向代理访问；直接对外请改成 "8790:8790"
     volumes: ["./data:/data"]
+    # 主密钥：数据目录里的服务端私钥、证明密钥、配置、构建记录都用它加密；放在数据卷以外（这里是 Docker secret），
+    # 数据卷或它的备份泄露时里面仍是密文。也可以改用 KMS / 密钥管理系统挂载的文件（改 SHIELD_MASTER_KEY_FILE）
+    secrets: [omnishield_master_key]
+    # 容器加固：根文件系统只读（可写的只有数据卷与内存里的 /tmp）、去掉全部 Linux 能力、禁止提权、限制进程数；镜像内以非 root 用户 node 运行
+    read_only: true
+    tmpfs: ["/tmp:size=4g,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 1024
     environment:
-      # 管理员令牌（不设则首次启动自动生成，写在 /data/config.json，并打印在日志里）
+      SHIELD_MASTER_KEY_FILE: /run/secrets/omnishield_master_key
+      # 数据保留：加固任务目录（客户安装包、产物、日志）保留天数（0 = 不自动清理）；上传的签名材料保留小时数
+      SHIELD_JOB_RETENTION_DAYS: ${SHIELD_JOB_RETENTION_DAYS:-14}
+      SHIELD_UPLOAD_TTL_HOURS: ${SHIELD_UPLOAD_TTL_HOURS:-24}
+      # 管理员令牌（不设则首次启动自动生成，只在日志里显示一次，数据目录里只存摘要；忘记了用 admin-token --reset 重置）
       SHIELD_ADMIN_TOKEN: ${SHIELD_ADMIN_TOKEN:-}
       SHIELD_CI_TOKEN: ${SHIELD_CI_TOKEN:-}
       # 授权公钥 PEM（校验客户端授权码，可选），也可放 /data/license-public.pem
       SHIELD_LICENSE_PUBKEY: ${SHIELD_LICENSE_PUBKEY:-}
       # 签名私钥 PEM（桌面 Electron 加固的签名清单需要；只做其他方向可不设）
       SLBAGENT_SIGN_KEY: ${SLBAGENT_SIGN_KEY:-}
+secrets:
+  omnishield_master_key:
+    file: ${SHIELD_MASTER_KEY_PATH:-./master.key}

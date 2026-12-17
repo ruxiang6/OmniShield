@@ -14,3 +14,5 @@ deploy/server/data/
 *-shield.*
 .DS_Store
 package-lock.json
+deploy/server/master.key
+master.key

@@ -409,6 +409,25 @@ try {
       }
       break
     }
+    case 'admin-token': {
+      // 重置服务器管理员令牌（服务器停止时执行）：shield admin-token --reset [--data 数据目录]
+      if (!argv.includes('--reset')) throw new Error('用法：shield admin-token --reset [--data 服务器数据目录]')
+      const tok = await (await import('./core/onsite.mjs')).adminTokenReset(opt('data'))
+      log.ok(`管理员令牌已重置（只显示这一次，数据目录里只存摘要）：${tok}`)
+      break
+    }
+    case 'datafile': {
+      // 查看 / 修改数据目录里加密存放的配置：shield datafile cat|put <文件名> [--data 数据目录]
+      const r = await (await import('./core/onsite.mjs')).dataFile(positional[0], positional[1], opt('data'))
+      process.stdout.write(r.endsWith('\n') ? r : r + '\n')
+      break
+    }
+    case 'rekey': {
+      // 更换数据加密主密钥（服务器停止时执行）：SHIELD_NEW_MASTER_KEY=… shield rekey [--data 数据目录]
+      const r = await (await import('./core/onsite.mjs')).rekey(opt('data'))
+      log.ok(`已用新主密钥重新加密 ${r.files} 个文件；之后用新主密钥启动服务器（旧主密钥不再能解开）`)
+      break
+    }
     case 'serve':
       // --workers N：多进程模式（工作进程处理上报 / 策略，主进程唯一写入者）；默认单进程
       if (+opt('workers', process.env.SHIELD_WORKERS || 1) > 1) await import('./server/cluster.mjs').then((m) => m.startCluster({ port: +opt('port', process.env.PORT || 8790), data: opt('data'), token: opt('token'), workers: +opt('workers', process.env.SHIELD_WORKERS) }))

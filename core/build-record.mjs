@@ -2,6 +2,7 @@
 // 服务端用它识别「重打包 / 被改过的客户端」（D-19），本地用它做崩溃堆栈还原（H-07）与统计报表（H-04）。
 // 注意：在线密钥（secrets）只存在构建记录和服务端，不进安装包。
 import { existsSync, readFileSync, writeFileSync, readdirSync } from 'fs'
+import { readMaybeSealed, writeMaybeSealed } from './secure-store.mjs'
 import { join } from 'path'
 import { randomBytes } from 'crypto'
 import { SHIELD_DIR, ensureDir } from './util.mjs'
@@ -27,7 +28,8 @@ export function setWatermark(fn) {
 }
 
 export function saveBuild(rec, { current = false } = {}) {
-  writeFileSync(join(buildDir(rec.buildId), 'build.json'), JSON.stringify(rec, null, 2))
+  // 服务器部署（有主密钥）时加密存放：构建记录里有在线托管密钥与混淆种子
+  writeMaybeSealed(join(buildDir(rec.buildId), 'build.json'), JSON.stringify(rec, null, 2))
   if (current) writeFileSync(CURRENT(), JSON.stringify({ buildId: rec.buildId }))
 }
 
@@ -38,13 +40,20 @@ export function loadBuild(id) {
   }
   const f = join(BUILDS_DIR, id, 'build.json')
   if (!existsSync(f)) throw new Error(`找不到加固记录 ${id}`)
-  return JSON.parse(readFileSync(f, 'utf8'))
+  return JSON.parse(readMaybeSealed(f).toString('utf8'))
 }
 
 export function listBuilds() {
   if (!existsSync(BUILDS_DIR)) return []
   return readdirSync(BUILDS_DIR)
     .filter((d) => existsSync(join(BUILDS_DIR, d, 'build.json')))
-    .map((d) => JSON.parse(readFileSync(join(BUILDS_DIR, d, 'build.json'), 'utf8')))
+    .map((d) => {
+      try {
+        return JSON.parse(readMaybeSealed(join(BUILDS_DIR, d, 'build.json')).toString('utf8'))
+      } catch {
+        return null
+      }
+    })
+    .filter(Boolean)
     .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
 }

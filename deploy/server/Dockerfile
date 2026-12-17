@@ -24,9 +24,10 @@ WORKDIR /opt/omnishield
 COPY package.json ./
 RUN npm install --omit=dev --no-audit --no-fund
 COPY . .
-ENV SHIELD_DATA=/data SHIELD_BUILDS_DIR=/data/builds SHIELD_REPORTS_DIR=/data/reports SHIELD_CACHE_DIR=/data/cache SHIELD_PROJECT_ROOT=/opt/omnishield PORT=8790
+# 授权（license.slb）放数据卷；HOME 指到内存里的 /tmp（根文件系统只读运行时，apktool 等工具写的缓存放这里）；新建文件默认只有本用户可读写
+ENV SHIELD_DATA=/data SHIELD_BUILDS_DIR=/data/builds SHIELD_REPORTS_DIR=/data/reports SHIELD_CACHE_DIR=/data/cache SHIELD_HOME=/data/home SHIELD_PROJECT_ROOT=/opt/omnishield PORT=8790 HOME=/tmp
 VOLUME ["/data"]
 EXPOSE 8790
-RUN mkdir -p /data && chown node:node /data
+RUN mkdir -p /data && chown node:node /data && chmod 700 /data
 USER node
-CMD ["node", "shield.mjs", "serve"]
+CMD ["sh", "-c", "umask 077 && exec node shield.mjs serve"]
