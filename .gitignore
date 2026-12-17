@@ -4,6 +4,7 @@ reports/
 server-data/
 .cache/
 keys/
+test/fixtures/*/build/
 deploy/client/dist/
 deploy/client/.stage/
 deploy/server/data/

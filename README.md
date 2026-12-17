@@ -24,6 +24,8 @@
 > - 风控后端与平台官方设备证明校验。
 >
 > 下文带 ⭐ 的为商业版能力。`node test/oss-smoke.mjs` 可验证开源版的基础加固与降级提示。
+>
+> 商业版 = 本仓库 + 闭源核心包（私有，随商业授权提供）：闭源包按路径覆盖本仓库的占位模块，`node apply.mjs <本仓库目录>` 合并、`--restore` 还原；商业版运行需要授权文件（见使用手册「商业授权」）。
 
 ![License](https://img.shields.io/badge/license-AGPL--3.0-blue) ![Node](https://img.shields.io/badge/node-%3E%3D20-green) ![Platforms](https://img.shields.io/badge/targets-Android%20%7C%20iOS%20%7C%20HarmonyOS%20%7C%20Web%20%7C%20Desktop-orange) ![LLVM](https://img.shields.io/badge/LLVM-IR%20obfuscation-blueviolet)
 
@@ -163,7 +165,7 @@ CC=$PWD/bin/omni-clang CXX=$PWD/bin/omni-clang++ make    # 任意 C/C++ 工程�
 **OmniShield** is an open-source, all-platform application hardening toolkit: **Android, iOS, HarmonyOS NEXT, H5 / mini-programs, and desktop (Windows, macOS, Linux)** — one engine, one policy format, one risk-control backend, deployable on your own server or used as a local desktop client.
 
 - **No source needed**: harden APK / AAB / AAR / IPA / ELF / PE / Mach-O directly; add source-level protection when you have the code.
-**Editions (since 2026-12-17):** items marked ⭐ are commercial-edition capabilities. In this open-source repository their modules are stubs with the same interface that report "commercial edition" instead of silently doing nothing. These are the native protection core, method extraction, DEX VMP / Java2C / CFF, SO packing & virtualization, Mach-O / ELF / PE function virtualization, LLVM IR obfuscation, HarmonyOS package-mode modification and JSVMP. Run `node test/oss-smoke.mjs` to check the open-source edition.
+**Editions (since 2026-12-17):** items marked ⭐ are commercial-edition capabilities. In this open-source repository their modules are stubs with the same interface that report "commercial edition" instead of silently doing nothing. These are the native protection core, method extraction, DEX VMP / Java2C / CFF, SO packing & virtualization, Mach-O / ELF / PE function virtualization, LLVM IR obfuscation, HarmonyOS package-mode modification and JSVMP. Run `node test/oss-smoke.mjs` to check the open-source edition. The commercial edition is this repository plus a private core package (provided with a commercial license) that overlays the stubs by path (`node apply.mjs <repo dir>`, `--restore` to revert); it requires a license file.
 
 - ⭐ **LLVM IR obfuscation (OLLVM-style)**: `omni-clang` / `omni-clang++` / `omni-swiftc` wrap the stock compiler (Apple clang, Android NDK clang, HarmonyOS OHOS clang) — instruction substitution (MBA), basic-block splitting, bogus control flow and indirect branching on LLVM IR, **no custom LLVM build, no compiler plugin**. Auto-enabled for HarmonyOS native modules with one-click modes: obfuscate everything (with a clear performance warning) / only key functions (C++ mangled names matched automatically) / off.
 - **Android**: DEX encryption & packing bound to the signing certificate, string encryption, method extraction, **DEX virtualization (VMP)**, **Java2C**, control-flow flattening, SO packing / anti-theft / anti-hook, **arm64 SO virtualization (incl. NEON SIMD)**, full-file integrity, transparent SQLite & SharedPreferences encryption, multi-channel builds.
