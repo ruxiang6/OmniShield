@@ -10,7 +10,7 @@ import { basename, dirname, join, resolve } from 'path'
 import { randomBytes } from 'crypto'
 import { log } from '../../core/util.mjs'
 import { writeReport } from '../../core/report.mjs'
-import { saveBuild } from '../../core/build-record.mjs'
+import { saveBuild, newBuildId } from '../../core/build-record.mjs'
 import { transformFile } from '../../core/c-obfuscate/transform.mjs'
 import { slices, integrityManifest, addLoadDylib, headerRoom, rpaths, loadCmdSize, removeLoadCommand, machoFunctions } from '../../core/macho.mjs'
 
@@ -46,7 +46,7 @@ export async function hardenMacho(input, policy, opts = {}) {
   input = resolve(input).replace(/\/$/, '')
   const isApp = statSync(input).isDirectory()
   const work = mkdtempSync(join(tmpdir(), 'shield-macho-'))
-  const buildId = `${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${randomBytes(4).toString('hex')}`
+  const buildId = newBuildId(randomBytes(2).toString('hex'))
   const findings = []
   const add = (level, id, msg) => findings.push({ level, id, msg })
   const MP = macPolicy(policy, isApp)

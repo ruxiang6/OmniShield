@@ -28,9 +28,9 @@ export function engineDir() {
   const out = join(tmpdir(), 'slbshield-engine')
   rmSync(out, { recursive: true, force: true })
   mkdirSync(out, { recursive: true })
-  for (const k of ENGINE_KEEP) if (existsSync(join(oss, k))) cpSync(join(oss, k), join(out, k), { recursive: true, filter: (s) => !ENGINE_SKIP.test(s.slice(oss.length).replace(/\\/g, '/')) })
-  // 引擎本身已是受保护的发布形态（客户端 / 服务器镜像里再打插件包）：参与密钥派生的文件要原样带上，否则闭源实现解不开
-  if (existsSync(join(oss, 'core', 'sealed.check.sealed')) && existsSync(join(oss, 'server', 'server.mjs'))) cpSync(join(oss, 'server', 'server.mjs'), join(out, 'server', 'server.mjs'))
+  // 引擎本身已是受保护的发布形态（客户端 / 服务器镜像里再打插件包）：引擎里全部代码文件都参与密钥派生，要整体原样带上（依赖另配）
+  if (existsSync(join(oss, 'core', 'sealed.keys'))) cpSync(oss, out, { recursive: true, filter: (s) => !/(^|[\\/])(node_modules|test|\.cache|builds|reports|server-data)([\\/]|$)/.test(s.slice(oss.length)) })
+  else for (const k of ENGINE_KEEP) if (existsSync(join(oss, k))) cpSync(join(oss, k), join(out, k), { recursive: true, filter: (s) => !ENGINE_SKIP.test(s.slice(oss.length).replace(/\\/g, '/')) })
   // 运行依赖（纯 JS，随引擎附带，客户机器不用 npm install）：fflate（zip，MIT）、source-map-js（崩溃堆栈还原，BSD-3）
   for (const dep of ['fflate', 'source-map-js']) {
     const d = [join(SHIELD, 'node_modules', dep), join(SHIELD, '..', '..', 'node_modules', dep)].find((x) => existsSync(join(x, 'package.json')))

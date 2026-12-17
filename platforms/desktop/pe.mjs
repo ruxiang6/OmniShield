@@ -14,6 +14,7 @@ import { elfSymbols } from '../../core/cli.mjs'
 import { translateX64, makeX64Perm, encodeX64, redirectX64 } from '../../core/x64vm.mjs'
 import { chachaBlock as vmChacha } from '../../core/elf/sopack.mjs'
 import { cPath, cText } from '../../core/sealed.mjs'
+import { newBuildId } from '../../core/build-record.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const align = (v, a) => Math.ceil(v / a) * a
@@ -602,7 +603,7 @@ export async function hardenPe(input, policy, opts = {}) {
   const P = policy.desktop?.native || {}
   input = resolve(input)
   const out = resolve(opts.out || input.replace(/(\.(exe|dll))?$/i, (m, e) => `-shield${e || ''}`))
-  const buildId = `${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${randomBytes(4).toString('hex')}`
+  const buildId = newBuildId(randomBytes(2).toString('hex'))
   log.step(`Windows PE 加固 ${basename(input)}  build=${buildId}`)
   const src = readFileSync(input)
   const vpats = (P.vmp?.include || []).map((x) => new RegExp('^' + String(x).replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$'))

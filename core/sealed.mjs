@@ -1,70 +1,101 @@
-// 交付保护（商业版发布引擎）：闭源核心模块与核心 C 源码在发布的引擎里只有密文（<文件>.sealed），
-// 解密密钥 = HKDF(商业授权里的引擎密钥 ck[KID], 授权校验相关文件的摘要)：
-//   · 没有有效授权（或授权里没有引擎密钥）→ 拿不到密钥，闭源实现无法还原（只拿到引擎包等于只拿到开源版）；
-//   · 改动授权校验相关文件（GUARD 列表）以绕过授权 → 摘要变了，派生出的密钥不对，GCM 校验失败，闭源实现同样无法还原。
-// 闭源模块在内存里解密后以 data: URL 加载（不落盘）；C 源码在加固时解密到本进程私有的临时目录（权限 700，进程退出即删）交给 clang。
-// 开发仓库 / 开源版里 GUARD 为 null：不做任何处理，直接用明文文件。
-// 本文件由 scripts/protect-engine.mjs 在生成发布引擎时填入 KID / GUARD，并与其他授权相关文件一起混淆。
-import { createDecipheriv, createHash, hkdfSync } from 'crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
+// 交付保护（商业版发布引擎）：闭源核心模块与核心 C 源码在发布的引擎里只有密文（<文件>.sealed），由原生守护模块
+// （core/native-guard/<平台>/slbguard.node，闭源、经自家 LLVM 混淆）解密——验授权签名、期限、绑定机器，密钥由授权里的引擎密钥与
+// 引擎全部代码文件的摘要、守护模块自身的摘要共同派生：改动引擎任何代码文件或守护模块，密钥就对不上。JS 侧拿不到密钥。
+//   · 闭源模块：保护时已转成 CommonJS，这里用本文件加载时取得的 vm.compileFunction 直接执行（不经 ESM 加载器，加载钩子看不到源码）；
+//     模块内部的暗检（__slb.check）随机重算引擎文件摘要、重查调试状态；解密出的代码带授权号水印；
+//   · C 源码：加固时解密到本进程私有的临时目录（700），进程结束 / 被中断即删除；
+//   · 被调试、带 --inspect / --require / --import / --loader 等启动参数（含 NODE_OPTIONS）时守护模块拒绝解密。
+// 开发仓库 / 开源版没有 core/sealed.keys：不做任何处理，直接用明文文件。
+import { compileFunction as compileFunction0 } from 'vm'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs'
+import { createRequire } from 'module'
 import { tmpdir } from 'os'
-import { dirname, join, relative, resolve, sep } from 'path'
+import { basename, dirname, join, relative, resolve, sep } from 'path'
 import { fileURLToPath, pathToFileURL } from 'url'
 
-const KID = null /*@KID*/
-const GUARD = null /*@GUARD*/
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const rel = (p) => relative(ROOT, p).split(sep).join('/')
-export const PROTECTED = Array.isArray(GUARD)
-
-let keyCache
-let keyError = ''
-/** 解密密钥（失败返回 null，原因见 sealedError()） */
-function engineKey() {
-  if (keyCache !== undefined) return keyCache
-  keyCache = null
+// 本文件加载时就取下函数引用（之后被改动的 vm.compileFunction 影响不到这里）
+const compileFunction = compileFunction0
+const ROOT = realpathSync(resolve(dirname(fileURLToPath(import.meta.url)), '..'))
+// 相对引擎根目录的路径：两边都按真实路径算（macOS 的 /tmp → /private/tmp 这类符号链接，模块 URL 是解析后的真实路径）
+const real = (p) => {
   try {
-    const { findLicense, parseLicense } = awaitLicense()
-    const f = findLicense()
-    if (!f) return ((keyError = '没有商业授权'), null)
-    const p = parseLicense(f.token)
-    if (!p.ok) return ((keyError = p.reason), null)
-    const ck = p.lic.ck && p.lic.ck[KID]
-    if (!ck) return ((keyError = `授权文件里没有本版本引擎的密钥（${KID}）：请联系供应商换发授权`), null)
-    const h = createHash('sha256')
-    for (const g of GUARD) {
-      const b = existsSync(join(ROOT, g)) ? readFileSync(join(ROOT, g)) : Buffer.alloc(0)
-      h.update(g).update('\0').update(createHash('sha256').update(b).digest())
+    return join(realpathSync(dirname(p)), basename(p))
+  } catch {
+    return p
+  }
+}
+const rel = (p) => relative(ROOT, real(p)).split(sep).join('/')
+export const PROTECTED = existsSync(join(ROOT, 'core', 'sealed.keys'))
+const PLAT = `${process.platform}-${process.arch}`
+const req = createRequire(import.meta.url)
+
+let native = null
+let keyError = ''
+/** 原生守护模块（发布引擎才有）；没有本平台的模块返回 null */
+export function nativeGuard() {
+  if (!PROTECTED) return null
+  if (native) return native
+  const f = join(ROOT, 'core', 'native-guard', PLAT, 'slbguard.node')
+  if (!existsSync(f)) {
+    keyError = `发布引擎不含本平台（${PLAT}）的原生守护模块`
+    return null
+  }
+  try {
+    native = req(f)
+  } catch (e) {
+    keyError = `原生守护模块加载失败（${e.message}）：请重新安装发布的引擎 / 插件`
+  }
+  return native
+}
+
+let licMod = null
+let leaseTok = ''
+let leaseErr = ''
+export async function init() {
+  if (licMod) return
+  licMod = await import('./license.mjs')
+  // 在线租约授权：先确保有有效租约（需要时自动续租）
+  try {
+    const f = licMod.findLicense()
+    const p = f && licMod.parseLicense(f.token)
+    if (p && p.ok && p.lic.lease && PROTECTED) leaseTok = await (await import('./lease.mjs')).ensureLease(f.token, p.lic, licMod.machineId(), licMod.PUBKEY_DER)
+  } catch (e) {
+    leaseErr = e.message.replace(/^商业授权：/, '')
+  }
+}
+let analysis = null
+/** JS 侧也查一遍检查器（inspector 在运行中被打开的情况） */
+function inspecting() {
+  if (analysis === null) {
+    try {
+      analysis = !!req('inspector').url()
+    } catch {
+      analysis = false
     }
-    keyCache = Buffer.from(hkdfSync('sha256', Buffer.from(ck, 'base64url'), h.digest(), `slb-engine|${KID}`, 32))
+  }
+  return analysis
+}
+/** 解密一个 .sealed 文件；失败返回 null（原因见 sealedError） */
+function open(file) {
+  const n = nativeGuard()
+  if (!n) return null
+  if (inspecting()) {
+    keyError = '检测到调试检查器（--inspect）：发布引擎不在被调试的进程里运行'
+    return null
+  }
+  const f = licMod && licMod.findLicense()
+  if (!f) {
+    keyError = '没有商业授权'
+    return null
+  }
+  if (leaseErr) {
+    keyError = leaseErr
+    return null
+  }
+  try {
+    return n.open(String(f.token).replace(/\s+/g, '') + (leaseTok ? `~${leaseTok}` : ''), rel(file))
   } catch (e) {
     keyError = e.message
-  }
-  return keyCache
-}
-// license.mjs 是同步可用的 ESM（引擎启动时已加载）：用 createRequire 不行（ESM），这里在首次调用前由 init() 注入
-let licMod = null
-const awaitLicense = () => {
-  if (!licMod) throw new Error('授权模块未加载')
-  return licMod
-}
-export async function init() {
-  if (!licMod) licMod = await import('./license.mjs')
-}
-
-/** 解密一个 .sealed 文件；失败返回 null */
-function open(file) {
-  const key = engineKey()
-  if (!key) return null
-  try {
-    const b = readFileSync(`${file}.sealed`)
-    if (b.subarray(0, 5).toString() !== 'SLBS1') throw new Error('格式')
-    const d = createDecipheriv('aes-256-gcm', key, b.subarray(5, 17))
-    d.setAAD(Buffer.from(rel(file)))
-    d.setAuthTag(b.subarray(17, 33))
-    return Buffer.concat([d.update(b.subarray(33)), d.final()])
-  } catch {
-    keyError = '引擎文件被改动或授权里的引擎密钥不对（解密校验失败）：请重新安装发布的引擎 / 插件'
     return null
   }
 }
@@ -74,26 +105,42 @@ export async function sealedReady() {
   if (!PROTECTED) return
   await init()
   if (!open(join(ROOT, 'core', 'sealed.check'))) throw new Error(`商业授权：本引擎的核心实现已加密，无法解密——${keyError}`)
+  // 之后生成的构建号带授权水印
+  ;(await import('./build-record.mjs')).setWatermark(wmTag)
 }
 export const sealedError = () => keyError
 
-/** 闭源模块桩调用：解密并加载真实实现；失败返回 null（桩退回开源版占位实现） */
-export async function loadSealed(stubUrl) {
-  if (!PROTECTED) return null
-  await init()
+// 闭源模块（CommonJS 形式的明文，只在内存里）：按模块缓存
+const loading = new Map()
+/** 闭源模块桩调用：解密并执行真实实现；授权 / 守护模块不可用返回 null（桩退回开源版占位实现）；密钥对但这个模块解不开 → 抛错 */
+export function loadSealed(stubUrl) {
+  if (!PROTECTED) return Promise.resolve(null)
   const file = fileURLToPath(stubUrl)
+  if (!loading.has(file)) loading.set(file, load(file))
+  return loading.get(file)
+}
+async function load(file) {
+  await init()
   const code = open(file)
   if (!code) {
-    // 密钥本身是对的（校验块能解开）却解不开这个模块：密文被换 / 损坏——直接报错，不退回开源版占位实现
-    if (engineKey() && open(join(ROOT, 'core', 'sealed.check'))) throw new Error(`商业授权：引擎文件 ${rel(file)}.sealed 损坏或被替换，请重新安装发布的引擎 / 插件`)
+    if (open(join(ROOT, 'core', 'sealed.check'))) throw new Error(`商业授权：引擎文件 ${rel(file)}.sealed 损坏或被替换，请重新安装发布的引擎 / 插件`)
     return null
   }
-  const base = pathToFileURL(file).href
-  const src = code
-    .toString('utf8')
-    .replace(/import\.meta\.url/g, JSON.stringify(base))
-    .replace(/(\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)(['"])(\.{1,2}\/[^'"]+)\2/g, (m, a, q, spec) => `${a}${q}${new URL(spec, base).href}${q}`)
-  return import(`data:text/javascript;base64,${Buffer.from(src).toString('base64')}`)
+  const src = code.toString('utf8')
+  const url = pathToFileURL(file).href
+  // 依赖：相对路径的先加载好（闭源的走本加载器，开源的 import），内置模块用 require
+  const deps = new Map()
+  for (const m of src.matchAll(/require\((["'])(\.{1,2}\/[^"']+)\1\)/g)) {
+    const spec = m[2]
+    if (deps.has(spec)) continue
+    const abs = fileURLToPath(new URL(spec, url))
+    deps.set(spec, existsSync(`${abs}.sealed`) ? await loadSealed(pathToFileURL(abs).href) : await import(pathToFileURL(abs).href))
+  }
+  const local = createRequire(file)
+  const module = { exports: {} }
+  const fn = compileFunction(src, ['exports', 'require', 'module', '__filename', '__dirname', '__slbUrl', '__slb'], { filename: `slb:${rel(file)}` })
+  fn(module.exports, (s) => (deps.has(s) ? deps.get(s) : local(s)), module, file, dirname(file), url, nativeGuard())
+  return module.exports
 }
 
 // C 源码：开发仓库 / 开源版直接用原文件；发布引擎里解密到私有临时目录
@@ -109,17 +156,22 @@ function plainDir() {
   }
   return tmp
 }
+function sealedC(file) {
+  if (!licMod) throw new Error('商业授权：引擎未初始化（缺少 sealedReady 调用）')
+  const b = open(file)
+  if (!b) throw new Error(`商业授权：本引擎的核心实现已加密，无法解密——${keyError}`)
+  return b
+}
 /** C 源码路径（交给 clang -c / #include）：明文存在就原样返回，否则解密到临时目录；相对 #include 改成引擎里的绝对路径 */
 export function cPath(file) {
   if (existsSync(file) || !existsSync(`${file}.sealed`)) return file
   if (cache.has(file)) return cache.get(file)
-  if (!licMod) throw new Error('商业授权：引擎未初始化（缺少 sealedReady 调用）')
-  const b = open(file)
-  if (!b) throw new Error(`商业授权：本引擎的核心实现已加密，无法解密——${keyError}`)
-  const text = b.toString('utf8').replace(/#include\s+"([^"]+)"/g, (m, inc) => {
-    const abs = resolve(dirname(file), inc)
-    return existsSync(abs) ? `#include ${JSON.stringify(abs)}` : existsSync(`${abs}.sealed`) ? `#include ${JSON.stringify(cPath(abs))}` : m
-  })
+  const text = sealedC(file)
+    .toString('utf8')
+    .replace(/#include\s+"([^"]+)"/g, (m, inc) => {
+      const abs = resolve(dirname(file), inc)
+      return existsSync(abs) ? `#include ${JSON.stringify(abs)}` : existsSync(`${abs}.sealed`) ? `#include ${JSON.stringify(cPath(abs))}` : m
+    })
   const out = join(plainDir(), rel(file).replace(/\//g, '_'))
   mkdirSync(dirname(out), { recursive: true, mode: 0o700 })
   writeFileSync(out, text, { mode: 0o600 })
@@ -129,8 +181,16 @@ export function cPath(file) {
 /** C 源码文本（原样，#include 不改：调用方自己把相关文件写进编译目录） */
 export function cText(file) {
   if (existsSync(file) || !existsSync(`${file}.sealed`)) return readFileSync(file, 'utf8')
-  if (!licMod) throw new Error('商业授权：引擎未初始化（缺少 sealedReady 调用）')
-  const b = open(file)
-  if (!b) throw new Error(`商业授权：本引擎的核心实现已加密，无法解密——${keyError}`)
-  return b.toString('utf8')
+  return sealedC(file).toString('utf8')
+}
+
+/** 构建号水印：发布引擎里返回 4 位十六进制标记（与授权号相关，厂商可据此追溯加固包来自哪份授权）；其他情况返回 null */
+export function wmTag(text) {
+  const n = PROTECTED && licMod && nativeGuard()
+  if (!n) return null
+  try {
+    return n.wm(text)
+  } catch {
+    return null
+  }
 }

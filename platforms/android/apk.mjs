@@ -9,7 +9,7 @@ import { tmpdir } from 'os'
 import { basename, dirname, join } from 'path'
 import { fileURLToPath } from 'url'
 import { SHIELD_DIR, aesGcmEncrypt, hkdf, log, rand, sha256, sha256Buf, ensureDir } from '../../core/util.mjs'
-import { buildDir, saveBuild } from '../../core/build-record.mjs'
+import { buildDir, saveBuild, newBuildId } from '../../core/build-record.mjs'
 import { writeReport } from '../../core/report.mjs'
 import { Findings } from '../desktop/scan.mjs'
 import { dexStrings } from './dex.mjs'
@@ -232,7 +232,7 @@ export async function hardenApk(input, policy, opts = {}) {
   const key = opts.keystore || testKeystore(t)
   if (key.test) F.add('warn', 'codesign', '使用的是测试签名证书：正式发布请用 --ks 指定客户自己的签名证书（C-07）')
   const work = mkdtempSync(join(tmpdir(), 'shield-apk-'))
-  const buildId = `${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${rand(4).toString('hex')}`
+  const buildId = newBuildId(rand(2).toString('hex'))
   try {
     log.step(`安卓加固 ${basename(input)}  build=${buildId}`)
     const dec = join(work, 'dec')

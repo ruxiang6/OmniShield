@@ -8,7 +8,7 @@ import { basename, resolve } from 'path'
 import { createHash, randomBytes } from 'crypto'
 import { log } from '../../core/util.mjs'
 import { writeReport } from '../../core/report.mjs'
-import { saveBuild } from '../../core/build-record.mjs'
+import { saveBuild, newBuildId } from '../../core/build-record.mjs'
 import { packSo, unpackForVerify } from '../../core/elf/sopack.mjs'
 
 const glob = (p) => new RegExp('^' + String(p).replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$')
@@ -18,7 +18,7 @@ export async function hardenElf(input, policy, opts = {}) {
   const P = policy.desktop?.native || {}
   input = resolve(input)
   const out = resolve(opts.out || input + '-shield')
-  const buildId = `${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${randomBytes(4).toString('hex')}`
+  const buildId = newBuildId(randomBytes(2).toString('hex'))
   const findings = []
   const add = (level, id, msg) => findings.push({ level, id, msg })
   log.step(`Linux ELF 加固 ${basename(input)}  build=${buildId}`)

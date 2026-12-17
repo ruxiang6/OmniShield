@@ -4,7 +4,7 @@ import { cpSync, existsSync, readFileSync, readdirSync, rmSync, statSync, writeF
 import { basename, dirname, join, relative, resolve } from 'path'
 import { log, rand } from '../../core/util.mjs'
 import { writeReport } from '../../core/report.mjs'
-import { buildDir, saveBuild } from '../../core/build-record.mjs'
+import { buildDir, saveBuild, newBuildId } from '../../core/build-record.mjs'
 import { obfuscateSymbols } from './symbols.mjs'
 import { lex } from '../../core/c-obfuscate/lex.mjs'
 import { transformFile, _internal } from '../../core/c-obfuscate/transform.mjs'
@@ -99,7 +99,7 @@ export async function hardenIosSource(input, policy, opts = {}) {
   input = resolve(input)
   const outDir = resolve(opts.out || `${input}-shield`)
   const P = policy.ios || {}
-  const buildId = `${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${rand(4).toString('hex')}`
+  const buildId = newBuildId(rand(2).toString('hex'))
   log.step(`iOS / macOS 源码加固 ${basename(input)}  build=${buildId}`)
   rmSync(outDir, { recursive: true, force: true })
   cpSync(input, outDir, { recursive: true, filter: (s) => !/(^|\/)(build|DerivedData|\.git)(\/|$)/.test(relative(input, s)) })

@@ -51,7 +51,10 @@ for (const t of targets) {
   }
   rmSync(stage, { recursive: true, force: true })
   mkdirSync(stage, { recursive: true })
-  for (const e of ENGINE) if (existsSync(join(REL, e))) cpSync(join(REL, e), join(stage, e), { recursive: true, filter: (s) => !/(^|\/)(\.cache|builds|reports|server-data|node_modules|dist|\.stage)(\/|$)/.test(s.slice(REL.length)) })
+  // 发布引擎：全部代码文件都参与密钥派生，整体原样拷（依赖另按目标平台安装）；开源仓库直接打包时按清单拷
+  const skip = (s) => /(^|\/)(\.cache|builds|reports|server-data|node_modules|dist|\.stage|test)(\/|$)/.test(s.slice(REL.length))
+  if (existsSync(join(REL, 'core', 'sealed.keys'))) cpSync(REL, stage, { recursive: true, filter: (s) => !skip(s) })
+  else for (const e of ENGINE) if (existsSync(join(REL, e))) cpSync(join(REL, e), join(stage, e), { recursive: true, filter: (s) => !skip(s) })
   // 客户端的 package.json：入口指向 main.cjs，依赖沿用引擎
   writeFileSync(join(stage, 'package.json'), JSON.stringify({ name: 'omnishield', productName: 'OmniShield', version: pkg.version || '1.0.0', description: 'OmniShield 本地加固客户端', author: 'OmniShield contributors', license: 'AGPL-3.0-only', main: 'deploy/client/main.cjs', type: 'commonjs', dependencies: pkg.dependencies }, null, 2))
   console.log(`▶ ${t}：安装依赖（${c.os}/${c.cpu}）`)

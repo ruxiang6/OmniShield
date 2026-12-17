@@ -8,7 +8,7 @@ import { fileURLToPath } from 'url'
 import { createCipheriv, createHash, createHmac } from 'crypto'
 import { SHIELD_VERSION, log, rand } from '../../core/util.mjs'
 import { writeReport } from '../../core/report.mjs'
-import { buildDir, saveBuild } from '../../core/build-record.mjs'
+import { buildDir, saveBuild, newBuildId } from '../../core/build-record.mjs'
 import { arkts, transformArkTS, functionAt } from './transform.mjs'
 import { transformFile as transformC, _internal as cInternal } from '../../core/c-obfuscate/transform.mjs'
 import { lex as cLex } from '../../core/c-obfuscate/lex.mjs'
@@ -597,7 +597,7 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
   input = resolve(input)
   const outDir = resolve(opts.out || `${input}-shield`)
   const P = policy.harmony || {}
-  const buildId = `${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${rand(4).toString('hex')}`
+  const buildId = newBuildId(rand(2).toString('hex'))
   log.step(`鸿蒙 ArkTS 源码加固 ${basename(input)}  build=${buildId}`)
   rmSync(outDir, { recursive: true, force: true })
   cpSync(input, outDir, { recursive: true, filter: (s) => !/(^|\/)(build|\.hvigor|\.preview|\.git|\.idea)(\/|$)/.test(relative(input, s)) })

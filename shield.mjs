@@ -211,6 +211,16 @@ try {
         console.log(L.machineId() || '（读取机器码失败）')
         break
       }
+      if (sub === 'lease') {
+        // 离线续期文件（在线租约授权、不能联网的环境）：shield license lease <租约文件或内容>
+        const src = positional[1]
+        if (!src) throw new Error('用法：shield license lease <离线续期文件 .slbl 或内容>')
+        const tok = existsSync(resolve(src)) ? readFileSync(resolve(src), 'utf8') : src
+        const r = (await import('./core/lease.mjs')).installLease(tok, L.PUBKEY_DER)
+        if (!r.ok) throw new Error(r.reason)
+        log.ok(`租约已安装 → ${r.path}（到期 ${new Date(r.body.exp).toISOString().slice(0, 16).replace('T', ' ')}）`)
+        break
+      }
       if (sub === 'install') {
         const src = positional[1]
         if (!src) throw new Error('用法：shield license install <授权文件 .slb 或授权内容>')
@@ -229,6 +239,12 @@ try {
       log.ok(`授权有效：${l.customer}（${l.id}），到期 ${new Date(l.expires).toISOString().slice(0, 10)}（剩 ${st.daysLeft} 天）`)
       log.info(`加固方向：${(l.platforms || []).includes('*') ? '全部' : (l.platforms || []).map((x) => PZ[x] || x).join('、')}；服务器部署：${l.server ? '含' : '不含'}；应用数：${l.maxApps || '不限'}（已用 ${st.apps}）${(l.apps || []).length ? `；只允许应用：${l.apps.join('、')}` : ''}；机器：${(l.machines || []).length ? `绑定 ${l.machines.length} 台（本机 ${st.machine}）` : '不绑定'}`)
       if (st.daysLeft <= 30) log.warn(`授权将于 ${st.daysLeft} 天后到期，请及时续期`)
+      if (l.lease) {
+        const LS = await import('./core/lease.mjs')
+        const cur = LS.parseLease(LS.findLease(), L.PUBKEY_DER)
+        if (cur.ok && cur.body.lic === l.id && cur.body.exp > Date.now()) log.info(`在线租约：有效至 ${new Date(cur.body.exp).toISOString().slice(0, 16).replace('T', ' ')}（授权服务器 ${l.lease.url}，剩余不到一半时自动续租）`)
+        else log.warn(`在线租约：当前没有有效租约（授权服务器 ${l.lease.url}；加固时自动领取，不能联网时用 shield license lease <离线续期文件>）`)
+      }
       break
     }
     case 'perf': {

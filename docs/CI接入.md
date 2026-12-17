@@ -264,6 +264,8 @@ node license-issue.mjs --customer 某银行-CI --days 90 --platforms android,ios
 | 本地模式 `本授权只允许加固 …，xxx 不在其中` | 应用不在 CI 授权的白名单里，联系供应商加上 |
 | iOS `Build input file cannot be found: …/libslbguard-*.a` | 工程没提交 `slbshield/lib/`：xcodebuild 前执行 `node slbshield/run.mjs --prepare`（模板里已带），或重新接入后提交 |
 | 服务器模式鸿蒙构建失败 `SlbShieldHarden` | 工程接了 hvigor 插件，release 构建会在本机加固。要么改用本地模式，要么把 `slbshield/config.json` 的 `enable` 设为 false |
+| 本地模式报「检测到分析 / 注入类启动参数」 | 发布版引擎不在带 `--inspect` / `--require` / `--import` / `--loader` 的 Node 进程里运行（包括 `NODE_OPTIONS`）。加固步骤里去掉这类设置，例如 APM 探针的 `NODE_OPTIONS=--require …` |
+| 本地模式的授权是在线租约授权 | 流水线机器要能访问供应商的授权服务器（领租约）；不能访问时，用供应商签发的离线续期文件：`node slbshield/engine/shield.mjs license lease <文件>`。CI 授权一般建议用普通的 CI 授权（不绑机器 + 应用白名单） |
 | Jenkins 归档了旧的加固包 | Jenkins 工作区在多次构建间保留。模板的「准备」阶段会清掉 `shield-out/`，自己改写时要保留这一步 |
 | Jenkins 启动报 Java 版本过低 | Jenkins 2.5xx 需要 Java 21 / 25；安卓构建仍用 JDK 17（在构建机上配置 JDK 工具或 JAVA_HOME） |
 | GitLab Runner 用 Docker 执行器 | 安卓默认镜像为 `cimg/android:2024.10.1-node`（带 Android SDK + Node），可换成内网镜像；鸿蒙用打了 harmony 标签的 shell runner |

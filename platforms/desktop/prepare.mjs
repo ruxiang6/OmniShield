@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from 'fs'
 import { SHIELD_VERSION, log, publicPem, rand, randIdent, signingKey, walk, sizeOf } from '../../core/util.mjs'
 import { obfuscateAll } from './obfuscate.mjs'
 import { shellAll } from './shell.mjs'
-import { buildDir, saveBuild } from '../../core/build-record.mjs'
+import { buildDir, saveBuild, newBuildId } from '../../core/build-record.mjs'
 import { scanOut } from './scan.mjs'
 import { writeReport } from '../../core/report.mjs'
 
@@ -16,7 +16,7 @@ export async function prepare(root, policy, { label = '' } = {}) {
   if (!existsSync(join(root, policy.app.mainEntry))) throw new Error(`找不到 ${policy.app.mainEntry}，请先编译（electron-vite build）`)
   const pkg = existsSync(join(root, 'package.json')) ? JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) : {}
   const priv = signingKey(policy)
-  const buildId = `${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${rand(4).toString('hex')}`
+  const buildId = newBuildId(rand(2).toString('hex'))
   const ctx = { buildId, seed: rand(32), guardName: randIdent(10), publicKeyPem: publicPem(priv) }
   const before = outSize(root, policy)
   log.step(`加固 ${pkg.productName || pkg.name || ''} ${pkg.version || ''}  build=${buildId}`)

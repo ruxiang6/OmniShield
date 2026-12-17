@@ -11,7 +11,7 @@ import { basename, dirname, join, resolve } from 'path'
 import { fileURLToPath } from 'url'
 import { createHash, randomBytes } from 'crypto'
 import { SHIELD_DIR, CACHE_DIR, ensureDir, log } from '../../core/util.mjs'
-import { buildDir, saveBuild } from '../../core/build-record.mjs'
+import { buildDir, saveBuild, newBuildId } from '../../core/build-record.mjs'
 import { writeReport } from '../../core/report.mjs'
 import { androidTools } from './apk.mjs'
 import { unzipTo, zipAdd, zipDir } from '../../core/cli.mjs'
@@ -74,7 +74,7 @@ export async function hardenSdk(input, policy, opts = {}) {
   const isAar = /\.aar$/i.test(input)
   const out = resolve(opts.out || input.replace(/\.(aar|jar)$/i, '-shield.$1'))
   const work = mkdtempSync(join(tmpdir(), 'shield-sdk-'))
-  const buildId = `${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${randomBytes(4).toString('hex')}`
+  const buildId = newBuildId(randomBytes(2).toString('hex'))
   const findings = []
   const add = (level, id, msg) => findings.push({ level, id, msg })
   try {

@@ -9,7 +9,7 @@ import { basename, dirname, join, resolve } from 'path'
 import { createHash, randomBytes } from 'crypto'
 import { log } from '../../core/util.mjs'
 import { writeReport } from '../../core/report.mjs'
-import { saveBuild } from '../../core/build-record.mjs'
+import { saveBuild, newBuildId } from '../../core/build-record.mjs'
 import { objcGuard } from './guard.mjs'
 import { transformFile } from '../../core/c-obfuscate/transform.mjs'
 
@@ -24,7 +24,7 @@ export async function hardenIosPackage(input, policy, opts = {}) {
   const isIpa = /\.ipa$/i.test(input)
   const out = resolve(opts.out || input.replace(/(\.ipa|\.app)$/i, '-shield$1'))
   const work = mkdtempSync(join(tmpdir(), 'shield-ipa-'))
-  const buildId = `${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${randomBytes(4).toString('hex')}`
+  const buildId = newBuildId(randomBytes(2).toString('hex'))
   const findings = []
   try {
     log.step(`iOS 安装包加固 ${basename(input)}  build=${buildId}`)

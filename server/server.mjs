@@ -331,6 +331,8 @@ export async function start({ port = 8790, data, local = false, token, host, qui
   }
   const saveJob = (j) => writeFileSync(join(F('jobs'), j.id, 'job.json'), JSON.stringify(j, null, 2))
   // SaaS 自助注册与试用（H-12）：config.json 的 saas.enabled 打开
+  // 在线租约（厂商授权服务器才开，见 server/lease.mjs）
+  const leaseSvc = await (await import('./lease.mjs')).createLeaseService({ DATA, readJson, writeJson, event })
   const saas = createSaas({ DATA, readJson, writeJson, event, cfg: () => readJson('config.json', cfg), autoJob: (...a) => autoJob(...a), jobs, send, readBody })
   function runJob(kind, input, meta = {}) {
     const id = `${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`
@@ -497,6 +499,14 @@ export async function start({ port = 8790, data, local = false, token, host, qui
     const u = new URL(req.url, 'http://x')
     const path = u.pathname
     try {
+      // 在线租约（厂商授权服务器）
+      if (path === '/api/lease' && leaseSvc) {
+        if (req.method !== 'POST') return send(res, 405, { error: 'method' })
+        if (limited(ipOf(req))) return send(res, 429, { error: 'rate' })
+        const b = JSON.parse((await readBody(req, 64 << 10)).toString('utf8') || '{}')
+        const r = leaseSvc.issue(b, ipOf(req))
+        return send(res, r.status, r.status === 200 ? { lease: r.lease, exp: r.exp } : { error: r.error })
+      }
       // 风险情报（BK-080，给业务系统 / 业务风控系统）：GET /api/intel/device/<设备号>，请求头 x-api-key = riskctl.json 的 intelKey
       if (path.startsWith('/api/intel/')) {
         const key = rc.config().intelKey
@@ -612,6 +622,13 @@ export async function start({ port = 8790, data, local = false, token, host, qui
         if (ci && !CI_ALLOWED(req.method, seg)) return send(res, 403, { error: 'CI 令牌没有这个权限（只能提交 / 查看 / 下载自己的加固任务、下载插件与 CI 客户端、查看授权状态）' })
         // CI 令牌只能看自己提交的任务
         if (ci && seg[0] === 'jobs' && seg[1] && seg[1] !== 'auto' && (jobs.get(seg[1]) || {}).by !== ci) return send(res, 404, { error: 'job' })
+        // 在线租约管理（厂商授权服务器）：最近签发、吊销 / 恢复
+        if (seg[0] === 'leases' && leaseSvc) return send(res, 200, leaseSvc.recent())
+        if (seg[0] === 'lease-revoke' && leaseSvc && req.method === 'POST') {
+          const b = JSON.parse((await readBody(req)).toString('utf8') || '{}')
+          if (!/^[\w-]{4,64}$/.test(String(b.id || ''))) return send(res, 400, { error: 'id' })
+          return send(res, 200, { revoked: leaseSvc.revoke(String(b.id), !!b.undo) })
+        }
         // CI 令牌管理（只有管理员）：GET 列表、POST {name} 新建（令牌只在这次返回）、DELETE /ci-tokens/<名称> 吊销
         if (seg[0] === 'ci-tokens') {
           const list = ciTokens()

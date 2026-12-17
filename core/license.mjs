@@ -13,8 +13,9 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
 import { homedir } from 'os'
 import { dirname, join } from 'path'
 import { fileURLToPath } from 'url'
+import { nativeGuard } from './sealed.mjs'
 
-const PUBKEY_DER = 'MCowBQYDK2VwAyEALTOPli52ngCrrqxT1SGCp7/DwSKtunaV2ikv2S97MJ8='
+export const PUBKEY_DER = 'MCowBQYDK2VwAyEALTOPli52ngCrrqxT1SGCp7/DwSKtunaV2ikv2S97MJ8='
 const HERE = dirname(fileURLToPath(import.meta.url))
 const HOME = process.env.SHIELD_HOME || join(homedir(), '.slb-shield')
 export const PLATFORMS = ['android', 'ios', 'harmony', 'web', 'desktop']
@@ -22,6 +23,9 @@ const PLAT_ZH = { android: '安卓', ios: 'iOS', harmony: '鸿蒙', web: 'H5 / �
 
 /** 机器码：系统级稳定标识的哈希（不含个人信息）。容器里请把宿主机的 /etc/machine-id 只读挂进去 */
 export function machineId() {
+  // 发布引擎：机器码由原生守护模块自己取（IOKit / /etc/machine-id / 注册表），不调外部命令（避免被 PATH 里的假 ioreg / reg 冒充）
+  const ng = nativeGuard()
+  if (ng) return ng.machineId()
   let raw = ''
   try {
     if (process.platform === 'darwin') raw = (/"IOPlatformUUID" = "([^"]+)"/.exec(execFileSync('ioreg', ['-rd1', '-c', 'IOPlatformExpertDevice'], { encoding: 'utf8' })) || [])[1] || ''
@@ -67,12 +71,17 @@ export function installLicense(token) {
 }
 
 // ── 本地状态（防回拨、应用计数），HMAC 绑定机器与授权，被手改即判无效 ──
-const statePath = () => join(HOME, 'license-state.json')
+// 发布引擎：状态文件的 HMAC 密钥在原生守护模块里（JS 里推不出，手改 / 伪造状态文件会被识别），并与开发版的状态文件分开
+const statePath = () => join(HOME, nativeGuard() ? 'license-state.n.json' : 'license-state.json')
+const stateMac = (lic, mid, data) => {
+  const ng = nativeGuard()
+  return ng ? ng.mac(`${lic.id}|${mid}|${JSON.stringify(data)}`) : createHmac('sha256', stateKey(lic, mid)).update(JSON.stringify(data)).digest('hex')
+}
 const stateKey = (lic, mid) => createHash('sha256').update(`slb-shield-state|${lic.id}|${mid}`).digest()
 function readState(lic, mid) {
   try {
     const s = JSON.parse(readFileSync(statePath(), 'utf8'))
-    const mac = createHmac('sha256', stateKey(lic, mid)).update(JSON.stringify(s.d)).digest('hex')
+    const mac = stateMac(lic, mid, s.d)
     if (s.d?.id !== lic.id) return { last: 0, apps: {} }
     if (mac !== s.mac) return { tampered: true, last: 0, apps: {} }
     return s.d
@@ -84,7 +93,7 @@ function writeState(lic, mid, d) {
   try {
     mkdirSync(HOME, { recursive: true })
     const data = { ...d, id: lic.id }
-    writeFileSync(statePath(), JSON.stringify({ d: data, mac: createHmac('sha256', stateKey(lic, mid)).update(JSON.stringify(data)).digest('hex') }), { mode: 0o600 })
+    writeFileSync(statePath(), JSON.stringify({ d: data, mac: stateMac(lic, mid, data) }), { mode: 0o600 })
   } catch {}
 }
 
