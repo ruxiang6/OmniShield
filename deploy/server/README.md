@@ -14,6 +14,14 @@ docker compose -f deploy/server/docker-compose.yml logs | grep 管理员令牌  
 - 镜像内置 JDK 17、Android SDK（build-tools + platform）、apktool、clang/lld，支持安卓、H5 / 小程序、桌面 Electron、Linux ELF、Windows PE 方向。
 - 端口默认只绑定 `127.0.0.1`，请在前面加 HTTPS 反向代理（`nginx.conf.example`）。
 
+### 商业版镜像 / 安装包
+
+商业版由供应商提供**发布形态的引擎**：闭源核心实现与核心 C 源码只有密文，由商业授权里的引擎密钥在运行时解密；授权相关代码经过混淆，并参与解密密钥派生，被改动即无法解密。客户拿到的是镜像或引擎包，不是源码。
+
+- 供应商生成发布引擎与镜像：`node scripts/build-engine.mjs /tmp/omnishield-release && docker build -f /tmp/omnishield-release/deploy/server/Dockerfile -t omnishield /tmp/omnishield-release`。
+- 客户部署后，在工具页「商业授权」安装授权。授权须含服务器部署，并且要带本版本引擎的密钥：新签发的授权都带；更早的授权会提示「授权文件里没有本版本引擎的密钥」，需要找供应商换发。
+- 发布引擎的文件不要改动（包括格式化、加日志）。改了以后加固会报「引擎文件被改动……解密校验失败」，重新安装即可。
+
 ## 2. 裸机（不用 Docker）
 
 1. 安装 Node.js 20+、JDK 17、Android SDK（设置 `ANDROID_HOME`）、apktool、clang + lld。

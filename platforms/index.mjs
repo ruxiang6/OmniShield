@@ -216,6 +216,8 @@ async function licensed(platform, input, o, run) {
   const server = process.env.SHIELD_SERVER_MODE === '1'
   const pre = requireLicense({ platform, server })
   if (pre.notice) log.warn(pre.notice)
+  // 发布引擎：闭源实现是密文，解不开（授权里没有引擎密钥 / 引擎文件被改）就不加固，不静默降级为开源版能力
+  await (await import('../core/sealed.mjs')).sealedReady()
   const t0 = new Date(Date.now() - 1000).toISOString()
   const r = await run()
   const { listBuilds } = await import('../core/build-record.mjs')

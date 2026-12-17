@@ -13,6 +13,7 @@ import { sdk } from '../../core/toolchain.mjs'
 import { elfSymbols } from '../../core/cli.mjs'
 import { translateX64, makeX64Perm, encodeX64, redirectX64 } from '../../core/x64vm.mjs'
 import { chachaBlock as vmChacha } from '../../core/elf/sopack.mjs'
+import { cPath, cText } from '../../core/sealed.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const align = (v, a) => Math.ceil(v / a) * a
@@ -22,7 +23,7 @@ export function buildPeStub(arch = 'x64', withVm = false) {
   const src = join(HERE, 'pe', 'pestub.c')
   const hdr = join(SHIELD_DIR, 'core', 'native', 'crypto.h')
   const vsrc = join(SHIELD_DIR, 'core', 'elf', 'stub', 'sovm_x64.c')
-  const h = createHash('sha256').update(readFileSync(src)).update(readFileSync(hdr)).update(arch).update(withVm ? readFileSync(vsrc) : '').digest('hex').slice(0, 12) + (withVm ? '-vm' : '')
+  const h = createHash('sha256').update(readFileSync(src)).update(readFileSync(hdr)).update(arch).update(withVm ? cText(vsrc) : '').digest('hex').slice(0, 12) + (withVm ? '-vm' : '')
   const dir = join(CACHE_DIR, `pestub-${arch}-${h}`)
   const bin = join(dir, 'stub.bin')
   const meta = join(dir, 'stub.json')
@@ -36,7 +37,7 @@ export function buildPeStub(arch = 'x64', withVm = false) {
     if (withVm) {
       // x64 函数虚拟化解释器（与 Linux / macOS 同一份源码；VirtualAlloc 经 slb_pe_api）
       const vobj = join(dir, 'sovm.o')
-      execFileSync('clang', ['-target', 'x86_64-linux-gnu', '-DSLB_PE', '-std=c11', '-O2', '-fPIC', '-ffreestanding', '-fno-stack-protector', '-mno-red-zone', '-fno-jump-tables', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '-fno-math-errno', '-fvisibility=hidden', '-w', '-nostdinc', '-isystem', `${res}/include`, '-c', vsrc, '-o', vobj], { stdio: 'pipe' })
+      execFileSync('clang', ['-target', 'x86_64-linux-gnu', '-DSLB_PE', '-std=c11', '-O2', '-fPIC', '-ffreestanding', '-fno-stack-protector', '-mno-red-zone', '-fno-jump-tables', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '-fno-math-errno', '-fvisibility=hidden', '-w', '-nostdinc', '-isystem', `${res}/include`, '-c', cPath(vsrc), '-o', vobj], { stdio: 'pipe' })
       objs.push(vobj)
     }
     const ld = join(dir, 'stub.ld')

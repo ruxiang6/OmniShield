@@ -30,4 +30,10 @@ export async function compileGate(tool, args) {
     process.stderr.write(`${tool}: ✖ ${r.reason}\n`)
     process.exit(1)
   }
+  try {
+    await (await import('./sealed.mjs')).sealedReady()
+  } catch (e) {
+    process.stderr.write(`${tool}: ✖ ${e.message}\n`)
+    process.exit(1)
+  }
 }

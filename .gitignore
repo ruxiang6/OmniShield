@@ -13,3 +13,4 @@ deploy/server/data/
 *.p12
 *-shield.*
 .DS_Store
+package-lock.json

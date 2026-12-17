@@ -7,6 +7,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } fr
 import { dirname, join, resolve } from 'path'
 import { fileURLToPath } from 'url'
 import { createRequire } from 'module'
+import { tmpdir } from 'os'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = resolve(HERE, '..', '..')
@@ -25,7 +26,12 @@ function builderCli() {
   throw new Error('找不到 electron-builder：在引擎目录执行 npm install -D electron-builder')
 }
 // 引擎里随客户端发布的内容（测试、构建记录、报告、证书、文档、部署脚本以外）
-const ENGINE = ['shield.mjs', 'policy.json', 'package.json', 'core', 'platforms', 'server', 'vendor', 'lib', 'bin', 'hvigor-plugin', 'xcode-plugin', 'android-plugin', 'deploy/client/main.cjs', 'LICENSE'] // bin：LLVM 编译器级混淆（omni-clang）
+const ENGINE = ['shield.mjs', 'policy.json', 'package.json', 'core', 'platforms', 'server', 'vendor', 'bin', 'hvigor-plugin', 'xcode-plugin', 'android-plugin', 'deploy/client/main.cjs', 'LICENSE'] // bin：LLVM 编译器级混淆（omni-clang）
+// 引擎来源：发布用的商业版引擎（scripts/build-engine.mjs：去内部资料 + 交付保护——闭源实现与核心 C 源码加密、授权相关文件强混淆），不直接拷开发仓库
+//   开源仓库里没有 build-engine.mjs（开源版没有需要保护的闭源实现）：直接用仓库本身
+const hasRel = existsSync(join(ROOT, 'scripts', 'build-engine.mjs'))
+const REL = hasRel ? join(tmpdir(), 'omnishield-client-engine') : ROOT // 不能放在引擎目录里（导出时会把自己拷进自己）
+if (hasRel) execFileSync(process.execPath, [join(ROOT, 'scripts', 'build-engine.mjs'), REL], { stdio: 'inherit' })
 const T = {
   'mac-arm64': { os: 'darwin', cpu: 'arm64', builder: ['--mac', 'dmg', '--arm64'] },
   'mac-x64': { os: 'darwin', cpu: 'x64', builder: ['--mac', 'dmg', '--x64'] },
@@ -45,7 +51,7 @@ for (const t of targets) {
   }
   rmSync(stage, { recursive: true, force: true })
   mkdirSync(stage, { recursive: true })
-  for (const e of ENGINE) if (existsSync(join(ROOT, e))) cpSync(join(ROOT, e), join(stage, e), { recursive: true, filter: (s) => !/(^|\/)(\.cache|builds|reports|server-data|node_modules)(\/|$)/.test(s.slice(ROOT.length)) })
+  for (const e of ENGINE) if (existsSync(join(REL, e))) cpSync(join(REL, e), join(stage, e), { recursive: true, filter: (s) => !/(^|\/)(\.cache|builds|reports|server-data|node_modules|dist|\.stage)(\/|$)/.test(s.slice(REL.length)) })
   // 客户端的 package.json：入口指向 main.cjs，依赖沿用引擎
   writeFileSync(join(stage, 'package.json'), JSON.stringify({ name: 'omnishield', productName: 'OmniShield', version: pkg.version || '1.0.0', description: 'OmniShield 本地加固客户端', author: 'OmniShield contributors', license: 'AGPL-3.0-only', main: 'deploy/client/main.cjs', type: 'commonjs', dependencies: pkg.dependencies }, null, 2))
   console.log(`▶ ${t}：安装依赖（${c.os}/${c.cpu}）`)

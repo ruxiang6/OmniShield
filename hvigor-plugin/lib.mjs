@@ -29,11 +29,19 @@ export function engineDir() {
   rmSync(out, { recursive: true, force: true })
   mkdirSync(out, { recursive: true })
   for (const k of ENGINE_KEEP) if (existsSync(join(oss, k))) cpSync(join(oss, k), join(out, k), { recursive: true, filter: (s) => !ENGINE_SKIP.test(s.slice(oss.length).replace(/\\/g, '/')) })
+  // 引擎本身已是受保护的发布形态（客户端 / 服务器镜像里再打插件包）：参与密钥派生的文件要原样带上，否则闭源实现解不开
+  if (existsSync(join(oss, 'core', 'sealed.check.sealed')) && existsSync(join(oss, 'server', 'server.mjs'))) cpSync(join(oss, 'server', 'server.mjs'), join(out, 'server', 'server.mjs'))
   // 运行依赖（纯 JS，随引擎附带，客户机器不用 npm install）：fflate（zip，MIT）、source-map-js（崩溃堆栈还原，BSD-3）
   for (const dep of ['fflate', 'source-map-js']) {
     const d = [join(SHIELD, 'node_modules', dep), join(SHIELD, '..', '..', 'node_modules', dep)].find((x) => existsSync(join(x, 'package.json')))
     if (!d) throw new Error(`找不到依赖 ${dep}（在仓库根目录 npm install）`)
     cpSync(d, join(out, 'node_modules', dep), { recursive: true, filter: (s) => !/(^|[\\/])(test|tests|\.github)([\\/]|$)/.test(s.slice(d.length)) })
+  }
+  // 交付保护（开发仓库里打包时）：闭源实现与核心 C 源码加密、授权相关文件强混淆（scripts/protect-engine.mjs）
+  const protect = join(SHIELD, 'scripts', 'protect-engine.mjs')
+  if (existsSync(protect) && /EDITION = 'commercial'/.test(readFileSync(join(out, 'core', 'edition.mjs'), 'utf8')) && process.env.SHIELD_NO_PROTECT !== '1') {
+    const r = spawnSync(process.execPath, [protect, out], { encoding: 'utf8' })
+    if (r.status !== 0) throw new Error(`引擎交付保护失败：${(r.stdout + r.stderr).slice(-800)}`)
   }
   return out
 }
