@@ -253,6 +253,9 @@ export async function hardenApk(input, policy, opts = {}) {
     const minSdk = +(/minSdkVersion:\s*'?(\d+)/.exec(yml)?.[1] || 21)
     log.ok(`包名 ${pkg}  Application=${origApp || '（默认）'}  组件工厂=${origFactory || '（无）'}  minSdk=${minSdk}`)
 
+    // 内嵌 H5（混合应用 assets/www 等）：JS 混淆 + 资源加密（包内只有密文）；android.h5.enable / encrypt 可关
+    await (await import('./h5.mjs')).hardenEmbeddedH5(join(dec, 'assets'), policy, F)
+
     // 原 DEX：扫描敏感字符串（H-13），再整体加密
     const dexNames = readdirSync(dec).filter((f) => /^classes\d*\.dex$/.test(f)).sort((a, b) => (+a.replace(/\D/g, '') || 1) - (+b.replace(/\D/g, '') || 1))
     if (!dexNames.length) throw new Error('APK 里没有 classes.dex')

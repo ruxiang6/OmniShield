@@ -37,7 +37,10 @@ const needles = (words) => {
 function contentChecks(F, name, buf, policy, { keywords = true } = {}) {
   const S = policy.scan
   const txt = buf.toString('latin1')
-  for (const p of S.secretPatterns || []) if (new RegExp(p).test(txt)) F.add('error', 'secret', `${name}：疑似密钥/凭据（规则 ${p.slice(0, 30)}）`)
+  // 第三方开源库单独成块（vendor-*.js，如 ssh2 / IronRDP 的 WASM 包）：内容是公开的、不可能含本软件的密钥。
+  // 跳过「密钥特征」误报（ssh2 解析密钥用的 PEM 头字符串、WASM base64 里碰巧匹配 AKIA 的随机串）。
+  const thirdParty = /(^|\/)vendor-[^/]*\.(m?js|cjs)$/.test(name)
+  if (!thirdParty) for (const p of S.secretPatterns || []) if (new RegExp(p).test(txt)) F.add('error', 'secret', `${name}：疑似密钥/凭据（规则 ${p.slice(0, 30)}）`)
   if (keywords) {
     const leaked = (S.plaintextKeywords || []).filter((k) => buf.includes(Buffer.from(k)))
     // 主进程（授权、完整性逻辑所在）必须零泄露；preload / 渲染层暴露给界面的 API 名无法改名，只提示

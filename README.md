@@ -13,7 +13,7 @@
 > - iOS / 桌面 / 安卓：Mach-O / ELF / PE 函数虚拟化；Linux ELF 加壳。
 > - C / C++ / ObjC / Swift：LLVM 编译器级混淆（`omni-clang` / `omni-swiftc` 在开源版里照常编译，但不做混淆）。
 > - 鸿蒙：安装包模式改包加固（.abc 字节码混淆、SO 虚拟化）。
-> - H5 / 小程序：JS 代码虚拟化（JSVMP）。
+> - H5 / 小程序：JS 代码虚拟化（JSVMP）；H5 资源加密（页面与本地 JS / CSS 加密进加载页，含安卓混合应用的内嵌 H5）。
 >
 > 开源版照常可用的有：
 > - 安卓：DEX 加密加壳、字符串加密、运行时防护、重签名、隐私合规检测；
@@ -166,7 +166,7 @@ CC=$PWD/bin/omni-clang CXX=$PWD/bin/omni-clang++ make    # 任意 C/C++ 工程�
 **OmniShield** is an open-source, all-platform application hardening toolkit: **Android, iOS, HarmonyOS NEXT, H5 / mini-programs, and desktop (Windows, macOS, Linux)** — one engine, one policy format, one risk-control backend, deployable on your own server or used as a local desktop client.
 
 - **No source needed**: harden APK / AAB / AAR / IPA / ELF / PE / Mach-O directly; add source-level protection when you have the code.
-**Editions (since 2026-12-17):** items marked ⭐ are commercial-edition capabilities. In this open-source repository their modules are stubs with the same interface that report "commercial edition" instead of silently doing nothing. These are the native protection core, method extraction, DEX VMP / Java2C / CFF, SO packing & virtualization, Mach-O / ELF / PE function virtualization, LLVM IR obfuscation, HarmonyOS package-mode modification and JSVMP. Run `node test/oss-smoke.mjs` to check the open-source edition. CI integration (GitHub Actions / GitLab CI / Jenkins templates and the zero-dependency `ci/shield-ci.mjs` client): see `docs/CI接入.md`. The commercial edition is this repository plus a private core package (provided with a commercial license) that overlays the stubs by path (`node apply.mjs <repo dir>`, `--restore` to revert); it requires a license file.
+**Editions (since 2026-12-17):** items marked ⭐ are commercial-edition capabilities. In this open-source repository their modules are stubs with the same interface that report "commercial edition" instead of silently doing nothing. These are the native protection core, method extraction, DEX VMP / Java2C / CFF, SO packing & virtualization, Mach-O / ELF / PE function virtualization, LLVM IR obfuscation, HarmonyOS package-mode modification and JSVMP and H5 resource encryption. Run `node test/oss-smoke.mjs` to check the open-source edition. CI integration (GitHub Actions / GitLab CI / Jenkins templates and the zero-dependency `ci/shield-ci.mjs` client): see `docs/CI接入.md`. The commercial edition is this repository plus a private core package (provided with a commercial license) that overlays the stubs by path (`node apply.mjs <repo dir>`, `--restore` to revert); it requires a license file.
 
 - ⭐ **LLVM IR obfuscation (OLLVM-style)**: `omni-clang` / `omni-clang++` / `omni-swiftc` wrap the stock compiler (Apple clang, Android NDK clang, HarmonyOS OHOS clang) — instruction substitution (MBA), basic-block splitting, bogus control flow and indirect branching on LLVM IR, **no custom LLVM build, no compiler plugin**. Auto-enabled for HarmonyOS native modules with one-click modes: obfuscate everything (with a clear performance warning) / only key functions (C++ mangled names matched automatically) / off.
 - **Android**: DEX encryption & packing bound to the signing certificate, string encryption, method extraction, **DEX virtualization (VMP)**, **Java2C**, control-flow flattening, SO packing / anti-theft / anti-hook, **arm64 SO virtualization (incl. NEON SIMD)**, full-file integrity, transparent SQLite & SharedPreferences encryption, multi-channel builds.

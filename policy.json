@@ -446,6 +446,12 @@
       "include": [],
       "exclude": [],
       "_说明": "组件防非授权调用（BK-074）：report 只审计；auto 给疑似内部组件（无 intent-filter 却导出、无权限的 ContentProvider）与 include 列出的组件加 signature 级权限，只有同签名应用可调用"
+    },
+    "_h5": "安装包内嵌 H5（混合应用 assets/www 等，Cordova / Capacitor）：enable 时找到包里的 H5 目录做 JS 混淆；encrypt 时页面与静态引用的 JS / CSS 加密进加载页（包内只有密文，缺失项 B10）；web 覆盖 H5 加固选项。uni-app 逻辑层不处理（报告说明）",
+    "h5": {
+      "enable": true,
+      "encrypt": true,
+      "web": {}
     }
   },
   "ios": {
@@ -639,7 +645,9 @@
     "equivalent": true,
     "equivalentRatio": 0.5,
     "_shell": "加壳保护（BK-070，只用于 H5 经典脚本）：整段脚本加密，运行时解密执行；严格模式 / 顶层 let、const、class / 模块脚本不加壳；页面 CSP 必须允许 unsafe-eval，所以默认关闭",
-    "shell": false
+    "shell": false,
+    "_encrypt": "资源加密（缺失项 B10）：页面与它静态引用的本地 JS / CSS 加密进一个加载页（ChaCha20 + HMAC，被改即不运行），发布目录里只有密文；运行时解密后按原顺序执行。ES module、第三方库、运行时动态加载的分块不加密（只混淆）。服务器下发 CSP 头的网站要放行加载页（哈希见报告）",
+    "encrypt": false
   },
   "desktop": {
     "_native": "桌面原生程序：antiDebug 启动反调试、integrity 解密后代码哈希校验；vmp.include = 要虚拟化的函数名通配（arm64：Linux ELF 与 macOS Mach-O，需要符号表）",

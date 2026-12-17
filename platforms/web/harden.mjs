@@ -12,7 +12,8 @@ import { virtualizeJs } from './jsvmp.mjs'
 import { equivalentTransform, shellScript } from './equiv.mjs'
 
 const req = createRequire(join(PROJECT_ROOT, 'package.json'))
-const THIRD = /(^|\/)(node_modules|miniprogram_npm|vendor|vendors|lib|libs|third[-_]?party)(\/|$)|\.min\.js$|(^|\/)(chunk-vendors|jquery|vue(\.runtime)?|react(-dom)?|lodash|echarts|axios|moment)[.\-]/i
+// cordova.js / cordova_plugins.js / plugins/：混合应用运行时（cordova.js 靠自己的 <script src> 推算插件目录，不能改、不能内联）
+const THIRD = /(^|\/)(node_modules|miniprogram_npm|vendor|vendors|lib|libs|third[-_]?party|plugins)(\/|$)|\.min\.js$|(^|\/)cordova(_plugins)?\.js$|(^|\/)(chunk-vendors|jquery|vue(\.runtime)?|react(-dom)?|lodash|echarts|axios|moment)[.\-]/i
 
 function walk(dir, out = []) {
   for (const e of readdirSync(dir, { withFileTypes: true })) {
@@ -147,6 +148,12 @@ export async function hardenWeb(input, policy, opts = {}) {
       if (next !== html) writeFileSync(f, next)
     }
   }
+  // 资源加密（web.encrypt，缺失项 B10）：页面与静态引用的本地 JS / CSS 加密进加载页，磁盘上只有密文
+  let enc = null
+  if (kind === 'h5' && P.encrypt) {
+    const { encryptPages } = await import('./encrypt.mjs')
+    enc = encryptPages(out, { skip, obfuscator: O, seed })
+  }
   // 复检：语法、动态执行（小程序）、体积
   const acorn = req('acorn')
   const findings = []
@@ -154,7 +161,12 @@ export async function hardenWeb(input, policy, opts = {}) {
   for (const f of walk(out).filter((x) => /\.js$/i.test(x) && !skip.some((r) => r.test(posix(relative(out, x)))))) {
     const code = readFileSync(f, 'utf8')
     try {
-      acorn.parse(code, { ecmaVersion: 'latest', sourceType: isModule(code) ? 'module' : 'script', allowHashBang: true })
+      // 混淆后代码在一行里，按「行首 import / export」判断不了是不是模块：先按脚本解析，不行再按模块解析，两种都不行才算错
+      try {
+        acorn.parse(code, { ecmaVersion: 'latest', sourceType: 'script', allowHashBang: true })
+      } catch {
+        acorn.parse(code, { ecmaVersion: 'latest', sourceType: 'module', allowHashBang: true })
+      }
     } catch (e) {
       bad++
       findings.push({ level: 'error', id: 'syntax', msg: `${posix(relative(out, f))}：语法错误 ${e.message}` })
@@ -166,6 +178,17 @@ export async function hardenWeb(input, policy, opts = {}) {
   else if (vmpOn) findings.unshift({ level: 'warn', id: 'vmp', msg: stats.vmpSkip.find((x) => /商业版能力/.test(x)) || 'JS 代码虚拟化：没有匹配或可虚拟化的函数' })
   findings.unshift({ level: 'ok', id: 'js', msg: `混淆 ${stats.files} 个 JS 文件${stats.inline ? `、${stats.inline} 段页面内联脚本` : ''}（第三方库 ${stats.skipped} 个未处理）：控制流平坦化 + 字符串 RC4 加密 + 伪代码 + 表达式改写 + 禁止控制台输出 + 防调试${kind === 'h5' ? ' + 防格式化' : ''}${opt.domainLock ? ` + 域名绑定（${opt.domainLock.join('、')}）` : ''}` })
   findings.push({ level: 'ok', id: 'poly', msg: `多态：本次随机种子 ${seed}，每次加固产物都不同` })
+  if (enc?.commercial) {
+    findings.push({ level: 'warn', id: 'encrypt', msg: enc.commercial })
+    stats.encryptNote = enc.commercial
+  }
+  else if (enc) {
+    findings.push({ level: enc.pages ? 'ok' : 'warn', id: 'encrypt', msg: `资源加密：${enc.pages} 个页面连同静态引用的 ${enc.scripts} 个 JS、${enc.styles} 个 CSS 加密进加载页（ChaCha20 + HMAC 校验，被改即不运行），已内联的原文件删除 ${enc.removed.length} 个；运行时解密后按原顺序执行${enc.csp ? `；${enc.csp} 个页面的 CSP 已补上内联脚本的 sha256` : ''}` })
+    if (enc.kept.length && !opts.embedded) findings.push({ level: 'warn', id: 'encrypt-kept', msg: `这些文件已内联，但别处还按文件名引用（可能是动态加载），原文件保留（已混淆、未加密）：${enc.kept.slice(0, 10).join('、')}` })
+    if (enc.modules) findings.push({ level: 'warn', id: 'encrypt-module', msg: `${enc.modules} 个 ES module 脚本（相互按相对路径 import）不加密，只做混淆` })
+    if (!opts.embedded) findings.push({ level: 'warn', id: 'encrypt-csp', msg: `服务器下发 Content-Security-Policy 头的网站：script-src 要放行加载页（${(enc.loaderHashes || []).length} 个页面的哈希见报告 JSON）；运行时动态加载的脚本分块只做混淆` })
+    stats.encrypt = { pages: enc.pages, scripts: enc.scripts, styles: enc.styles, removed: enc.removed, kept: enc.kept, loaderHashes: enc.loaderHashes || [] }
+  }
   if (kind === 'miniprogram') {
     const app = JSON.parse(readFileSync(join(out, 'app.json'), 'utf8'))
     const subRoots = (app.subPackages || app.subpackages || []).map((s) => s.root.replace(/\/$/, ''))
@@ -175,10 +198,11 @@ export async function hardenWeb(input, policy, opts = {}) {
     findings.push({ level: mainSize > 2 * 1048576 ? 'error' : 'ok', id: 'size', msg: `主包 ${(mainSize / 1048576).toFixed(2)} MB（微信上限 2 MB）${mainSize > 2 * 1048576 ? '：超限，请把页面拆进分包或调低 web.cffThreshold / deadCodeThreshold' : ''}` })
     findings.push({ level: 'warn', id: 'upload', msg: '上传时请保持开发者工具里的「代码压缩」「ES6 转 ES5」与加固前一致；加固产物已避开 eval / new Function' })
     if (mainSize > 2 * 1048576) bad++
-  } else if (!opt.domainLock) findings.push({ level: 'warn', id: 'domain', msg: '没有配置域名绑定（policy.web.domains）：整站被拷到别的域名下仍能运行' })
+  } else if (!opt.domainLock && !opts.embedded) findings.push({ level: 'warn', id: 'domain', msg: '没有配置域名绑定（policy.web.domains）：整站被拷到别的域名下仍能运行' })
   findings.push({ level: 'ok', id: 'size-js', msg: `JS 体积 ${(stats.before / 1024).toFixed(0)} KB → ${(stats.after / 1024).toFixed(0)} KB` })
   for (const x of findings) log[x.level === 'error' ? 'bad' : x.level === 'warn' ? 'warn' : 'ok'](x.msg)
-  log.info(`报告：${writeReport({ kind: `web-${kind}`, version: '1.0.0', buildId: `web-${seed}`, createdAt: new Date().toISOString(), target: basename(input), ok: !bad, errors: bad, warns: findings.filter((x) => x.level === 'warn').length, ms: Date.now() - t0, findings })}`)
+  // 内嵌在安装包里时（安卓 assets 等）由安装包加固统一出报告
+  if (!opts.embedded) log.info(`报告：${writeReport({ kind: `web-${kind}`, version: '1.0.0', buildId: `web-${seed}`, createdAt: new Date().toISOString(), target: basename(input), ok: !bad, errors: bad, warns: findings.filter((x) => x.level === 'warn').length, ms: Date.now() - t0, findings })}`)
   if (bad) throw new Error(`加固产物有 ${bad} 个问题`)
   log.ok(`输出 ${out}，用时 ${((Date.now() - t0) / 1000).toFixed(1)}s`)
   return { kind, out, stats }

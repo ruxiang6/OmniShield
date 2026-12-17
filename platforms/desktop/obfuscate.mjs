@@ -137,6 +137,13 @@ export function obfuscateAll(root, policy, { guardName, mapDir }) {
       log.info(`跳过（已混淆）${r}`)
       continue
     }
+    // 第三方开源库单独成块（vendor-*.js，如 IronRDP 的 WASM 包、ssh2、数据库客户端）：不混淆——
+    // 不含本软件逻辑，混淆没意义；大文件（IronRDP 约 6MB）还会让混淆器栈溢出。打上已处理标记让扫描通过。
+    if (/^vendor-/.test(basename(file))) {
+      if (P.skipMarked && !src.startsWith(P.skipMarked)) writeFileSync(file, `${P.skipMarked}${src}`)
+      log.info(`跳过（第三方开源库，不混淆）${r}`)
+      continue
+    }
     const t0 = Date.now()
     const before = src.length
     if (stripSet.has(file) && P.stripLogs?.length && kind !== 'hot') src = stripLogs(src, P.stripLogs)
