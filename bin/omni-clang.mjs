@@ -56,6 +56,7 @@ try {
   // 目标三元组取自 IR 并显式传给代码生成（Xcode 把 -target 放在响应文件里；不传时 clang 会按本机默认平台改写模块三元组，生成 macOS 目标文件）
   const triple = (/^target triple = "([^"]+)"/m.exec(r.ir) || [])[1]
   if (process.env.OMNI_OBF_VERBOSE) process.stderr.write(`omni-clang: ${srcs[0]} ${JSON.stringify(r.stats)}\n`)
+  if (r.note) process.stderr.write(`omni-clang: ${r.note}\n`)
   if (omni.stats) appendFileSync(omni.stats, JSON.stringify({ src: srcs[0], ...r.stats }) + '\n')
   // 3. 只做代码生成（不再跑 IR 优化，否则会把混淆还原）；有间接跳转时关掉尾合并 / 尾复制（被取地址的块经尾复制后地址会算错），并关掉 arm64 -O0 默认的 GlobalISel（间接跳转目标块里的 PHI 实测会残留到机器码阶段导致后端崩溃）
   const keep = []

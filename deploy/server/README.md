@@ -105,6 +105,52 @@ curl -s -H "Authorization: Bearer $TOKEN" -o app-shield.apk https://shield.examp
 用户接口 `/api/saas/register | verify | login | me | realname | apikey | jobs`；管理接口 `/api/admin/saas/accounts | review | suspend | blocklist`。
 合规（YD/T 3474）：实名（企业 + 统一社会信用代码，管理员审核）、加固前哈希黑名单与扫描器、每次提交 / 完成写审计（原包与产物 SHA-256），原包按 retentionDays 保留。
 
+## 平台官方设备证明（可选，默认关闭）
+
+除了加固代码自己的检测，还可以让应用向**系统 / 平台厂商**要一份签过名的「设备与应用真实性证明」，由本服务端用厂商的根证书或密钥校验。
+攻击者改了应用、在模拟器 / 云手机 / 越狱 / Root 环境里运行时，这份证明伪造不了。
+
+| 平台 | 系统能力 | 服务端校验 | 客户需要准备 |
+|---|---|---|---|
+| 鸿蒙 | Device Security Kit 系统完整性检测（`safetyDetect.checkSysIntegrity`，API 12+） | JWS 三级证书链 → 华为 CBG 根证书 G2；叶证书域名 sysintegrity.platform.hicloud.com；挑战、包名、签名证书、basicIntegrity | AppGallery Connect 开通 Device Security 服务；可选填签名证书 SHA-256 |
+| iOS | Apple App Attest（`DCAppAttestService`，iOS 14+ 真机） | CBOR 证明对象 → Apple App Attestation 根证书；nonce 扩展、keyId、App ID（TeamID.BundleID）、计数器、开发 / 生产环境 | Xcode 工程开启 App Attest 能力（entitlement `com.apple.developer.devicecheck.appattest-environment`）；填 Team ID |
+| 安卓 | Google Play Integrity（经典接口） | 本地解密 JWE（A256KW + A256GCM）、验 ES256 签名；应用识别、签名证书、设备完整性、挑战、时间 | 应用集成 `com.google.android.play:integrity`；Play 管理中心下载**解密密钥**与**验证密钥**（只放服务端）。国内无 Google Play 服务的设备会记为「不可用」 |
+
+**开启**：加固策略里 `{"attest": {"enable": true}}`（或按端 `{"attest": {"harmony": true}}`），并配置 `server.url`。
+
+**服务端参数**：写在数据目录的 `config.json`：
+
+```json
+{
+  "attest": {
+    "apps": {
+      "com.bank.app": {
+        "harmony": { "certSha256": "鸿蒙签名证书 SHA-256（可选）" },
+        "apple": { "teamId": "ABCDE12345", "allowDevelopment": false },
+        "play": { "decryptionKey": "Play 管理中心的解密密钥（base64）", "verificationKey": "验证密钥（base64）", "certSha256": "安卓签名证书 SHA-256", "requireDevice": true }
+      }
+    }
+  }
+}
+```
+
+**流程**：
+
+1. 应用启动后向 `POST /api/v1/challenge` 要一次性挑战：5 分钟有效、只能用一次、与设备绑定。
+2. 应用取到平台签名的证明后发到 `POST /api/v1/platform-attest`，由服务端校验。
+3. 校验结果按下表处理：
+
+| 结果 | 记录 | 处置 |
+|---|---|---|
+| 校验失败 | 设备风险 **D23**（风险情报 `/api/intel` 与控制台可见） | 按各端 `detections.attest`（默认上报；设为提示 / 阻断 / 退出时应用本地同时执行） |
+| 设备不支持（模拟器、无 Google Play 服务、系统版本低、没集成库） | `attest-unavailable`，附原因 | 不计风险；业务可按需对待，例如要求这类设备补充人脸核验 |
+| 服务端没配参数 | `attest-config` | 属于部署问题，不计设备风险 |
+
+**验证情况**：
+- **服务端校验**：test/attest-platform.mjs 32 项，覆盖三端格式的通过与各种失败、模糊测试；默认只信任内置的官方根证书。
+- **三端客户端**：模拟器上跑通了「挑战 → 调用 → 上报 → 服务端记录」的全流程。三端模拟器都不支持平台证明，因此记为「不可用」。
+- **未实测**：真机上的真实证明数据，尚待有开发者账号与真机时复测。
+
 ## 风控通道双向认证（可选）
 
 客户端上报与策略拉取（`/api/v1/*`）可以要求客户端证书，防止伪造客户端直接调用接口：

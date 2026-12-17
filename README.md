@@ -6,7 +6,24 @@
 
 一套引擎覆盖移动端、Web 与桌面端：免源码安装包加固 + 源码加固 + **LLVM 编译器级混淆** + 运行时防护 + 风控后端，支持服务器私有化部署与本地客户端两种用法。
 
-[English](#english) · [**使用手册**](docs/使用手册.md) · [快速开始](#快速开始) · [能力一览](#能力一览) · [LLVM 混淆](#llvm-编译器级混淆) · [部署](deploy/README.md) · [架构](docs/架构说明.md) · [待办](docs/待办清单.md)
+[English](#english) · [**使用手册**](docs/使用手册.md) · [快速开始](#快速开始) · [能力一览](#能力一览) · [LLVM 混淆（⭐商业版）](#llvm-编译器级混淆商业版) · [部署](deploy/README.md) · [架构](docs/架构说明.md) · [待办](docs/待办清单.md)
+
+> **版本说明（2026-12-17 起）**：OmniShield 开源版提供基础加固。下列核心能力改为**商业版**，开源仓库里对应模块是占位实现：接口不变，调用时会明确提示「商业版能力」，不会静默失效。
+> - 安卓：原生防护核心（防内存 dump、原生层反调试 / 注入 / Hook 检测）、函数抽取、DEX 虚拟化（VMP）、Java2C、DEX 控制流平坦化、SO 加壳 / 防盗用 / 防 Hook、SO 虚拟化。
+> - iOS / 桌面 / 安卓：Mach-O / ELF / PE 函数虚拟化；Linux ELF 加壳。
+> - C / C++ / ObjC / Swift：LLVM 编译器级混淆（`omni-clang` / `omni-swiftc` 在开源版里照常编译，但不做混淆）。
+> - 鸿蒙：安装包模式改包加固（.abc 字节码混淆、SO 虚拟化）。
+> - H5 / 小程序：JS 代码虚拟化（JSVMP）。
+>
+> 开源版照常可用的有：
+> - 安卓：DEX 加密加壳、字符串加密、运行时防护、重签名、隐私合规检测；
+> - iOS：防护库注入与源码混淆；
+> - 鸿蒙：ArkTS 源码加固、安装包检测与重签名；
+> - H5 / 小程序：混淆；
+> - 桌面：Electron 加固；
+> - 风控后端与平台官方设备证明校验。
+>
+> 下文带 ⭐ 的为商业版能力。`node test/oss-smoke.mjs` 可验证开源版的基础加固与降级提示。
 
 ![License](https://img.shields.io/badge/license-AGPL--3.0-blue) ![Node](https://img.shields.io/badge/node-%3E%3D20-green) ![Platforms](https://img.shields.io/badge/targets-Android%20%7C%20iOS%20%7C%20HarmonyOS%20%7C%20Web%20%7C%20Desktop-orange) ![LLVM](https://img.shields.io/badge/LLVM-IR%20obfuscation-blueviolet)
 
@@ -28,15 +45,15 @@
 
 | 方向 | 免源码（安装包） | 源码 | 运行时防护 |
 |---|---|---|---|
-| **安卓** APK / AAB / SDK | DEX 整体加密加壳（密钥绑定签名证书）、字符串加密、函数抽取、**DEX 虚拟化（VMP）**、**Java2C**、控制流平坦化、SO 加壳 / 防盗用 / 防 Hook、**SO 虚拟化（arm64，含 NEON 向量指令）**、全文件完整性、数据库与配置透明加密、多渠道 | NDK C/C++ 源码混淆、**LLVM 编译器级混淆**（omni-clang） | 调试 / 注入 / Frida / Root / 模拟器 / 云手机 / 多开 / 代理 / 投屏 / 无障碍滥用 / 远控 / 修改器 / 虚拟定位 / 界面劫持 |
-| **iOS** IPA / 源码 | 注入防护动态库 + 重签名 | OC / Swift / C 字符串加密、平坦化、虚假控制流、符号混淆；**LLVM 编译器级混淆**（omni-clang / omni-swiftc） | 越狱 / 调试 / 注入 / Hook / 方法交换 / 代理 / 截屏录屏 / 重签名 / 完整性 |
-| **鸿蒙 NEXT** | HAP 安全检测、**隐私合规评估**与重签名（遵守华为规则：不加壳、不改 .abc） | ArkTS 源到源混淆（字符串加密、深度平坦化、虚假控制流、成员改名、密钥白盒化）、C/C++ 源码混淆 + **LLVM 编译器级混淆**（自动接入）、NAPI 接口名混淆与桥接层 hook 检测、服务卡片 / 元服务、首选项 / 数据库 / rawfile 加密、证书固定、崩溃堆栈还原；**DevEco 构建插件**（打包时自动加固） | 调试 / 注入 / Root / 模拟器 / 代理 / VPN / 投屏 / 无障碍 / 分身 / 完整性 / 变速 |
-| **H5 / 小程序** | — | **JS 虚拟化（JSVMP）**、JS 平坦化、字符串加密、伪代码、防调试、域名绑定、多态 | 禁止控制台、反调试 |
-| **桌面** | Electron 安装包；**Linux ELF / Windows PE（x64 / x86）加壳**（代码段加密 + 加载桩 + 反调试 + 完整性）；**macOS Mach-O** 注入防护；**函数虚拟化**（arm64 / x86_64，Linux / Windows / macOS） | Electron JS 深度混淆 + 主进程加壳 | 反调试、反注入、代码与资源完整性 |
+| **安卓** APK / AAB / SDK | DEX 整体加密加壳（密钥绑定签名证书）、字符串加密、⭐函数抽取、⭐**DEX 虚拟化（VMP）**、⭐**Java2C**、⭐控制流平坦化、⭐SO 加壳 / 防盗用 / 防 Hook、⭐**SO 虚拟化（arm64，含 NEON 向量指令）**、全文件完整性、数据库与配置透明加密、多渠道 | NDK C/C++ 源码混淆、**LLVM 编译器级混淆**（omni-clang） | 调试 / 注入 / Frida / Root / 模拟器 / 云手机 / 多开 / 代理 / 投屏 / 无障碍滥用 / 远控 / 修改器 / 虚拟定位 / 界面劫持 |
+| **iOS** IPA / 源码 | 注入防护动态库 + 重签名 | OC / Swift / C 字符串加密、平坦化、虚假控制流、符号混淆；⭐**LLVM 编译器级混淆**（omni-clang / omni-swiftc） | 越狱 / 调试 / 注入 / Hook / 方法交换 / 代理 / 截屏录屏 / 重签名 / 完整性 |
+| **鸿蒙 NEXT** | HAP 安全检测、**隐私合规评估**与重签名（遵守华为规则：不加壳、不改 .abc） | ArkTS 源到源混淆（字符串加密、深度平坦化、虚假控制流、成员改名、密钥白盒化）、C/C++ 源码混淆 + ⭐**LLVM 编译器级混淆**（自动接入）、NAPI 接口名混淆与桥接层 hook 检测、服务卡片 / 元服务、首选项 / 数据库 / rawfile 加密、证书固定、崩溃堆栈还原；**DevEco 构建插件**（打包时自动加固） | 调试 / 注入 / Root / 模拟器 / 代理 / VPN / 投屏 / 无障碍 / 分身 / 完整性 / 变速 |
+| **H5 / 小程序** | — | ⭐**JS 虚拟化（JSVMP）**、JS 平坦化、字符串加密、伪代码、防调试、域名绑定、多态 | 禁止控制台、反调试 |
+| **桌面** | Electron 安装包；⭐**Linux ELF / Windows PE（x64 / x86）加壳**（代码段加密 + 加载桩 + 反调试 + 完整性）；**macOS Mach-O** 注入防护；⭐**函数虚拟化**（arm64 / x86_64，Linux / Windows / macOS） | Electron JS 深度混淆 + 主进程加壳 | 反调试、反注入、代码与资源完整性 |
 
 另有**安全组件包**（`shield kit`）：AES / SM4 密钥白盒、交易签名（白盒 CMAC）、四端安全键盘、鸿蒙国密 SDK、[动态模块（热更新）签名校验](docs/动态模块签名.md)（iOS / 安卓，防篡改 + 防回滚）；以及**风控后端**：风险上报（ECDSA 签名响应）、策略实时下发、设备吊销、控制台。
 
-## LLVM 编译器级混淆
+## LLVM 编译器级混淆（⭐商业版）
 
 `bin/omni-clang` / `bin/omni-clang++`（C / C++ / Objective-C）与 `bin/omni-swiftc`（Swift）包一层系统编译器：源码 → `clang -emit-llvm` → 在 **LLVM IR** 上改写 → 同一个编译器只做代码生成。不需要自己编译 LLVM，也不用装编译器插件。
 
@@ -146,7 +163,9 @@ CC=$PWD/bin/omni-clang CXX=$PWD/bin/omni-clang++ make    # 任意 C/C++ 工程�
 **OmniShield** is an open-source, all-platform application hardening toolkit: **Android, iOS, HarmonyOS NEXT, H5 / mini-programs, and desktop (Windows, macOS, Linux)** — one engine, one policy format, one risk-control backend, deployable on your own server or used as a local desktop client.
 
 - **No source needed**: harden APK / AAB / AAR / IPA / ELF / PE / Mach-O directly; add source-level protection when you have the code.
-- **LLVM IR obfuscation (OLLVM-style)**: `omni-clang` / `omni-clang++` / `omni-swiftc` wrap the stock compiler (Apple clang, Android NDK clang, HarmonyOS OHOS clang) — instruction substitution (MBA), basic-block splitting, bogus control flow and indirect branching on LLVM IR, **no custom LLVM build, no compiler plugin**. Auto-enabled for HarmonyOS native modules with one-click modes: obfuscate everything (with a clear performance warning) / only key functions (C++ mangled names matched automatically) / off.
+**Editions (since 2026-12-17):** items marked ⭐ are commercial-edition capabilities. In this open-source repository their modules are stubs with the same interface that report "commercial edition" instead of silently doing nothing. These are the native protection core, method extraction, DEX VMP / Java2C / CFF, SO packing & virtualization, Mach-O / ELF / PE function virtualization, LLVM IR obfuscation, HarmonyOS package-mode modification and JSVMP. Run `node test/oss-smoke.mjs` to check the open-source edition.
+
+- ⭐ **LLVM IR obfuscation (OLLVM-style)**: `omni-clang` / `omni-clang++` / `omni-swiftc` wrap the stock compiler (Apple clang, Android NDK clang, HarmonyOS OHOS clang) — instruction substitution (MBA), basic-block splitting, bogus control flow and indirect branching on LLVM IR, **no custom LLVM build, no compiler plugin**. Auto-enabled for HarmonyOS native modules with one-click modes: obfuscate everything (with a clear performance warning) / only key functions (C++ mangled names matched automatically) / off.
 - **Android**: DEX encryption & packing bound to the signing certificate, string encryption, method extraction, **DEX virtualization (VMP)**, **Java2C**, control-flow flattening, SO packing / anti-theft / anti-hook, **arm64 SO virtualization (incl. NEON SIMD)**, full-file integrity, transparent SQLite & SharedPreferences encryption, multi-channel builds.
 - **iOS / macOS**: guard dylib injection + re-signing; ObjC / Swift / C source obfuscation; jailbreak, debugger, injection, hook, swizzle, re-sign and integrity checks.
 - **HarmonyOS NEXT**: ArkTS source-to-source obfuscation, C/C++ source + LLVM IR obfuscation, NAPI interface renaming and bridge-layer hook detection, privacy-compliance scanning, DevEco build plugin, data encryption, certificate pinning, crash-stack restoration — fully compliant with Huawei's rules (no packing, no .abc rewriting).

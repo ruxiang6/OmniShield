@@ -909,6 +909,7 @@ public final class G {
                 nativeCheck();
                 clockCheck();
                 pullPolicy();
+                attest();
                 int tick = 0;
                 int interval = L.cfg.optInt("intervalSeconds", 15);
                 while (true) {
@@ -930,6 +931,7 @@ public final class G {
                         flush(5000);
                     }
                     if (tick % 240 == 0) pullPolicy();
+                    if (tick % Math.max(1, 21600 / Math.max(1, interval)) == 0) attest(); // 每 6 小时复证一次
                 }
             }
         }, "pool-2-thread-1");
@@ -1042,6 +1044,58 @@ public final class G {
         try {
             if (call("/api/v1/risk", new JSONObject().put("events", arr), timeout) != null) queue.clear();
         } catch (Exception ignored) {
+        }
+    }
+
+    /**
+     * 平台官方设备证明（Google Play Integrity 经典接口）：服务端一次性挑战 → requestIntegrityToken(nonce = 挑战) → 服务端用 Play 管理中心的
+     * 解密 / 验证密钥本地解出并校验（应用识别、签名证书、设备完整性、挑战、时间）。失败由服务端计 D23 风险，处置为提示 / 阻断 / 退出时本地同时执行。
+     * 用反射调用：只有应用自己集成了 Play Integrity 库（com.google.android.play:integrity）才可用；没有该库、没有 Google Play 服务
+     * （国内大多数设备）、调用失败都如实上报「不可用」（不计风险）。
+     */
+    static void attest() {
+        if (!L.cfg.optBoolean("attest") || app == null) return;
+        try {
+            JSONObject c = call("/api/v1/challenge", new JSONObject(), 8000);
+            if (c == null || c.optString("challenge").isEmpty()) return;
+            String ch = c.getString("challenge");
+            String token = null;
+            String why = null;
+            try {
+                Class<?> f = Class.forName("com.google.android.play.core.integrity.IntegrityManagerFactory");
+                Object mgr = f.getMethod("create", Context.class).invoke(null, app);
+                Class<?> rq = Class.forName("com.google.android.play.core.integrity.IntegrityTokenRequest");
+                Object bd = rq.getMethod("builder").invoke(null);
+                bd = bd.getClass().getMethod("setNonce", String.class).invoke(bd, ch);
+                Object req = bd.getClass().getMethod("build").invoke(bd);
+                Object task = mgr.getClass().getMethod("requestIntegrityToken", rq).invoke(mgr, req);
+                Object resp;
+                try {
+                    Class<?> tc = Class.forName("com.google.android.gms.tasks.Task");
+                    resp = Class.forName("com.google.android.gms.tasks.Tasks").getMethod("await", tc, long.class, java.util.concurrent.TimeUnit.class).invoke(null, task, 30L, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (ClassNotFoundException e) {
+                    // 旧版 Play Integrity 用 Play Core 自己的 Task
+                    Class<?> tc = Class.forName("com.google.android.play.core.tasks.Task");
+                    resp = Class.forName("com.google.android.play.core.tasks.Tasks").getMethod("await", tc).invoke(null, task);
+                }
+                token = (String) resp.getClass().getMethod("token").invoke(resp);
+            } catch (ClassNotFoundException e) {
+                why = "no-integrity-lib";
+            } catch (java.lang.reflect.InvocationTargetException e) {
+                Throwable t = e.getCause();
+                why = "error:" + (t == null ? "?" : t.getClass().getSimpleName() + ":" + String.valueOf(t.getMessage()));
+            } catch (Throwable e) {
+                why = "error:" + e.getClass().getSimpleName();
+            }
+            JSONObject b = new JSONObject().put("app", app.getPackageName());
+            if (token == null || token.isEmpty()) b.put("unavailable", why == null ? "no-token" : (why.length() > 180 ? why.substring(0, 180) : why));
+            else b.put("challenge", ch).put("token", token);
+            JSONObject v = call("/api/v1/platform-attest", b, 15000);
+            dbg("attest " + (why != null ? "unavailable " + why : String.valueOf(v)));
+            String a = action("attest");
+            if (token != null && v != null && !v.optBoolean("ok") && ("warn".equals(a) || "block".equals(a) || "exit".equals(a))) hit("D23", "attest", "attest:" + v.optString("reason"));
+        } catch (Throwable e) {
+            dbg("attest " + e);
         }
     }
 

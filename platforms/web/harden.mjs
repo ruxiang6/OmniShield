@@ -163,7 +163,7 @@ export async function hardenWeb(input, policy, opts = {}) {
   if (stats.equiv) findings.unshift({ level: 'ok', id: 'equiv', msg: `指令等效转换：${stats.equiv} 处运算 / 分支改写成语义相同的形式（位运算恒等式、比较换向与取反、逻辑非、if 分支翻转，每次随机）` })
   if (P.shell && kind === 'h5') findings.unshift({ level: stats.shell ? 'ok' : 'warn', id: 'shell', msg: `加壳保护：${stats.shell} 段脚本整体加密，运行时解密后在全局作用域执行${stats.shellSkip ? `；${stats.shellSkip} 段（严格模式 / 顶层 let、const、class / 模块）不适用` : ''}；页面 CSP 需允许 unsafe-eval` })
   if (stats.vmpProtos) findings.unshift({ level: 'ok', id: 'vmp', msg: `JS 代码虚拟化（JSVMP）：${stats.vmpProtos} 个函数（含嵌套）编译成本次加固随机编码的字节码，由文件内的解释器执行${stats.vmpSkip.length ? `；${stats.vmpSkip.length} 个函数含不支持的结构保持原样（${[...new Set(stats.vmpSkip.map((x) => x.reason))].slice(0, 4).join('、')}）` : ''}` })
-  else if (vmpOn) findings.unshift({ level: 'warn', id: 'vmp', msg: 'JS 代码虚拟化：没有匹配或可虚拟化的函数' })
+  else if (vmpOn) findings.unshift({ level: 'warn', id: 'vmp', msg: stats.vmpSkip.find((x) => /商业版能力/.test(x)) || 'JS 代码虚拟化：没有匹配或可虚拟化的函数' })
   findings.unshift({ level: 'ok', id: 'js', msg: `混淆 ${stats.files} 个 JS 文件${stats.inline ? `、${stats.inline} 段页面内联脚本` : ''}（第三方库 ${stats.skipped} 个未处理）：控制流平坦化 + 字符串 RC4 加密 + 伪代码 + 表达式改写 + 禁止控制台输出 + 防调试${kind === 'h5' ? ' + 防格式化' : ''}${opt.domainLock ? ` + 域名绑定（${opt.domainLock.join('、')}）` : ''}` })
   findings.push({ level: 'ok', id: 'poly', msg: `多态：本次随机种子 ${seed}，每次加固产物都不同` })
   if (kind === 'miniprogram') {

@@ -9,6 +9,10 @@
 //      POST /api/v1/policy   拉取下发策略（处置动作覆盖、设备吊销、外挂特征库、熔断降级）
 //      GET  /api/intel/device/<id>   风险情报（业务系统，x-api-key）：设备指纹 × 行为交叉分析的风险分与原因
 //      POST /api/v1/attest   在线证明：度量值（加载器哈希 / 清单摘要 / Fuse）+ 授权码 → 下发托管密钥
+//      POST /api/v1/challenge        平台官方设备证明的一次性挑战（5 分钟有效、只能用一次）
+//      POST /api/v1/platform-attest  平台官方设备证明校验：鸿蒙 Device Security Kit / Apple App Attest / Google Play Integrity（server/attest/platform.mjs）
+//                                    失败计为设备风险 D23「平台证明未通过」；设备不支持（无 GMS、模拟器、系统版本低）记为不可用、不计风险
+//                                    各应用的校验参数在 config.json 的 attest.apps["包名"]：{ harmony: { certSha256 }, apple: { teamId, allowDevelopment }, play: { decryptionKey, verificationKey, certSha256, requireDevice } }
 //      所有响应都带服务端 Ed25519 签名并回显客户端随机数，客户端验签通过才采信
 //  三、控制台：GET /  （统计报表 H-04、风险事件、设备、构建、策略编辑、加固任务）
 //
@@ -24,6 +28,7 @@ import { listBuilds, loadBuild, saveBuild, BUILDS_DIR } from '../core/build-reco
 import { stats as hardenStats, history } from '../core/report.mjs'
 
 import { createRiskCtl, translateDetections, consistency } from './riskctl.mjs'
+import { makeChallenge } from './attest/platform.mjs'
 import { createServerFor, clientCert } from './tls.mjs'
 import { createStore } from './store.mjs'
 import { createSaas } from './saas.mjs'
@@ -218,6 +223,46 @@ export async function start({ port = 8790, data, local = false, token, host, qui
     touchDevice(body, ip, { risks: (store.device(body.device)?.risks || 0) + evs.length, tampered: !mc.ok ? mc.problems : undefined })
     rc.onRisk(body, evs, ip, { tampered: !mc.ok && mc.reason !== 'unknown-build' })
     if (!mc.ok && mc.reason !== 'unknown-build') event({ type: 'tampered', device: body.device, buildId: body.buildId, problems: mc.problems })
+  }
+
+  // ── 平台官方设备证明 ──
+  const attestSecret = () => {
+    const f = F('attest-secret')
+    if (!existsSync(f)) writeFileSync(f, randomBytes(32).toString('hex'), { mode: 0o600 })
+    return Buffer.from(readFileSync(f, 'utf8').trim(), 'hex')
+  }
+  const usedChallenges = new Map() // 挑战 → 过期时间（一次性；多进程模式下本接口只在主进程处理）
+  async function platformAttest(body, ip, mc) {
+    const { checkChallenge, verifyHarmony, verifyAppAttest, verifyPlayIntegrity } = await import('./attest/platform.mjs')
+    const platform = String(body.platform || '')
+    const app = String(body.app || '')
+    const base = { device: body.device, buildId: body.buildId, platform, app }
+    if (body.unavailable) {
+      // 设备不支持（无 GMS / 模拟器 / 系统版本低 / 未在开发者后台开通）：如实记录，不计风险
+      event({ type: 'attest-unavailable', ...base, reason: String(body.unavailable).slice(0, 200) })
+      return { ok: false, unavailable: true }
+    }
+    const now = Date.now()
+    for (const [c, t] of usedChallenges) if (t < now) usedChallenges.delete(c)
+    const bad = checkChallenge(attestSecret(), String(body.challenge || ''), body.device)
+    if (bad) return { ok: false, reason: bad }
+    if (usedChallenges.has(body.challenge)) return { ok: false, reason: 'challenge-reused' }
+    usedChallenges.set(body.challenge, now + 6 * 60_000)
+    const conf = ((readJson('config.json', cfg).attest || {}).apps || {})[app] || {}
+    let r
+    try {
+    if (platform === 'harmony') r = verifyHarmony(String(body.token || ''), { challenge: body.challenge, bundleName: app, certSha256: conf.harmony?.certSha256 })
+    else if (platform === 'ios') r = conf.apple?.teamId ? verifyAppAttest(String(body.attestation || ''), String(body.keyId || ''), { challenge: body.challenge, teamId: conf.apple.teamId, bundleId: app, allowDevelopment: !!conf.apple.allowDevelopment }) : { ok: false, reason: 'server-no-apple-team' }
+    else if (platform === 'android') r = verifyPlayIntegrity(String(body.token || ''), { challenge: body.challenge, packageName: app, ...(conf.play || {}) })
+    else r = { ok: false, reason: 'platform' }
+    } catch (e) {
+      r = { ok: false, reason: `malformed:${String(e.message || e).slice(0, 60)}` } // 任何畸形输入都按校验失败处理，不让接口出错
+    }
+    // 服务端配置缺失属于部署问题，不算设备风险
+    const config = /^server-/.test(r.reason || '')
+    event({ type: r.ok ? 'attest-platform-ok' : config ? 'attest-config' : 'attest-platform-fail', ...base, reason: r.reason, env: r.environment, warnings: r.warnings })
+    if (!r.ok && !config) ingestRisk(body, [{ code: 'D23', name: 'attest', detail: `${platform}:${r.reason}`, action: 'report' }], ip, mc)
+    return { ok: !!r.ok, reason: r.reason || '', ...(r.warnings?.length ? { warnings: r.warnings } : {}) }
   }
 
   function verifyLicense(token, machine) {
@@ -430,6 +475,15 @@ export async function start({ port = 8790, data, local = false, token, host, qui
           // 规范名 / 任一端的名字统一换成该端的名字（root ↔ jailbreak、screenShare ↔ mirror），保证同一策略三端行为一致
           const detections = translateDetections({ ...(o.global?.detections || {}), ...(o.builds?.[body.buildId]?.detections || {}), ...rc.fuseOverrides(body.buildId) }, body.platform)
           return signed(res, req, { policy: { detections, revoked: revoked().devices.includes(body.device), sigs: rc.sigsFor(body.platform) } })
+        }
+        if (path === '/api/v1/challenge') {
+          rc.onSeen(body, ipOf(req), 'challenge')
+          return signed(res, req, { challenge: makeChallenge(attestSecret(), body.device) })
+        }
+        if (path === '/api/v1/platform-attest') {
+          rc.onSeen(body, ipOf(req), 'platform-attest')
+          const r = await platformAttest(body, ipOf(req), mc)
+          return signed(res, req, r)
         }
         if (path === '/api/v1/attest') {
           rc.onSeen(body, ipOf(req), 'attest')

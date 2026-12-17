@@ -17,6 +17,7 @@ import { encryptDexStrings } from './strings.mjs'
 import { ABIS, buildAndroidNative, nativeAvailable } from './native.mjs'
 import { makePerm } from './vmp.mjs'
 import { extractAll } from './extract.mjs'
+import { EDITION, COMMERCIAL_MSG } from '../../core/edition.mjs'
 import { zipAdd, zipList, which as whichCmd } from '../../core/cli.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -307,7 +308,7 @@ export async function hardenApk(input, policy, opts = {}) {
     const nativeOk = P.native !== false && !unknownAbis.length && nativeAvailable()
     const j2cOn = !!P.java2c && P.java2c.enabled !== false && ((P.java2c.include || []).length > 0 || P.java2c.auto)
     const vmpOn = (!!P.vmp && P.vmp.enabled !== false && ((P.vmp.include || []).length > 0 || P.vmp.auto)) || j2cOn
-    if (vmpOn && !nativeOk) F.add('warn', 'vmp', '代码虚拟化需要原生核心（本机 clang / lld 且应用 ABI 受支持），本次未启用')
+    if (vmpOn && !nativeOk) F.add('warn', 'vmp', EDITION === 'oss' ? `代码虚拟化 / Java2C：${COMMERCIAL_MSG}` : '代码虚拟化需要原生核心（本机 clang / lld 且应用 ABI 受支持），本次未启用')
     const perm = makePerm()
     let vmOut = null
     const cffOn = !!P.cff && P.cff.enabled !== false
@@ -338,7 +339,7 @@ export async function hardenApk(input, policy, opts = {}) {
     if (P.native !== false) {
       const unknown = unknownAbis
       if (unknown.length) F.add('warn', 'native', `应用含原生核心不支持的 ABI（${unknown.join('、')}），原生核心不启用，密钥退回 Java 层派生`)
-      else if (!nativeAvailable()) F.add('warn', 'native', '本机没有 clang / lld，原生核心不启用，密钥退回 Java 层派生')
+      else if (!nativeAvailable()) F.add('warn', 'native', EDITION === 'oss' ? `原生防护核心（含代码虚拟化、Java2C、函数抽取、防内存 dump）：${COMMERCIAL_MSG}；本次业务 DEX 密钥在 Java 层派生` : '本机没有 clang / lld，原生核心不启用，密钥退回 Java 层派生')
       else {
         const abis = libAbis.length ? libAbis : ['arm64-v8a', 'armeabi-v7a', 'x86_64', 'x86']
         const libName = `lib${rand(4).toString('hex')}.so`
@@ -466,6 +467,8 @@ export async function hardenApk(input, policy, opts = {}) {
       ...(nat ? { nk: nat.nk, nlib: nat.libName.replace(/^lib|\.so$/g, ''), nmode: nat.mode, wipe: P.antiDump !== false, db: dbEnc && !bundledDb.length } : {}),
       intervalSeconds: policy.runtime.intervalSeconds,
       detections: P.detections,
+      // 平台官方设备证明（Play Integrity）：开启且配了风控服务器时启用（需应用自己集成 Play Integrity 库）
+      attest: !!policy.server.url && (policy.attest?.android ?? policy.attest?.enable) === true,
       hijack: P.hijack || null,
       messages: policy.runtime.messages,
       server: {

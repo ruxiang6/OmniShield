@@ -4,7 +4,7 @@
 import { existsSync, readFileSync } from 'fs'
 
 const ACTIONS = { ignore: 0, log: 1, report: 2, warn: 3, block: 4, exit: 5 }
-export const DETS = ['debugger', 'injection', 'root', 'emulator', 'resign', 'usbDebug', 'screenCapture', 'proxy', 'vpn', 'screenShare', 'accessibility', 'multiOpen', 'integrity', 'speed', 'cloudPhone']
+export const DETS = ['debugger', 'injection', 'root', 'emulator', 'resign', 'usbDebug', 'screenCapture', 'proxy', 'vpn', 'screenShare', 'accessibility', 'multiOpen', 'integrity', 'speed', 'cloudPhone', 'attest']
 
 export function harmonyGuard(policy, buildId, opts = {}) {
   const code = harmonyGuardCode(policy, buildId)
@@ -83,7 +83,9 @@ function harmonyGuardCode(policy, buildId) {
   const allowA11y = (H.detections?.accessibility?.allow || []).map(String)
   const hijack = H.hijack !== false
   const clip = H.clipboardClear === true
-  return `/* SLB-Shield 运行时防护（自动生成，build ${buildId}） */
+  // 平台官方设备证明（Device Security Kit，API 12+）：只有开启时才引入 safetyDetect，未开启的工程（含兼容 API 10 的）不受影响
+  const attest = !!url && (policy.attest?.harmony ?? policy.attest?.enable) === true
+  return `/* SLB-Shield 运行时防护（自动生成，build ${buildId}） */${attest ? "\nimport safetyDetect from '@hms.security.safetyDetect';\nimport { BusinessError } from '@ohos.base';" : ''}
 import fs from '@ohos.file.fs';
 import bundleManager from '@ohos.bundle.bundleManager';
 import deviceInfo from '@ohos.deviceInfo';
@@ -119,9 +121,20 @@ class SlbMeasure {
   fingerprint: string = '';
 }
 
+class SlbAttest {
+  challenge: string = '';
+  token: string = '';
+  app: string = '';
+  unavailable: string = '';
+}
+
 class SlbBody {
   buildId: string = '';
   nonce: string = '';
+  challenge: string = '';
+  token: string = '';
+  app: string = '';
+  unavailable: string = '';
   ts: number = 0;
   device: string = '';
   platform: string = 'harmony';
@@ -157,6 +170,10 @@ interface SlbPolicy {
 interface SlbData {
   nonce: string;
   policy?: SlbPolicy;
+  challenge?: string;
+  ok?: boolean;
+  reason?: string;
+  unavailable?: boolean;
 }
 
 export class SlbGuard {
@@ -230,7 +247,10 @@ export class SlbGuard {
       setTimeout((): void => {
         SlbGuard.pullPolicy();
         SlbGuard.flush();
-      }, 2500);
+      }, 2500);${attest ? `
+      setTimeout((): void => {
+        SlbGuard.attest();
+      }, 3500);` : ''}
     }
     setInterval((): void => {
       SlbGuard.check();
@@ -247,7 +267,10 @@ export class SlbGuard {
         SlbGuard.flush();
         if (SlbGuard.ticks % 40 === 0) {
           SlbGuard.pullPolicy();
-        }
+        }${attest ? `
+        if (SlbGuard.ticks % ${Math.max(1, Math.round(21600 / interval))} === 0) {
+          SlbGuard.attest(); // 每 6 小时复证一次
+        }` : ''}
       }
     }, ${interval * 1000});
   }
@@ -539,8 +562,14 @@ export class SlbGuard {
   }
 
   /** 调用服务端：响应须带 ECDSA P-256 签名且回显本次随机数，验签通过才采信 */
-  private static async call(api: string, events: SlbEvent[]): Promise<SlbData | undefined> {
+  private static async call(api: string, events: SlbEvent[], extra?: SlbAttest): Promise<SlbData | undefined> {
     const b: SlbBody = new SlbBody();
+    if (extra !== undefined) {
+      b.challenge = extra.challenge;
+      b.token = extra.token;
+      b.app = extra.app;
+      b.unavailable = extra.unavailable;
+    }
     b.buildId = SlbGuard.buildId;
     b.nonce = util.generateRandomUUID(true).replace(/-/g, '');
     b.ts = Date.now();
@@ -626,7 +655,54 @@ export class SlbGuard {
     });
   }
 
-  static pullPolicy(): void {
+${attest ? `  /**
+   * 平台官方设备证明（Device Security Kit 系统完整性检测）：服务端下发一次性挑战 → checkSysIntegrity 拿到华为签名的 JWS →
+   * 服务端按华为 CBG 根证书校验证书链、叶域名、签名、挑战、包名与签名证书、basicIntegrity。失败由服务端计 D23 风险；
+   * 处置为「提示 / 阻断 / 退出」时本地同时执行。设备不支持或调用失败如实上报为「不可用」（不计风险，业务可按需对待）。
+   */
+  private static attesting: boolean = false;
+
+  static attest(): void {
+    if (SlbGuard.attesting || SlbGuard.ecPub.length === 0) {
+      return;
+    }
+    SlbGuard.attesting = true;
+    SlbGuard.attestRun().then((): void => {
+      SlbGuard.attesting = false;
+    }).catch((): void => {
+      SlbGuard.attesting = false;
+    });
+  }
+
+  private static async attestRun(): Promise<void> {
+    const d: SlbData | undefined = await SlbGuard.call('/api/v1/challenge', []);
+    if (d === undefined || d.challenge === undefined) {
+      return;
+    }
+    const x: SlbAttest = new SlbAttest();
+    x.challenge = d.challenge;
+    try {
+      x.app = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT).name;
+    } catch (e) {
+    }
+    if (!canIUse('SystemCapability.Security.SafetyDetect')) {
+      x.unavailable = 'syscap';
+    } else {
+      try {
+        const r: safetyDetect.SysIntegrityResponse = await safetyDetect.checkSysIntegrity({ nonce: d.challenge });
+        x.token = r.result;
+      } catch (e) {
+        x.unavailable = 'error:' + ((e as BusinessError).code ?? '').toString();
+      }
+    }
+    const v: SlbData | undefined = await SlbGuard.call('/api/v1/platform-attest', [], x);
+    SlbGuard.log('attest ' + (x.unavailable.length > 0 ? 'unavailable ' + x.unavailable : JSON.stringify(v)));
+    if (v !== undefined && v.ok === false && v.unavailable !== true && SlbGuard.act(15) >= 3) {
+      SlbGuard.hit(15, 'attest:' + (v.reason ?? ''));
+    }
+  }
+
+` : ''}  static pullPolicy(): void {
     if (SlbGuard.ecPub.length === 0) {
       return;
     }

@@ -4,7 +4,7 @@ import { randomBytes } from 'crypto'
 import { existsSync, readFileSync } from 'fs'
 
 const ACTIONS = { ignore: 0, log: 1, report: 2, warn: 3, block: 4, exit: 5 }
-const DETS = ['debugger', 'injection', 'jailbreak', 'fridaPort', 'resign', 'screenCapture', 'hook', 'swizzle', 'proxy', 'screenshot', 'mirror', 'mockLocation', 'integrity']
+const DETS = ['debugger', 'injection', 'jailbreak', 'fridaPort', 'resign', 'screenCapture', 'hook', 'swizzle', 'proxy', 'screenshot', 'mirror', 'mockLocation', 'integrity', 'attest']
 // 常见的 iOS 虚拟定位插件（越狱 / 重签注入）
 const LOC_LIBS = ['locsim', 'locationfaker', 'fakelocation', 'relocate', 'ispoofer', 'gpsspoof', 'fakegps', 'locationchanger', 'anywhere']
 const INJECT_LIBS = ['frida', 'fridagadget', 'gum-js', 'cycript', 'mobilesubstrate', 'substrate', 'substitute', 'libhooker', 'tweakinject', 'ellekit', 'sslkillswitch', 'flexloader', 'revealserver', 'libsparkappl', 'rocketbootstrap', 'shadow.dylib']
@@ -35,6 +35,8 @@ export function objcGuard(policy, buildId, extra = {}) {
     return { k, p12: p12 ? arr(p12) : '0', p12n: p12 ? p12.length : 0, pw: arr(Buffer.from(p12 ? c.pass || '' : '')), pwn: p12 ? Buffer.byteLength(c.pass || '') : 0, ca: arr(caDer), can: caDer.length }
   })()
   const srv = policy.server?.url && ecB.length >= 65 ? { url: policy.server.url.replace(/\/$/, ''), ecRaw: [...ecB.subarray(ecB.length - 65)].map((x) => '0x' + x.toString(16)).join(','), buildId } : {}
+  // 平台官方设备证明（Apple App Attest）：开启且配了风控服务器时生成
+  const attest = !!srv.url && (policy.attest?.ios ?? policy.attest?.enable) === true
   return `
 
 /* ── SLB-Shield 运行时防护（自动生成，build ${buildId}） ── */
@@ -252,7 +254,46 @@ static void __slbg_pull_${id}(void) {
   }
   if ([p[@"revoked"] boolValue]) { __slbg_enqueue_${id}(12, @"revoked", 4); __slbg_flush_${id}(YES); __slbg_alert_${id}(12, YES); }
 }
-` : `static void __slbg_enqueue_${id}(int det, NSString *detail, int act) {}
+${attest ? `/* 平台官方设备证明（Apple App Attest）：服务端一次性挑战 → DCAppAttestService 生成密钥并证明（clientDataHash = SHA256(挑战)）→
+   服务端按 Apple App Attestation 根证书校验证书链、nonce、keyId、App ID、计数器与环境。每次安装证明一次（成功后不再重复生成密钥，
+   符合 Apple 建议）；失败由服务端计 D23 风险，处置为提示 / 阻断 / 退出时本地同时执行；设备不支持（模拟器、iOS 14 以下）如实上报「不可用」。
+   DeviceCheck 用 dlopen 按需加载（客户工程不用加链接设置）；「已证明」标记写文件（不用 UserDefaults，免隐私清单申报） */
+static void __slbg_hit_${id}(int det, NSString *detail);
+static NSString *__slbg_aapath_${id}(void) { return [NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject stringByAppendingPathComponent:@".slbaa"]; }
+static void __slbg_attest_${id}(void) {
+  if ([[NSFileManager defaultManager] fileExistsAtPath:__slbg_aapath_${id}()]) return;
+  NSString *bid = NSBundle.mainBundle.bundleIdentifier ?: @"";
+  NSDictionary *c = __slbg_call_${id}(@"/api/v1/challenge", @{}, 8);
+  NSString *ch = [c[@"challenge"] isKindOfClass:NSString.class] ? c[@"challenge"] : nil;
+  if (!ch) return;
+  dlopen("/System/Library/Frameworks/DeviceCheck.framework/DeviceCheck", RTLD_LAZY);
+  Class S = NSClassFromString(@"DCAppAttestService");
+  id svc = S ? ((id (*)(id, SEL))objc_msgSend)(S, NSSelectorFromString(@"sharedService")) : nil;
+  BOOL sup = svc && ((BOOL (*)(id, SEL))objc_msgSend)(svc, NSSelectorFromString(@"isSupported"));
+  NSString *why = !S ? @"no-devicecheck" : !sup ? @"unsupported" : nil;
+  __block NSString *kid = nil;
+  __block NSData *att = nil;
+  __block NSError *err = nil;
+  if (!why) {
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    ((void (*)(id, SEL, id))objc_msgSend)(svc, NSSelectorFromString(@"generateKeyWithCompletionHandler:"), ^(NSString *k, NSError *e) { kid = k; err = e; dispatch_semaphore_signal(sem); });
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_SEC)));
+    if (kid) {
+      NSData *raw = [ch dataUsingEncoding:NSUTF8StringEncoding];
+      uint8_t h[CC_SHA256_DIGEST_LENGTH];
+      CC_SHA256(raw.bytes, (CC_LONG)raw.length, h);
+      dispatch_semaphore_t s2 = dispatch_semaphore_create(0);
+      ((void (*)(id, SEL, id, id, id))objc_msgSend)(svc, NSSelectorFromString(@"attestKey:clientDataHash:completionHandler:"), kid, [NSData dataWithBytes:h length:sizeof(h)], ^(NSData *a, NSError *e) { att = a; err = e; dispatch_semaphore_signal(s2); });
+      dispatch_semaphore_wait(s2, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30 * NSEC_PER_SEC)));
+    }
+    if (!att) why = [NSString stringWithFormat:@"error:%ld", (long)(err ? err.code : -1)];
+  }
+  NSDictionary *v = why ? __slbg_call_${id}(@"/api/v1/platform-attest", @{@"app" : bid, @"unavailable" : why}, 8)
+                        : __slbg_call_${id}(@"/api/v1/platform-attest", @{@"app" : bid, @"challenge" : ch, @"keyId" : kid, @"attestation" : [att base64EncodedStringWithOptions:0]}, 15);
+  if (!why && [v[@"ok"] boolValue]) [@"1" writeToFile:__slbg_aapath_${id}() atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  else if (!why && v && ![v[@"ok"] boolValue] && __slbg_acts_${id}[13] >= 3) __slbg_hit_${id}(13, [@"attest:" stringByAppendingString:v[@"reason"] ?: @""]);
+}
+` : ''}` : `static void __slbg_enqueue_${id}(int det, NSString *detail, int act) {}
 static void __slbg_flush_${id}(BOOL sync) {}
 `}static void __slbg_hit_${id}(int det, NSString *detail) {
   int act = __slbg_acts_${id}[det];
@@ -522,7 +563,7 @@ __attribute__((constructor)) static void __slbg_boot_${id}(void) {
   __slbg_fired_${id} = [NSMutableSet set];
 ${srv.url ? `  __slbg_queue_${id} = [NSMutableArray array];
   @try { __slbg_applysigs_${id}([NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:__slbg_sigpath_${id}()] ?: [NSData data] options:0 error:nil]); } @catch (id e) {}
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ @autoreleasepool { __slbg_pull_${id}(); __slbg_flush_${id}(NO); } });` : ''}
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ @autoreleasepool { __slbg_pull_${id}(); __slbg_flush_${id}(NO);${attest ? ` __slbg_attest_${id}();` : ''} } });` : ''}
   if (__slbg_acts_${id}[0] >= 4) {
     typedef int (*ptrace_t)(int, pid_t, caddr_t, int);
     ptrace_t pt = (ptrace_t)dlsym(RTLD_DEFAULT, [@"ptrace" UTF8String]);

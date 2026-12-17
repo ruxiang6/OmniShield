@@ -94,7 +94,8 @@ try {
       copyFileSync(obj, objs[0])
       for (const o of objs.slice(1)) copyFileSync(empty, o)
       if (process.env.OMNI_OBF_STATS) appendFileSync(process.env.OMNI_OBF_STATS, JSON.stringify({ module: args[args.indexOf('-module-name') + 1] || '', files: srcs.length, ...r.stats }) + '\n')
-      process.stderr.write(`omni-swiftc: 已混淆 Swift 模块（${srcs.length} 个文件，${r.stats.funcs} 个函数：指令替换 ${r.stats.sub}、块分裂 ${r.stats.split}、虚假控制流 ${r.stats.bcf}、间接跳转 ${r.stats.ind}、字符串加密 ${r.stats.str}）\n`)
+      if (r.note) process.stderr.write(`omni-swiftc: ${r.note}\n`)
+      else process.stderr.write(`omni-swiftc: 已混淆 Swift 模块（${srcs.length} 个文件，${r.stats.funcs} 个函数：指令替换 ${r.stats.sub}、块分裂 ${r.stats.split}、虚假控制流 ${r.stats.bcf}、间接跳转 ${r.stats.ind}、字符串加密 ${r.stats.str}）\n`)
     }
     process.exit(st)
   }

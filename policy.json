@@ -292,6 +292,8 @@
   "signing": {
     "privateKeyFile": "keys/sign-private.pem"
   },
+  "_attest": "平台官方设备证明（默认关闭，需配风控服务器 server.url）：鸿蒙 Device Security Kit 系统完整性检测（API 12+）、Apple App Attest（iOS 14+ 真机）、Google Play Integrity（应用需自己集成 Play Integrity 库、设备有 Google Play 服务）。客户端向服务端要一次性挑战 → 取平台签名的证明 → 服务端按官方根证书 / Play 密钥校验；失败计设备风险 D23，处置按各端 detections.attest（默认 report；warn / block / exit 时本地同时执行）；设备不支持如实记为「不可用」。各端可单独开关：{ \"enable\": true } 或 { \"harmony\": true, \"ios\": false, \"android\": false }。服务端校验参数在服务端 config.json 的 attest.apps[\"包名\"]",
+  "attest": { "enable": false },
   "android": {
     "_说明": "安卓 APK 加固策略。检测项与桌面端同名；root / emulator / multiOpen / proxy 在正常用户里也常见，默认只上报（银行项目通常要求阻断，可在项目策略里改成 block）",
     "disableBackup": true,
