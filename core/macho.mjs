@@ -1,4 +1,5 @@
 // 公共：Mach-O 工具（iOS 安装包模式与桌面 macOS 共用）——切片解析、代码段哈希、完整性清单、在头部空隙插入 LC_LOAD_DYLIB
+import { execFileSync } from 'child_process'
 import { closeSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'fs'
 import { join } from 'path'
 import { createHash } from 'crypto'
@@ -189,7 +190,139 @@ export function segments(buf, sl) {
   return out
 }
 
-/** __TEXT,__text 里的函数：符号表（LC_SYMTAB）中的已定义符号，大小按相邻符号地址推算。返回 Map(名字 → { vaddr, size, off }) */
+/** LC_FUNCTION_STARTS：全部函数起点（去掉符号的发布包也有），返回升序的虚拟地址 */
+export function functionStarts(buf, sl) {
+  let c = sl.off + 32
+  let fs = null
+  for (let i = 0; i < sl.ncmds; i++) {
+    if (buf.readUInt32LE(c) === 0x26) fs = { off: buf.readUInt32LE(c + 8), size: buf.readUInt32LE(c + 12) }
+    c += buf.readUInt32LE(c + 4)
+  }
+  const tseg = segments(buf, sl).find((x) => x.seg === '__TEXT')
+  if (!fs || !tseg) return []
+  const out = []
+  let addr = tseg.vmaddr
+  let p = sl.off + fs.off
+  const end = p + fs.size
+  while (p < end) {
+    let v = 0
+    let sh = 0
+    let b
+    do {
+      b = buf[p++]
+      v += (b & 0x7f) * 2 ** sh
+      sh += 7
+    } while (b & 0x80 && p < end)
+    if (!v) break
+    addr += v
+    out.push(addr)
+  }
+  return out
+}
+
+/**
+ * ObjC 方法：__objc_classlist / __objc_catlist 里各类（含元类）、分类的方法表 → Map(实现地址 → "-[类 方法]" / "+[类 方法]")。
+ * 指针兼容 chained fixups（iOS 15+ 部署目标）：低 36 位为目标（偏移格式时加映像基址），高 8 位在 36..43 位
+ */
+export function objcMethods(buf, sl) {
+  const segs = segments(buf, sl)
+  const base = segs.find((x) => x.seg === '__TEXT')?.vmaddr || 0
+  const res = new Map()
+  const off = (va) => {
+    for (const g of segs) if (va >= g.vmaddr && va < g.vmaddr + g.vmsize && g.seg !== '__PAGEZERO') return sl.off + g.fileoff + (va - g.vmaddr)
+    return -1
+  }
+  const ptr = (fo) => {
+    if (fo < 0 || fo + 8 > buf.length) return 0
+    const v = buf.readBigUInt64LE(fo)
+    if (v >> 63n) return 0 // 绑定（外部符号）
+    let t = Number(v & 0xfffffffffn) + Number((v >> 36n) & 0xffn) * 2 ** 56
+    if (t && t < base) t += base
+    return t
+  }
+  const cstr = (va) => {
+    const o = off(va)
+    if (o < 0) return ''
+    const e = buf.indexOf(0, o)
+    return e < 0 || e - o > 512 ? '' : buf.toString('utf8', o, e)
+  }
+  const methods = (listVa, cls, plus) => {
+    // 64 位地址不能用 JS 位运算（会截成 32 位）：用取余对齐
+    const lva = listVa - (listVa % 4)
+    const lo = off(lva)
+    if (!listVa || lo < 0) return
+    const flags = buf.readUInt32LE(lo)
+    const count = buf.readUInt32LE(lo + 4)
+    const rel = (flags & 0x80000000) !== 0
+    const es = flags & 0xfffc
+    if (count > 10000) return
+    for (let i = 0; i < count; i++) {
+      const e = lo + 8 + i * (rel ? 12 : es || 24)
+      let sel = ''
+      let imp = 0
+      if (rel) {
+        const eVa = lva + 8 + i * 12
+        const nameRef = eVa + buf.readInt32LE(e)
+        sel = cstr(ptr(off(nameRef)))
+        imp = eVa + 8 + buf.readInt32LE(e + 8)
+      } else {
+        sel = cstr(ptr(e))
+        imp = ptr(e + 16)
+      }
+      if (sel && imp) res.set(imp, `${plus ? '+' : '-'}[${cls} ${sel}]`)
+    }
+  }
+  const ro = (clsVa) => {
+    const co = off(clsVa)
+    if (co < 0) return null
+    const dv = ptr(co + 32)
+    const roVa = dv - (dv % 8)
+    const r = off(roVa)
+    if (r < 0) return null
+    return { name: cstr(ptr(r + 24)), methods: ptr(r + 32), isa: ptr(co) }
+  }
+  const sect = (name) => segs.flatMap((g) => g.sects.filter((x) => x.name === name))
+  for (const sc of sect('__objc_classlist'))
+    for (let i = 0; i < sc.size; i += 8) {
+      const clsVa = ptr(sl.off + sc.offset + i)
+      const c = ro(clsVa)
+      if (!c || !c.name) continue
+      methods(c.methods, c.name, false)
+      const m = c.isa ? ro(c.isa) : null
+      if (m) methods(m.methods, c.name, true)
+    }
+  for (const sc of sect('__objc_catlist'))
+    for (let i = 0; i < sc.size; i += 8) {
+      const o = off(ptr(sl.off + sc.offset + i))
+      if (o < 0) continue
+      const cat = cstr(ptr(o))
+      const cls = ptr(o + 8)
+      const cn = (cls && ro(cls)?.name) || cat
+      methods(ptr(o + 16), `${cn}(${cat})`, false)
+      methods(ptr(o + 24), `${cn}(${cat})`, true)
+    }
+  return res
+}
+
+/** Swift 符号还原成可读名字（xcrun swift-demangle --simplified，没有时返回空表） */
+export function demangleSwift(names) {
+  const sw = names.filter((n) => /^\$s|^\$S|^_T0/.test(n))
+  const out = new Map()
+  if (!sw.length) return out
+  try {
+    const r = execFileSync('xcrun', ['swift-demangle', '--simplified'], { input: sw.join('\n'), encoding: 'utf8', maxBuffer: 64 << 20 })
+    r.split('\n').forEach((l, i) => {
+      if (sw[i] && l && l !== sw[i]) out.set(sw[i], l)
+    })
+  } catch {}
+  return out
+}
+
+/**
+ * __TEXT,__text 里的函数 → Map(名字 → { vaddr, size, off, alias? })。
+ *   名字：符号表（LC_SYMTAB）里的已定义符号；去掉符号的发布包用 ObjC 元数据里的「-[类 方法]」补上；
+ *   边界：LC_FUNCTION_STARTS（有就用，比按相邻符号推算准确）；alias：Swift 符号的可读名字（匹配时一起比）
+ */
 export function machoFunctions(buf, sl) {
   const segs = segments(buf, sl)
   const tseg = segs.find((s) => s.seg === '__TEXT')
@@ -202,24 +335,46 @@ export function machoFunctions(buf, sl) {
     if (buf.readUInt32LE(c) === 0x2) st = { symoff: buf.readUInt32LE(c + 8), nsyms: buf.readUInt32LE(c + 12), stroff: buf.readUInt32LE(c + 16) }
     c += buf.readUInt32LE(c + 4)
   }
-  if (!st) return res
   const syms = []
-  for (let i = 0; i < st.nsyms; i++) {
-    const o = sl.off + st.symoff + i * 16
-    const type = buf[o + 4]
-    if (type & 0xe0 || (type & 0x0e) !== 0x0e) continue
-    const v = Number(buf.readBigUInt64LE(o + 8))
-    if (v < text.addr || v >= text.addr + text.size) continue
-    const so = sl.off + st.stroff + buf.readUInt32LE(o)
-    syms.push({ name: buf.toString('latin1', so, buf.indexOf(0, so)).replace(/^_/, ''), v })
-  }
-  const addrs = [...new Set(syms.map((s) => s.v)), text.addr + text.size].sort((a, b) => a - b)
+  if (st)
+    for (let i = 0; i < st.nsyms; i++) {
+      const o = sl.off + st.symoff + i * 16
+      const type = buf[o + 4]
+      if (type & 0xe0 || (type & 0x0e) !== 0x0e) continue
+      const v = Number(buf.readBigUInt64LE(o + 8))
+      if (v < text.addr || v >= text.addr + text.size) continue
+      const so = sl.off + st.stroff + buf.readUInt32LE(o)
+      syms.push({ name: buf.toString('latin1', so, buf.indexOf(0, so)).replace(/^_/, ''), v })
+    }
+  const named = new Set(syms.map((s) => s.v))
+  // 去掉符号的发布包：ObjC 方法名补上
+  for (const [v, name] of objcMethods(buf, sl)) if (!named.has(v) && v >= text.addr && v < text.addr + text.size) syms.push({ name, v }), named.add(v)
+  const starts = functionStarts(buf, sl).filter((a) => a >= text.addr && a < text.addr + text.size)
+  const addrs = [...new Set([...syms.map((s) => s.v), ...starts, text.addr + text.size])].sort((a, b) => a - b)
+  const idx = new Map(addrs.map((a, i) => [a, i]))
+  const dem = demangleSwift(syms.map((s) => s.name))
   for (const s of syms) {
     if (res.has(s.name)) continue
-    const next = addrs[addrs.indexOf(s.v) + 1]
-    res.set(s.name, { vaddr: s.v, size: next - s.v, off: sl.off + text.offset + (s.v - text.addr) })
+    const next = addrs[idx.get(s.v) + 1]
+    res.set(s.name, { vaddr: s.v, size: next - s.v, off: sl.off + text.offset + (s.v - text.addr), ...(dem.has(s.name) ? { alias: dem.get(s.name) } : {}) })
   }
   return res
+}
+
+/** 自动挑选疑似关键业务函数（ios.vmp.auto）：名字（含 Swift 可读名）带签名 / 加解密 / 令牌 / 口令 / 认证 / 支付等特征，
+ *  排除编译器生成的辅助函数与常见密码库（它们在热点路径上，虚拟化会明显变慢），限大小与数量 */
+const KEY_RE = /(?<![a-z])(sign(?!al)|signature|encrypt|decrypt|cipher|crypt|token|passw|pwd|secret|privatekey|auth|verify|login|pay(?!load)|license|cert(?!ain)|hmac|digest|checksum|otp|pincode)/i
+const SKIP_RE = /(^|[^a-z])(outlined|thunk|merged|\.cold|metadata accessor|value witness|protocol witness|block_invoke|__swift|objc_|swift_|EVP_|RSA_|AES_|SHA\d|ssl|BN_|EC_|mbedtls|CC_|crypto_|curve25519|ed25519|deinit|init\(|\.cxx_destruct|reabstraction|partial apply|closure #\d+ in)/i
+export function keyFunctionCandidates(funcs, { max = 30, minSize = 32, maxSize = 4096 } = {}) {
+  const out = []
+  for (const [name, f] of funcs) {
+    const label = f.alias || name
+    if (f.size < minSize || f.size > maxSize) continue
+    if (!KEY_RE.test(label) || SKIP_RE.test(label) || SKIP_RE.test(name)) continue
+    out.push({ name, label, size: f.size })
+    if (out.length >= max) break
+  }
+  return out
 }
 
 /** __DATA 段末尾（最后一节之后、段边界之前）找一个 8 字节对齐的空闲槽位（运行时可写），没有返回 0 */

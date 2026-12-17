@@ -37,7 +37,7 @@ const HERE = dirname(fileURLToPath(import.meta.url))
 const STRICT = {
   runtime: { detections: { vm: { action: 'block' }, proxy: { action: 'block' }, remoteControl: { action: 'warn' }, analysisTools: { action: 'block' } } },
   android: { vmp: { auto: true, maxMethods: 200 }, detections: { remoteControl: { action: 'warn' }, memoryTool: { action: 'warn' }, root: { action: 'block' }, emulator: { action: 'block' }, multiOpen: { action: 'block' }, proxy: { action: 'block' }, fridaPort: { action: 'block' }, screenCapture: { action: 'ignore', protectWindows: true }, mockLocation: { action: 'block' }, accessibility: { action: 'warn' }, screenShare: { action: 'block' }, usbDebug: { action: 'report' } } },
-  ios: { detections: { jailbreak: { action: 'block' }, fridaPort: { action: 'block' }, screenCapture: { action: 'report' }, mockLocation: { action: 'block' } } },
+  ios: { vmp: { auto: true }, detections: { jailbreak: { action: 'block' }, fridaPort: { action: 'block' }, screenCapture: { action: 'report' }, mockLocation: { action: 'block' } } },
   harmony: { detections: { root: { action: 'block' }, emulator: { action: 'block' }, usbDebug: { action: 'report' }, screenCapture: { action: 'report', protectWindows: true }, proxy: { action: 'block' }, screenShare: { action: 'block' }, accessibility: { action: 'warn' }, multiOpen: { action: 'block' } } }
 }
 const SHIELD = join(HERE, '..')

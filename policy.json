@@ -293,7 +293,9 @@
     "privateKeyFile": "keys/sign-private.pem"
   },
   "_attest": "平台官方设备证明（默认关闭，需配风控服务器 server.url）：鸿蒙 Device Security Kit 系统完整性检测（API 12+）、Apple App Attest（iOS 14+ 真机）、Google Play Integrity（应用需自己集成 Play Integrity 库、设备有 Google Play 服务）。客户端向服务端要一次性挑战 → 取平台签名的证明 → 服务端按官方根证书 / Play 密钥校验；失败计设备风险 D23，处置按各端 detections.attest（默认 report；warn / block / exit 时本地同时执行）；设备不支持如实记为「不可用」。各端可单独开关：{ \"enable\": true } 或 { \"harmony\": true, \"ios\": false, \"android\": false }。服务端校验参数在服务端 config.json 的 attest.apps[\"包名\"]",
-  "attest": { "enable": false },
+  "attest": {
+    "enable": false
+  },
   "android": {
     "_说明": "安卓 APK 加固策略。检测项与桌面端同名；root / emulator / multiOpen / proxy 在正常用户里也常见，默认只上报（银行项目通常要求阻断，可在项目策略里改成 block）",
     "disableBackup": true,
@@ -511,18 +513,27 @@
     "_screenProtect": "防截屏 / 录屏（BK-058）：true = 窗口内容放进系统安全输入框的容器，系统截屏、录屏、AirPlay 投屏时为黑（屏幕上照常显示与操作）；默认 false（开启后用户自己也截不了图，按业务需要开）",
     "screenProtect": false,
     "backgroundBlur": true,
-    "_vmp": "代码虚拟化（BK-050，IPA / .app 安装包模式，arm64）：include 写函数名通配（按符号表选，需未 strip 符号的包），选中函数翻译成随机编码的虚拟指令，解释器编进注入的防护库；含向量运算的函数自动跳过",
+    "_vmp": "代码虚拟化（BK-050，IPA / .app 安装包模式，arm64）：include 写函数名通配（按符号表选，需未 strip 符号的包），选中函数翻译成随机编码的虚拟指令，解释器编进注入的防护库；含向量运算的函数自动跳过。include 可写符号名、Swift 可读名（如 *Vault.verifyPin*）、ObjC 方法名（-[类 方法]、+[类 方法]；去掉符号的发布包也能选，分类方法名可能不带分类名，用 -[类* 方法] 通配）；auto = true 时按名字特征（签名 / 加解密 / 令牌 / 口令 / 认证 / 支付等）自动挑选疑似关键函数（最多 autoMax 个，排除编译器辅助函数与密码库），虚拟化后函数会变慢，热点循环里的函数不要选",
     "vmp": {
       "include": [],
-      "maxFunctions": 500
-    }
+      "maxFunctions": 500,
+      "auto": false,
+      "autoMax": 30
+    },
+    "_stripSymbols": "安装包模式去掉主程序的本地符号（逆向工具里看不到函数名；在代码虚拟化之后做）",
+    "stripSymbols": true
   },
   "harmony": {
     "_说明": "鸿蒙 ArkTS 源码加固策略（源到源，遵守华为规则：不加壳、不改 .abc）。arkGuard 叠加官方名称混淆；fingerprint 填正式签名证书指纹后启用重签名检测（H04）",
     "_packageAbc": "安装包模式 .abc 字节码混淆（无源码时用；默认关闭，有华为应用市场审核风险）：用 SDK 自带的华为官方 panda_guard 处理 HAP / HSP 里的 modules.abc（名称混淆 + 删日志），保留名单从字节码推导；改完须用客户证书重签名。效果弱于源码模式加固",
-    "packageAbc": { "enable": false },
+    "packageAbc": {
+      "enable": false
+    },
     "_soVmp": "SO 虚拟化（安装包模式，arm64，默认关闭，有审核风险）：include 写「库名#函数名通配」或「函数名通配」；发布包里的 .so 去掉了内部符号，只能选导出函数。只做虚拟化、不加密代码段、不申请可执行内存；改完须用客户证书重签名",
-    "soVmp": { "include": [], "maxFunctions": 200 },
+    "soVmp": {
+      "include": [],
+      "maxFunctions": 200
+    },
     "strings": true,
     "cff": true,
     "opaque": true,

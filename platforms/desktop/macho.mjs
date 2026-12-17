@@ -129,6 +129,11 @@ export async function hardenMacho(input, policy, opts = {}) {
     // 2. 防护库：完整性清单 → 生成防护代码 → 字符串加密 + 平坦化 → 按切片编译
     const integ = MP.ios.detections.integrity?.action !== 'ignore' && !isDylib ? integrityManifest(isApp ? root : root, isApp ? `Contents/MacOS/${basename(exe)}` : basename(exe), bin, sls) : null
     if (integ) integ.skip.push(isApp ? `Contents/Frameworks/${libName}` : libName)
+    // 单独的可执行文件（不在 .app 里）：所在目录不是它的「包」（如 /usr/local/bin 里还有别的程序），只校验代码段，不扫描目录里的文件
+    if (integ && !isApp) {
+      integ.files = {}
+      integ.bare = true
+    }
     const src = transformFile(objcGuard(MP, buildId, { integrity: integ, syncIntegrity: true }), 'objc', { strings: new Set(), noCff: new Set(), noAll: new Set() }, {})
     const srcFile = join(work, 'guard.m')
     writeFileSync(srcFile, src.code)

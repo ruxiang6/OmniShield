@@ -13,7 +13,7 @@ import { saveBuild, newBuildId } from '../../core/build-record.mjs'
 import { objcGuard } from './guard.mjs'
 import { transformFile } from '../../core/c-obfuscate/transform.mjs'
 
-import { slices, textHash, isMachO, integrityManifest, addLoadDylib, machoFunctions } from '../../core/macho.mjs'
+import { slices, textHash, isMachO, integrityManifest, addLoadDylib, machoFunctions, keyFunctionCandidates } from '../../core/macho.mjs'
 import { virtualizeMacho, globPattern } from '../../core/machovm.mjs'
 
 const plist = (f) => JSON.parse(execFileSync('plutil', ['-convert', 'json', '-o', '-', f], { encoding: 'utf8' }))
@@ -41,8 +41,8 @@ export async function hardenIosPackage(input, policy, opts = {}) {
     }
     const info = plist(join(app, 'Info.plist'))
     const exe = join(app, info.CFBundleExecutable)
-    const bin = readFileSync(exe)
-    const sls = slices(bin)
+    let bin = readFileSync(exe)
+    let sls = slices(bin)
     if (sls.some((s) => s.encrypted)) throw new Error('这是 App Store 加密过的 IPA（FairPlay），无法加固：请提供开发 / 企业 / Ad Hoc 导出的未加密包')
     log.ok(`${info.CFBundleIdentifier}  ${info.CFBundleShortVersionString || ''}  切片：${sls.map((s) => `${s.arch}/${s.platform}`).join('、')}`)
 
@@ -57,11 +57,17 @@ export async function hardenIosPackage(input, policy, opts = {}) {
       }
     }
 
-    // 0. 代码虚拟化（BK-050，ios.vmp.include = 函数名通配）：arm64 切片里选中函数翻译成虚拟指令，解释器编进防护库
+    // 0. 业务代码保护（BK-042 / BK-050）：
+    //   代码虚拟化：ios.vmp.include = 函数名通配（符号名、Swift 可读名、去掉符号的包里的「-[类 方法]」都能匹配）；
+    //   ios.vmp.auto = true 时按名字特征自动挑选疑似关键函数（签名 / 加解密 / 令牌 / 口令 / 认证 / 支付等，排除编译器辅助函数与密码库）；
+    //   arm64 切片里选中函数翻译成虚拟指令，解释器编进防护库
     let vmC = null
+    const arm = sls.find((x) => x.arch === 'arm64')
+    const funcs = arm ? machoFunctions(bin, arm) : new Map()
     const vpats = (policy.ios?.vmp?.include || []).map(globPattern)
+    const autoPick = policy.ios?.vmp?.auto ? keyFunctionCandidates(funcs, { max: policy.ios.vmp.autoMax || 30 }) : []
+    for (const c of autoPick) vpats.push(new RegExp(`^${c.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`))
     if (vpats.length) {
-      const arm = sls.find((x) => x.arch === 'arm64')
       if (!arm) findings.push({ level: 'warn', id: 'vmp', msg: '代码虚拟化只支持 arm64 切片' })
       else {
         const r = virtualizeMacho(bin, arm, vpats, policy.ios?.vmp?.maxFunctions)
@@ -69,9 +75,26 @@ export async function hardenIosPackage(input, policy, opts = {}) {
         else {
           vmC = r.c
           writeFileSync(exe, bin)
-          findings.push({ level: 'ok', id: 'vmp', msg: `代码虚拟化：${r.funcs.length} 个函数（${r.insns} 条 arm64 指令）转成随机编码的虚拟指令，原机器码抹掉，解释器编进防护库` })
+          const label = (n) => funcs.get(n)?.alias || n
+          findings.push({ level: 'ok', id: 'vmp', msg: `代码虚拟化：${r.funcs.length} 个函数（${r.insns} 条 arm64 指令）转成随机编码的虚拟指令，原机器码抹掉，解释器编进防护库${autoPick.length ? `（自动挑选 ${autoPick.length} 个疑似关键函数）` : ''}：${r.funcs.slice(0, 12).map(label).join('、')}${r.funcs.length > 12 ? ' 等' : ''}` })
         }
         for (const x of (r.skipped || []).slice(0, 8)) findings.push({ level: 'warn', id: 'vmp', msg: `未虚拟化 ${x}` })
+      }
+    } else if (arm) {
+      // 没配置：列出疑似关键函数，提示开启
+      const cand = keyFunctionCandidates(funcs, { max: 12 })
+      if (cand.length) findings.push({ level: 'warn', id: 'vmp', msg: `发现 ${cand.length} 个疑似关键函数未做代码虚拟化（${cand.map((c) => c.label).join('、')}）：在策略 ios.vmp.include 里列出，或设 ios.vmp.auto = true 自动挑选（虚拟化后这些函数会变慢，热点循环里的函数不要选）` })
+    }
+    // 0.5 去掉本地符号（ios.stripSymbols，默认开）：逆向工具里看不到函数名；在虚拟化之后做（挑选函数要用符号）
+    if (policy.ios?.stripSymbols !== false) {
+      const count = () => (execFileSync('nm', ['-U', exe], { encoding: 'utf8', maxBuffer: 64 << 20 }).match(/ [tT] /g) || []).length
+      const before = count()
+      if (before) {
+        execFileSync('xcrun', ['strip', '-x', '-S', exe], { stdio: 'pipe' })
+        bin = readFileSync(exe)
+        sls = slices(bin)
+        const after = count()
+        findings.push({ level: 'ok', id: 'strip', msg: `去掉本地符号：函数符号 ${before} → ${after}（只保留动态链接需要的导出符号）` })
       }
     }
 

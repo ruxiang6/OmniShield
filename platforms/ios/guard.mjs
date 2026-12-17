@@ -414,7 +414,8 @@ static void __slbg_integrity_${id}(void) {
     if (text && size && want && ![__slbg_hex_${id}(text, size) isEqualToString:want]) { __slbg_hit_${id}(12, @"text"); return; }
     break;
   }
-  /* 2. 资源文件：逐个比对，并检查有没有多出来的文件 */
+  /* 2. 资源文件：逐个比对，并检查有没有多出来的文件（单独的命令行程序只校验代码段：所在目录不是它的包） */
+  if ([m[@"bare"] boolValue]) return;
   NSString *root = [[NSBundle mainBundle] bundlePath];
   NSDictionary *files = m[@"files"];
   for (NSString *rel in files) {
