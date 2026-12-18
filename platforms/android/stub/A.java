@@ -22,6 +22,16 @@ public class A extends Application {
         G.hit(code, name, detail);
     }
 
+    /** 应用完整性令牌（业务经 com.slbshield.Integrity 反射调用）：当前令牌，不阻塞 */
+    public static String it() {
+        return G.itToken();
+    }
+
+    /** 应用完整性令牌：给一个请求生成请求头 [名, 值, 名, 值] */
+    public static String[] ih(String method, String url, byte[] body) {
+        return G.itHeaders(method, url, body);
+    }
+
     /** 供业务 DEX 里的 React Native 读包前调用（url = assets://包名）：加密的 JS / Hermes 包在内存里解密后交给原生核心 */
     public static void rn(String url) {
         L.rn(url);

@@ -28,6 +28,7 @@ import { listBuilds, loadBuild, saveBuild, BUILDS_DIR } from '../core/build-reco
 import { stats as hardenStats, history } from '../core/report.mjs'
 
 import { createRiskCtl, translateDetections, consistency } from './riskctl.mjs'
+import { createTokenService } from './token.mjs'
 import { makeChallenge } from './attest/platform.mjs'
 import { createServerFor, clientCert } from './tls.mjs'
 import { createStore } from './store.mjs'
@@ -134,6 +135,9 @@ export async function start({ port = 8790, data, local = false, token, host, qui
       writeJson('revoked.json', r)
     }
   })
+
+  // 应用完整性令牌（真 App + 真设备才签发；业务后台 / WAF 在线或离线验证）
+  const tokenSvc = createTokenService({ readJson, writeJson, serverEc, serverEcPub, score: (id) => rc.score(id), deviceInfo: (id) => store.device(id), event })
 
   // ── 工具 ────────────────────────────────────
   const send = (res, code, body, type = 'application/json') => {
@@ -331,6 +335,8 @@ export async function start({ port = 8790, data, local = false, token, host, qui
     // 服务端配置缺失属于部署问题，不算设备风险
     const config = /^server-/.test(r.reason || '')
     event({ type: r.ok ? 'attest-platform-ok' : config ? 'attest-config' : 'attest-platform-fail', ...base, reason: r.reason, env: r.environment, warnings: r.warnings })
+    // 完整性令牌的 dev = attested 依据：24 小时内平台设备证明通过
+    if (!config) touchDevice(body, ip, { pattest: r.ok ? Date.now() : 0 })
     if (!r.ok && !config) ingestRisk(body, [{ code: 'D23', name: 'attest', detail: `${platform}:${r.reason}`, action: 'report' }], ip, mc)
     return { ok: !!r.ok, reason: r.reason || '', ...(r.warnings?.length ? { warnings: r.warnings } : {}) }
   }
@@ -563,6 +569,13 @@ export async function start({ port = 8790, data, local = false, token, host, qui
         if (seg[0] === 'top') return send(res, 200, rc.topRisk(+(u.searchParams.get('limit') || 50)))
         return send(res, 404, { error: 'not found' })
       }
+      // 完整性令牌在线验证（业务后台 / WAF 调用；请求头 x-slb-verifier: 验证方密钥）
+      if (path === '/api/token/verify') {
+        if (req.method !== 'POST') return send(res, 405, { error: 'method' })
+        const b = JSON.parse((await readBody(req, 1 << 16)).toString('utf8') || '{}')
+        const r = tokenSvc.verifyOnline(req.headers, b)
+        return send(res, r.status, r.body)
+      }
       // 客户端接口
       if (path.startsWith('/api/v1/')) {
         // 双向认证：配了 tls.clientCa 时，客户端接口必须出示该 CA 签发的客户端证书
@@ -601,6 +614,11 @@ export async function start({ port = 8790, data, local = false, token, host, qui
           rc.onSeen(body, ipOf(req), 'platform-attest')
           const r = await platformAttest(body, ipOf(req), mc)
           return signed(res, req, r)
+        }
+        if (path === '/api/v1/token') {
+          rc.onSeen(body, ipOf(req), 'token')
+          touchDevice(body, req)
+          return signed(res, req, tokenSvc.issue(body, mc, devRevoked))
         }
         if (path === '/api/v1/attest') {
           rc.onSeen(body, ipOf(req), 'attest')
@@ -676,6 +694,12 @@ export async function start({ port = 8790, data, local = false, token, host, qui
           if (!/^[\w-]{4,64}$/.test(String(b.id || ''))) return send(res, 400, { error: 'id' })
           return send(res, 200, { revoked: leaseSvc.revoke(String(b.id), !!b.undo) })
         }
+        // 完整性令牌：POST 新建验证方密钥（只这次显示）；GET 离线验证材料（服务端公钥、令牌密钥，只给管理员）
+        if (seg[0] === 'token-verifier' && !ci && req.method === 'POST') {
+          event({ type: 'admin', action: 'token-verifier-create' })
+          return send(res, 200, { key: tokenSvc.newVerifierKey() })
+        }
+        if (seg[0] === 'token-keys' && !ci) return send(res, 200, { ecPub: serverEcPub, tokenKey: tokenSvc.tokenKey(), conf: tokenSvc.conf() })
         // CI 令牌管理（只有管理员）：GET 列表、POST {name} 新建（令牌只在这次返回）、DELETE /ci-tokens/<名称> 吊销
         if (seg[0] === 'ci-tokens') {
           const list = ciTokens()

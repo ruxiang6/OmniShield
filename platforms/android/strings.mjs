@@ -2,7 +2,7 @@
 // 即使有人从内存里 dump 出解密后的 DEX，字符串仍是密文。第三方库（AndroidX / Kotlin / Google / OkHttp 等）不动（K-02 原则）。
 // 同一遍里做日志删除（BK-028）：业务代码的 android.util.Log 调用、System.out / System.err 打印、printStackTrace 从 DEX 中去掉。
 import { execFileSync } from 'child_process'
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'fs'
 import { dirname, join, relative } from 'path'
 import { fileURLToPath } from 'url'
 import { randomBytes } from 'crypto'
@@ -11,6 +11,7 @@ import { Pool, serialize, virtualizeSmali, vmpMatcher } from './vmp.mjs'
 import { flattenSmali } from './cff.mjs'
 import { unzipTo } from '../../core/cli.mjs'
 import { patchRnLoaders } from './rn.mjs'
+import { gradeAssets, dotted as dottedCls, LIB_EXCLUDE as ASSET_LIB_EXCLUDE } from './assets.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const CONTEXT_ROOTS = new Set(['Landroid/content/Context;', 'Landroid/content/ContextWrapper;', 'Landroid/view/ContextThemeWrapper;', 'Landroid/app/Activity;', 'Landroid/app/Application;', 'Landroid/app/Service;', 'Landroid/app/IntentService;', 'Landroid/app/ListActivity;', 'Landroid/app/NativeActivity;', 'Landroid/preference/PreferenceActivity;', 'Landroid/accounts/AccountAuthenticatorActivity;', 'Landroid/app/job/JobService;', 'Landroid/inputmethodservice/InputMethodService;', 'Landroid/service/notification/NotificationListenerService;', 'Landroid/accessibilityservice/AccessibilityService;', 'Landroid/app/backup/BackupAgent;', 'Landroid/app/backup/BackupAgentHelper;'])
@@ -121,6 +122,53 @@ export function encryptDexStrings(t, input, work, opts = {}) {
   const dirs = readdirSync(sm).filter((d) => /^smali(_classes\d+)?$/.test(d))
   const cff = opts.cff ? { match: (opts.cff.include || []).length ? vmpMatcher(opts.cff.include) : null, budget: { left: opts.cff.maxMethods || 5000 }, minChunk: opts.cff.minChunk || 3, maxChunks: opts.cff.maxChunks || 16 } : null
   const vm = opts.vmp ? { pool: new Pool(), perm: opts.vmp.perm, methods: [], vCls: `L${pkg}/V;`, match: vmpMatcher(opts.vmp.include || []), auto: !!opts.vmp.auto, max: opts.vmp.maxMethods || 300, reasons: [], j2cMatch: opts.vmp.java2c ? vmpMatcher(opts.vmp.java2c.include || []) : null, j2cAuto: !!opts.vmp.java2c?.auto } : null
+  // 应用完整性令牌：业务引用了 com.slbshield.Integrity（客户编译用的占位类）→ 删掉占位，辅助 DEX 里放真实实现（反射调用壳）
+  for (const d of dirs) {
+    const stub = join(sm, d, 'com', 'slbshield', 'Integrity.smali')
+    if (existsSync(stub)) {
+      rmSync(stub)
+      stats.integrity = true
+    }
+  }
+  if (!stats.integrity)
+    for (const d of dirs) {
+      for (const f of walk(join(sm, d))) if (readFileSync(f, 'utf8').includes('Lcom/slbshield/Integrity;')) { stats.integrity = true; break }
+      if (stats.integrity) break
+    }
+  // 资产识别（按代码行为分级）：report 只出清单；apply 时核心方法并入代码虚拟化（或 Java2C）、重要方法并入控制流平坦化
+  if (opts.assets) {
+    const classes = []
+    for (const d of dirs)
+      for (const f of walk(join(sm, d))) {
+        const rel = relative(join(sm, d), f).replace(/\\/g, '/')
+        if (!skip.some((p) => rel.startsWith(p)) && ![...ASSET_LIB_EXCLUDE, ...(opts.assets.exclude || []).map((x) => String(x).replace(/\./g, '/'))].some((p) => rel.startsWith(p))) classes.push({ rel, src: readFileSync(f, 'utf8') })
+      }
+    const g = gradeAssets(classes)
+    stats.assets = g
+    if (opts.assets.mode === 'apply') {
+      const key = (x) => `${dottedCls(x.cls)}#${x.name}`
+      const real = (x) => !/^<(cl)?init>$/.test(x.name) && x.insns >= 2
+      // 依据越多越优先（同分时小方法优先，虚拟化开销小）
+      const core = new Set(g.byGrade.core.filter(real).sort((a, b) => b.core.length - a.core.length || a.insns - b.insns).slice(0, opts.assets.maxCore || 60).map(key))
+      const imp = new Set(g.byGrade.important.filter(real).map(key))
+      if (vm) {
+        if (opts.assets.core === 'java2c') {
+          const j0 = vm.j2cMatch
+          vm.j2cMatch = (c, n) => (j0 && j0(c, n)) || core.has(`${c}#${n}`)
+        } else {
+          const m0 = vm.match
+          vm.match = (c, n) => m0(c, n) || core.has(`${c}#${n}`)
+        }
+      }
+      // 没有原生核心（不能虚拟化）：核心方法也做平坦化
+      const flat = vm ? imp : new Set([...imp, ...core])
+      if (cff && (opts.assets.cffOnly || cff.match)) {
+        const c0 = opts.assets.cffOnly ? null : cff.match
+        cff.match = (c, n) => (c0 && c0(c, n)) || flat.has(`${c}#${n}`)
+      }
+      stats.assetsApplied = { core: core.size, important: imp.size, vm: !!vm, java2c: opts.assets.core === 'java2c' }
+    }
+  }
   for (const d of dirs) {
     for (const f of walk(join(sm, d))) {
       const rel = relative(join(sm, d), f).replace(/\\/g, '/')
@@ -292,7 +340,7 @@ export function encryptDexStrings(t, input, work, opts = {}) {
     if (vm.reasons.length) log.warn(`代码虚拟化跳过 ${vm.reasons.length} 个指定方法：${vm.reasons.slice(0, 8).join('；')}`)
   }
   const vmBlob = vm && vm.methods.length ? serialize(vm.methods, vm.pool) : null
-  if (!doStrings && !stats.sp && !stats.spDef && !stats.spApp && !stats.loc && !vmBlob) {
+  if (!doStrings && !stats.sp && !stats.spDef && !stats.spApp && !stats.loc && !vmBlob && !stats.integrity) {
     log.ok(`日志删除：${stats.logs} 处（${stats.files} 个类）`)
     return { dexes, stats, vm: null }
   }
@@ -326,10 +374,16 @@ export function encryptDexStrings(t, input, work, opts = {}) {
     writeFileSync(join(srcDir, 'V.java'), readFileSync(join(HERE, 'helpers', 'V.java'), 'utf8').replace('__PKG__', pkg))
     srcs.push('V')
   }
+  const extraSrc = []
+  if (stats.integrity) {
+    mkdirSync(join(jd, 'src', 'com', 'slbshield'), { recursive: true })
+    writeFileSync(join(jd, 'src', 'com', 'slbshield', 'Integrity.java'), readFileSync(join(HERE, 'helpers', 'I.java'), 'utf8').replace('__STUB__', opts.stub))
+    extraSrc.push(join(jd, 'src', 'com', 'slbshield', 'Integrity.java'))
+  }
   ensureDir(join(jd, 'classes'))
-  execFileSync(t.javac, ['-nowarn', '-Xlint:-options', '-source', '8', '-target', '8', '-encoding', 'UTF-8', '-bootclasspath', t.androidJar, '-d', join(jd, 'classes'), ...srcs.map((x) => join(srcDir, `${x}.java`))], { stdio: 'pipe' })
+  execFileSync(t.javac, ['-nowarn', '-Xlint:-options', '-source', '8', '-target', '8', '-encoding', 'UTF-8', '-bootclasspath', t.androidJar, '-d', join(jd, 'classes'), ...srcs.map((x) => join(srcDir, `${x}.java`)), ...extraSrc], { stdio: 'pipe' })
   ensureDir(join(jd, 'dex'))
-  const classes = readdirSync(join(jd, 'classes', pkg)).map((x) => join(jd, 'classes', pkg, x))
+  const classes = [...(existsSync(join(jd, 'classes', pkg)) ? readdirSync(join(jd, 'classes', pkg)).map((x) => join(jd, 'classes', pkg, x)) : []), ...(stats.integrity ? readdirSync(join(jd, 'classes', 'com', 'slbshield')).map((x) => join(jd, 'classes', 'com', 'slbshield', x)) : [])]
   execFileSync(t.java, ['-cp', t.d8jar, 'com.android.tools.r8.D8', '--release', '--min-api', '21', '--lib', t.androidJar, '--output', join(jd, 'dex'), ...classes], { stdio: 'pipe' })
   dexes.push(readFileSync(join(jd, 'dex', 'classes.dex')))
   log.ok(`DEX 字符串加密：${stats.files} 个类、${stats.strings} 处字符串（第三方库 ${stats.skippedFiles} 个类未处理）${logLevels.length ? `；日志删除 ${stats.logs} 处` : ''}`)

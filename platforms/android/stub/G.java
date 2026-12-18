@@ -910,6 +910,7 @@ public final class G {
                 clockCheck();
                 pullPolicy();
                 attest();
+                if (L.cfg.optBoolean("token")) itFetch(); // 完整性令牌：启动后先取一张
                 int tick = 0;
                 int interval = L.cfg.optInt("intervalSeconds", 15);
                 while (true) {
@@ -1096,6 +1097,88 @@ public final class G {
             if (token != null && v != null && !v.optBoolean("ok") && ("warn".equals(a) || "block".equals(a) || "exit".equals(a))) hit("D23", "attest", "attest:" + v.optString("reason"));
         } catch (Throwable e) {
             dbg("attest " + e);
+        }
+    }
+
+    // ── 应用完整性令牌：服务端核对安装包度量 / 吊销 / 风险等级 / 平台设备证明后签发；业务经 com.slbshield.Integrity 取请求头 ──
+    static volatile String itToken;
+    static volatile long itExp;
+    static volatile byte[] itSk;
+    static volatile long itLast;
+    static final Object itLock = new Object();
+
+    /** 取一张新令牌（阻塞，网络）：P-256 ECDH 收会话密钥 */
+    static boolean itFetch() {
+        synchronized (itLock) {
+            if (itToken != null && System.currentTimeMillis() < itExp - (itExp - itLast) / 5) return true;
+            try {
+                java.security.KeyPairGenerator g = java.security.KeyPairGenerator.getInstance("EC");
+                g.initialize(new java.security.spec.ECGenParameterSpec("secp256r1"));
+                java.security.KeyPair kp = g.generateKeyPair();
+                JSONArray risks = new JSONArray();
+                synchronized (fired) {
+                    for (String f : fired) risks.put(f.split("\\|")[0]);
+                }
+                JSONObject r = call("/api/v1/token", new JSONObject().put("eph", android.util.Base64.encodeToString(kp.getPublic().getEncoded(), android.util.Base64.NO_WRAP)).put("risks", risks), 10000);
+                if (r == null || !r.optBoolean("ok")) {
+                    dbg("token " + (r == null ? "no-response" : r.optString("reason")));
+                    return false;
+                }
+                String tok = r.getString("token");
+                String jti = new JSONObject(new String(android.util.Base64.decode(tok.split("\\.")[1], android.util.Base64.URL_SAFE), "UTF-8")).getString("jti");
+                PublicKey se = KeyFactory.getInstance("EC").generatePublic(new X509EncodedKeySpec(android.util.Base64.decode(r.getString("eph"), 0)));
+                javax.crypto.KeyAgreement ka = javax.crypto.KeyAgreement.getInstance("ECDH");
+                ka.init(kp.getPrivate());
+                ka.doPhase(se, true);
+                byte[] kk = L.hkdf(ka.generateSecret(), jti.getBytes("UTF-8"), "slb-token/wrap");
+                byte[] sk = L.gcm(kk, android.util.Base64.decode(r.getString("sk"), 0), jti);
+                itSk = sk;
+                itToken = tok;
+                itLast = System.currentTimeMillis();
+                itExp = r.optLong("exp", itLast + 600000);
+                dbg("token ok exp " + itExp);
+                return true;
+            } catch (Throwable e) {
+                dbg("token " + e);
+                return false;
+            }
+        }
+    }
+
+    /** 当前令牌：快过期（剩不到 1/5 有效期）时后台刷新；不阻塞 */
+    static String itToken() {
+        if (L.cfg == null || !L.cfg.optBoolean("token")) return null;
+        long now = System.currentTimeMillis();
+        if (itToken == null || now > itExp - (itExp - itLast) / 5) {
+            new Thread(new Runnable() {
+                public void run() {
+                    itFetch();
+                }
+            }, "pool-3-thread-1").start();
+        }
+        return itToken != null && now < itExp ? itToken : null;
+    }
+
+    /** 给一个请求生成请求头 [名, 值, 名, 值]；没有可用令牌时不在主线程上最多等 5 秒；还没有则返回空数组 */
+    static String[] itHeaders(String method, String url, byte[] body) {
+        try {
+            String tok = itToken();
+            if (tok == null && Looper.myLooper() != Looper.getMainLooper()) {
+                itFetch();
+                tok = itToken != null && System.currentTimeMillis() < itExp ? itToken : null;
+            }
+            if (tok == null || itSk == null) return new String[0];
+            URL u = new URL(url);
+            String path = (u.getPath() == null || u.getPath().isEmpty() ? "/" : u.getPath()) + (u.getQuery() != null ? "?" + u.getQuery() : "");
+            long ts = System.currentTimeMillis();
+            String base = ts + "\n" + method.toUpperCase(Locale.ROOT) + "\n" + path + "\n" + L.hex(L.sha256(body == null ? new byte[0] : body));
+            javax.crypto.Mac m = javax.crypto.Mac.getInstance("HmacSHA256");
+            m.init(new javax.crypto.spec.SecretKeySpec(itSk, "HmacSHA256"));
+            String sig = android.util.Base64.encodeToString(m.doFinal(base.getBytes("UTF-8")), android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP | android.util.Base64.NO_PADDING);
+            return new String[] {"X-SLB-Integrity", tok, "X-SLB-Integrity-Sig", ts + "." + sig};
+        } catch (Throwable e) {
+            dbg("token headers " + e);
+            return new String[0];
         }
     }
 

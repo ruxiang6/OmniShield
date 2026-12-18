@@ -296,6 +296,16 @@
   "attest": {
     "enable": false
   },
+  "_integrityToken": "应用完整性令牌（需要风控服务器 server.url）：运行时申领服务端签名的短期令牌（安装包是真的才签发，带设备证明 / 风险等级），业务经 com.slbshield.Integrity.headers() 给请求加 X-SLB-Integrity 与 X-SLB-Integrity-Sig；业务后台 / WAF 在线（/api/token/verify）或离线（sdk/integrity-verify）验证",
+  "integrityToken": {
+    "enable": false
+  },
+  "_assets": "资产识别（按代码行为分级：核心 = 加解密 / 签名 / 摘要 / 密钥常量，重要 = 支付 / 口令 / 风控检测 / 签名参数及核心同类方法，基础 = 其余）。mode：report 只出清单与建议（默认）/ apply 按级别加固（核心→代码虚拟化，core 设为 java2c 则转 C；重要→控制流平坦化）/ off；maxCore 核心方法上限",
+  "assets": {
+    "mode": "report",
+    "core": "vmp",
+    "maxCore": 60
+  },
   "android": {
     "_说明": "安卓 APK 加固策略。检测项与桌面端同名；root / emulator / multiOpen / proxy 在正常用户里也常见，默认只上报（银行项目通常要求阻断，可在项目策略里改成 block）",
     "disableBackup": true,

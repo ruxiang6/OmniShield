@@ -297,6 +297,7 @@ export async function hardenApk(input, policy, opts = {}) {
 
     // DEX 字符串加密：业务代码的字符串常量改为「密文 + 解密调用」（dump 出 DEX 也看不到原文）
     let dexStats = null
+    let assetsReport = null
     let helperApp = null
     const ctx = {
       pkg: `${String.fromCharCode(97 + (rand(1)[0] % 26))}${rand(3).toString('hex')}.${String.fromCharCode(97 + (rand(1)[0] % 26))}${rand(2).toString('hex')}`,
@@ -311,22 +312,38 @@ export async function hardenApk(input, policy, opts = {}) {
     const unknownAbis = libAbis.filter((a) => !ABIS[a])
     const nativeOk = P.native !== false && !unknownAbis.length && nativeAvailable()
     const j2cOn = !!P.java2c && P.java2c.enabled !== false && ((P.java2c.include || []).length > 0 || P.java2c.auto)
-    const vmpOn = (!!P.vmp && P.vmp.enabled !== false && ((P.vmp.include || []).length > 0 || P.vmp.auto)) || j2cOn
+    // 资产识别（policy.assets）：mode = report（默认，只列清单与建议）/ apply（核心→代码虚拟化或 Java2C，重要→平坦化）/ off
+    const AS = policy.assets || {}
+    const assetsOn = (AS.mode || 'report') !== 'off'
+    const assetsApply = AS.mode === 'apply'
+    const vmpOn = (!!P.vmp && P.vmp.enabled !== false && ((P.vmp.include || []).length > 0 || P.vmp.auto)) || j2cOn || (assetsApply && nativeOk)
     if (vmpOn && !nativeOk) F.add('warn', 'vmp', EDITION === 'oss' ? `代码虚拟化 / Java2C：${COMMERCIAL_MSG}` : '代码虚拟化需要原生核心（本机 clang / lld 且应用 ABI 受支持），本次未启用')
     const perm = makePerm()
     let vmOut = null
-    const cffOn = !!P.cff && P.cff.enabled !== false
+    const userCff = !!P.cff && P.cff.enabled !== false
+    const cffOn = userCff || assetsApply
     // React Native 包（index.android.bundle 等，JS 或 Hermes 字节码）：加密需要原生核心在运行时接管读包
     const { findRnBundles } = await import('./rn.mjs')
     const rnBundles = P.rn?.encrypt !== false ? findRnBundles(join(dec, 'assets')) : []
     const rnOn = rnBundles.length > 0 && nativeOk
     if (rnBundles.length && !nativeOk) F.add('warn', 'rn', `React Native 包（${rnBundles.map((b) => b.name).join('、')}）未加密：需要原生核心（${EDITION === 'oss' ? COMMERCIAL_MSG : '本机 clang / lld 且应用 ABI 受支持'}）`)
-    if (P.stringEncrypt !== false || P.stripLogs || spEncrypt || P.detections.mockLocation || (vmpOn && nativeOk) || cffOn || rnOn) {
-      const r = encryptDexStrings(t, input, work, { exclude: P.stringExclude || [], encrypt: P.stringEncrypt !== false, stripLogs: P.stripLogs, spEncrypt, spSkip: P.dataEncrypt?.skip || [], spDefault: spEncrypt && !!P.dataEncrypt?.defaultPrefs, origApp, mockLocation: (P.detections.mockLocation?.action || 'ignore') !== 'ignore', stub: `${ctx.pkg}.A`, rn: rnOn ? `L${ctx.pkg.replace(/\./g, '/')}/A;` : null, cff: cffOn ? P.cff : null, vmp: vmpOn && nativeOk ? { include: P.vmp?.include || [], auto: !!P.vmp?.auto, maxMethods: P.vmp?.maxMethods, perm, java2c: j2cOn ? { include: P.java2c.include || [], auto: !!P.java2c.auto } : null } : null })
+    if (P.stringEncrypt !== false || P.stripLogs || spEncrypt || P.detections.mockLocation || (vmpOn && nativeOk) || cffOn || rnOn || assetsOn) {
+      const r = encryptDexStrings(t, input, work, { exclude: P.stringExclude || [], encrypt: P.stringEncrypt !== false, stripLogs: P.stripLogs, spEncrypt, spSkip: P.dataEncrypt?.skip || [], spDefault: spEncrypt && !!P.dataEncrypt?.defaultPrefs, origApp, mockLocation: (P.detections.mockLocation?.action || 'ignore') !== 'ignore', stub: `${ctx.pkg}.A`, rn: rnOn ? `L${ctx.pkg.replace(/\./g, '/')}/A;` : null, cff: cffOn ? P.cff || {} : null, assets: assetsOn ? { mode: assetsApply ? 'apply' : 'report', core: AS.core === 'java2c' ? 'java2c' : 'vmp', maxCore: AS.maxCore, exclude: AS.exclude || [], cffOnly: !userCff } : null, vmp: vmpOn && nativeOk ? { include: P.vmp?.include || [], auto: !!P.vmp?.auto, maxMethods: P.vmp?.maxMethods, perm, java2c: j2cOn ? { include: P.java2c.include || [], auto: !!P.java2c.auto } : null } : null })
       dexes.splice(0, dexes.length, ...r.dexes)
       dexStats = r.stats
       vmOut = r.vm
       if (r.app) helperApp = r.app
+      if (r.stats.assets) {
+        const { assetsSummary } = await import('./assets.mjs')
+        const sm = assetsSummary(r.stats.assets)
+        assetsReport = { mode: assetsApply ? 'apply' : 'report', ...sm, applied: r.stats.assetsApplied || null }
+        F.add('ok', 'assets', `资产识别（按代码行为分级）：核心 ${sm.counts.core} 个方法、重要 ${sm.counts.important} 个、基础 ${sm.counts.basic} 个${sm.core.length ? `；核心：${sm.core.slice(0, 6).join('；')}${sm.counts.core > 6 ? ' 等' : ''}` : ''}`)
+        if (assetsApply) {
+          const ap = r.stats.assetsApplied
+          F.add('ok', 'assets', `按资产分级加固：核心 ${ap.core} 个方法${ap.vm ? `并入${ap.java2c ? ' Java2C' : '代码虚拟化'}` : '做控制流平坦化（没有原生核心，不能虚拟化）'}，重要 ${ap.important} 个方法做控制流平坦化，基础代码做字符串加密与完整性保护`)
+        } else if (sm.counts.core) F.add('warn', 'assets', `发现 ${sm.counts.core} 个核心资产方法（加解密、签名、密钥常量等）只做了基础保护：策略 assets.mode = "apply" 自动按级别加固（核心→代码虚拟化，重要→控制流平坦化），或把它们加入 android.vmp.include`)
+      }
+      if (r.stats.integrity) F.add(policy.integrityToken?.enable && policy.server?.url ? 'ok' : 'warn', 'token', policy.integrityToken?.enable && policy.server?.url ? '应用完整性令牌：业务代码引用了 com.slbshield.Integrity，已换成真实实现；运行时向风控服务器申领令牌（核对安装包、吊销、风险等级、平台设备证明），每个请求带令牌 + 请求签名，业务后台 / WAF 验证后才放行' : '业务代码引用了 com.slbshield.Integrity，但没有开启完整性令牌（integrityToken.enable）或没配风控服务器（server.url）：Integrity.headers() 返回空表')
       if (r.stats.spDef !== undefined) F.add('ok', 'spdef', `默认配置文件加密（F2）：本应用 ${r.stats.spDef} 个 Context 子类注入 getSharedPreferences 覆盖${r.app ? '、补充 Application 子类' : ''}，系统 / androidx 设置界面经 Context 读写时同样加密；旧明文条目照常读出、写入时转密文`)
       if (r.stats.cff) F.add('ok', 'cff', `控制流平坦化（BK-007）：${r.stats.cff} 个方法切成 ${r.stats.cffBlocks} 个代码块打乱顺序，块间经状态寄存器 + sparse-switch 分发跳转（寄存器活跃性 + 流敏感类型推导，只在各存活寄存器类型可确定且一致处切块，保证通过 ART 校验）`)
       if (vmOut && r.stats.java2c) F.add('ok', 'java2c', `Java2C（BK-005）：${r.stats.java2c} 个方法转成 C 代码编进原生核心（每个 ABI 编译为机器码），安装包里不再有这些方法的字节码，DEX 中只剩调用桩`)
@@ -497,6 +514,8 @@ export async function hardenApk(input, policy, opts = {}) {
       soEph: P.soEphemeral !== false,
       ...(fx ? { fx: fx.name, fxHook: P.extractHook !== false } : {}),
       ...(rnBlobs.length ? { rn: rnMap } : {}),
+      // 应用完整性令牌：配了风控服务器且 integrityToken.enable 时，运行时向服务器申领令牌（业务经 com.slbshield.Integrity 取请求头）
+      ...(policy.integrityToken?.enable && policy.server?.url ? { token: true } : {}),
       ...(soPacked.length ? { soHash: soPacked.map((x) => ({ abi: x.abi, name: x.name, hash: x.hash, off: x.ranges[0]?.vaddr || 0, size: x.ranges[0]?.size || 0 })) } : {}),
       ...(vmBlob ? { vm: vmBlob.name, vmc: vmOut.cls } : {}),
       ...(nat ? { nk: nat.nk, nlib: nat.libName.replace(/^lib|\.so$/g, ''), nmode: nat.mode, wipe: P.antiDump !== false, db: dbEnc && !bundledDb.length } : {}),
@@ -652,6 +671,7 @@ export async function hardenApk(input, policy, opts = {}) {
       ms: Date.now() - t0,
       sizeDelta: sizeOut - sizeIn,
       findings: F.items,
+      ...(assetsReport ? { assets: assetsReport } : {}),
       policySummary: {
         壳: `DEX 整体加密（${dexes.length} 个）+ 内存加载（Android 10+）；密钥绑定签名证书`,
         DEX字符串加密: dexStats ? `${dexStats.strings} 处（${dexStats.files} 个类，第三方库 ${dexStats.skippedFiles} 个类未处理）` : '关闭',

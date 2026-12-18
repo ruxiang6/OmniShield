@@ -67,6 +67,7 @@ ${rep.sizeDelta != null ? `<div><span class="mut">体积变化</span><b>${(rep.s
 <h2>检查结果</h2><div class="wrap"><table><tr><th>级别</th><th>项</th><th>说明</th></tr>${(rep.findings || []).map(row).join('')}</table></div>
 ${files ? `<h2>混淆</h2><div class="wrap"><table><tr><th>文件</th><th>强度</th><th>混淆前</th><th>混淆后</th><th>织入</th><th>耗时</th></tr>${files}</table></div>` : ''}
 ${shell ? `<h2>加壳</h2><p class="mut">加载器 ${esc(rep.shell.loader)}（sha256 ${esc(rep.shell.loaderHash.slice(0, 16))}…）</p><div class="wrap"><table><tr><th>原文件</th><th>密文</th><th>原大小</th></tr>${shell}</table></div>` : ''}
+${rep.assets ? `<h2>资产识别</h2><p class="mut">按代码行为分级（${rep.assets.mode === 'apply' ? '已按级别加固' : '只列清单，策略 assets.mode = "apply" 自动按级别加固'}）：核心 ${rep.assets.counts.core}、重要 ${rep.assets.counts.important}、基础 ${rep.assets.counts.basic}</p><div class="wrap"><table><tr><th>级别</th><th>方法与依据</th></tr>${[...rep.assets.core.map((x) => ['核心', x]), ...rep.assets.important.map((x) => ['重要', x])].map(([g, x]) => `<tr><td>${g}</td><td>${esc(x)}</td></tr>`).join('')}</table></div>` : ''}
 ${rep.policySummary ? `<h2>策略</h2><div class="wrap"><table>${Object.entries(rep.policySummary).map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join('')}</table></div>` : ''}
 </main></body></html>`
 }
