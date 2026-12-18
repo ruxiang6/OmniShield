@@ -29,6 +29,7 @@ import { stats as hardenStats, history } from '../core/report.mjs'
 
 import { createRiskCtl, translateDetections, consistency } from './riskctl.mjs'
 import { createTokenService } from './token.mjs'
+import { aggregate as forensicsAggregate, deviceProfile, monthlyReport } from './forensics.mjs'
 import { makeChallenge } from './attest/platform.mjs'
 import { createServerFor, clientCert } from './tls.mjs'
 import { createStore } from './store.mjs'
@@ -693,6 +694,29 @@ export async function start({ port = 8790, data, local = false, token, host, qui
           const b = JSON.parse((await readBody(req)).toString('utf8') || '{}')
           if (!/^[\w-]{4,64}$/.test(String(b.id || ''))) return send(res, 400, { error: 'id' })
           return send(res, 200, { revoked: leaseSvc.revoke(String(b.id), !!b.undo) })
+        }
+        // 攻击取证：范围统计（?from=YYYY-MM-DD&to=YYYY-MM-DD，默认近 30 天）、设备画像与时间线、月报（?month=YYYY-MM&format=html|md|json）
+        if (seg[0] === 'forensics' && !ci) {
+          const fd = { store, score: (id) => rc.score(id), revoked, ipsOf: (id) => rc.ipsOf(id) }
+          if (seg[1] === 'device' && seg[2]) return send(res, 200, deviceProfile(fd, decodeURIComponent(seg[2])))
+          if (seg[1] === 'report') {
+            const month = u.searchParams.get('month') || new Date().toISOString().slice(0, 7)
+            let r
+            try {
+              r = monthlyReport(fd, month)
+            } catch (e) {
+              return send(res, 400, { error: e.message })
+            }
+            const fmt = u.searchParams.get('format') || 'html'
+            if (fmt === 'md') return send(res, 200, r.md, 'text/markdown; charset=utf-8')
+            if (fmt === 'json') return send(res, 200, r.data)
+            return send(res, 200, r.html, 'text/html; charset=utf-8')
+          }
+          const d = (s) => (/^\d{4}-\d{2}-\d{2}$/.test(s || '') ? s : null)
+          const to = d(u.searchParams.get('to')) || new Date().toISOString().slice(0, 10)
+          const from = d(u.searchParams.get('from')) || new Date(Date.parse(to) - 29 * 86400_000).toISOString().slice(0, 10)
+          if (Date.parse(to) - Date.parse(from) > 400 * 86400_000 || Date.parse(to) < Date.parse(from)) return send(res, 400, { error: '时间范围：from ≤ to，最长 400 天' })
+          return send(res, 200, forensicsAggregate(fd, from, to))
         }
         // 完整性令牌：POST 新建验证方密钥（只这次显示）；GET 离线验证材料（服务端公钥、令牌密钥，只给管理员）
         if (seg[0] === 'token-verifier' && !ci && req.method === 'POST') {

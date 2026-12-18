@@ -20,6 +20,7 @@ function sqliteStore(DATA, { DatabaseSync }, cacheMax) {
     CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, type TEXT NOT NULL, device TEXT, build TEXT, name TEXT, body TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS events_type ON events(type);
     CREATE INDEX IF NOT EXISTS events_device ON events(device);
+    CREATE INDEX IF NOT EXISTS events_at ON events(at);
     CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, last TEXT, license TEXT, body TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS devices_last ON devices(last);
     CREATE INDEX IF NOT EXISTS devices_license ON devices(license);`)
@@ -97,6 +98,16 @@ function sqliteStore(DATA, { DatabaseSync }, cacheMax) {
       const rows = type ? db.prepare('SELECT body FROM events WHERE type = ? ORDER BY id DESC LIMIT ?').all(type, limit) : db.prepare('SELECT body FROM events ORDER BY id DESC LIMIT ?').all(limit)
       return rows.map((r) => JSON.parse(r.body))
     },
+    /** 时间范围内的事件（取证统计用）：from / to 为 ISO 时间（含 from、不含 to），按时间正序 */
+    eventsRange(from, to, limit = 500_000) {
+      flush()
+      return db.prepare('SELECT body FROM events WHERE at >= ? AND at < ? ORDER BY id LIMIT ?').all(from, to, limit).map((r) => JSON.parse(r.body))
+    },
+    /** 某台设备的全部事件（按时间正序） */
+    deviceEvents(id, limit = 5000) {
+      flush()
+      return db.prepare('SELECT body FROM (SELECT id, body FROM events WHERE device = ? ORDER BY id DESC LIMIT ?) ORDER BY id').all(id, limit).map((r) => JSON.parse(r.body))
+    },
     count(type) {
       flush()
       return (type ? db.prepare('SELECT count(*) n FROM events WHERE type = ?').get(type) : db.prepare('SELECT count(*) n FROM events').get()).n
@@ -168,6 +179,12 @@ function jsonStore(DATA) {
         .filter((e) => !type || e.type === type)
         .slice(-limit)
         .reverse()
+    },
+    eventsRange(from, to, limit = 500_000) {
+      return all().filter((e) => e.at >= from && e.at < to).slice(0, limit)
+    },
+    deviceEvents(id, limit = 5000) {
+      return all().filter((e) => e.device === id).slice(-limit)
     },
     count(type) {
       return all().filter((e) => !type || e.type === type).length

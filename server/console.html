@@ -20,6 +20,8 @@ button.g{background:none;border:1px solid var(--line);color:var(--fg);border-rad
 .tag{display:inline-block;padding:0 6px;border-radius:4px;font-size:12px;border:1px solid var(--line)}.err{color:var(--err)}.ok{color:var(--ok)}.warn{color:var(--warn)}
 pre{white-space:pre-wrap;word-break:break-all;font-size:12px;background:var(--bg);padding:10px;border-radius:6px;max-height:420px;overflow:auto}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.hide{display:none}
+.bars{display:flex;align-items:flex-end;gap:2px;height:120px;padding-top:6px}.bars div{flex:1;min-width:3px;background:var(--acc);border-radius:2px 2px 0 0;opacity:.85}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px}a.dv{cursor:pointer;color:var(--acc)}
 </style>
 </head>
 <body>
@@ -33,7 +35,7 @@ pre{white-space:pre-wrap;word-break:break-all;font-size:12px;background:var(--bg
 </header>
 <main id="main"><div class="card mut">请输入管理员令牌（服务端启动时打印，或环境变量 SHIELD_ADMIN_TOKEN）。</div></main>
 <script>
-const TABS = { overview: '概览', events: '风险事件', devices: '设备', builds: '构建', policy: '策略下发', jobs: '加固任务', history: '加固记录' }
+const TABS = { overview: '概览', forensics: '攻击取证', events: '风险事件', devices: '设备', builds: '构建', policy: '策略下发', jobs: '加固任务', history: '加固记录' }
 let token = ''
 try { token = sessionStorage.getItem('shield-token') || '' } catch {}
 const $ = (s) => document.querySelector(s)
@@ -61,6 +63,45 @@ const VIEWS = {
       <div><span class="mut">平均加固耗时</span><b>${o.harden.avgPrepareSec}s</b></div><div><span class="mut">进行中任务</span><b>${o.jobs}</b></div></div>
       <div class="card" style="margin-top:14px"><b>风险类型分布</b>${table(['类型', '次数'], codes)}</div>
       <div class="card"><b>服务端公钥</b><p class="mut">填进加固策略 policy.server.serverPublicKey，客户端用它验证服务端响应（防中间人）。</p><pre>${esc(o.serverPublicKey)}</pre></div>`
+  },
+  async forensics() {
+    const q = (k, d) => { try { return sessionStorage.getItem('fx-' + k) || d } catch { return d } }
+    const to = q('to', new Date().toISOString().slice(0, 10))
+    const from = q('from', new Date(Date.now() - 29 * 86400000).toISOString().slice(0, 10))
+    const a = await api(`/api/admin/forensics?from=${from}&to=${to}`)
+    const s = a.summary
+    const max = Math.max(1, ...a.days.map((d) => d.events))
+    const lvl = (l) => `<span class="${l === 'high' ? 'err' : l === 'medium' ? 'warn' : 'mut'}">${l === 'high' ? '高' : l === 'medium' ? '中' : '低'}</span>`
+    setTimeout(() => {
+      $('#fxGo').onclick = () => { try { sessionStorage.setItem('fx-from', $('#fxFrom').value); sessionStorage.setItem('fx-to', $('#fxTo').value) } catch {} render() }
+      $('#fxRep').onclick = async () => {
+        const r = await fetch(`/api/admin/forensics/report?month=${$('#fxMon').value}`, { headers: { authorization: 'Bearer ' + token } })
+        const b = await r.blob()
+        const el = document.createElement('a')
+        el.href = URL.createObjectURL(b)
+        el.download = `攻击取证月报-${$('#fxMon').value}.html`
+        el.click()
+      }
+      document.querySelectorAll('[data-dev]').forEach((x) => (x.onclick = async () => {
+        const p = await api('/api/admin/forensics/device/' + encodeURIComponent(x.dataset.dev))
+        $('#fxDev').innerHTML = `<b>设备画像 ${esc(p.device)}</b><p class="mut">平台 ${esc(p.info?.platform || '')} · 版本 ${esc(p.info?.appVersion || '')} · 首次 ${esc(p.info?.first || '')} · 最近 ${esc(p.info?.last || '')} · 风险 ${lvl(p.score.level)}（${p.score.score} 分：${esc(p.score.reasons.join('；'))}）${p.revoked ? ' · <span class="err">已吊销</span>' : ''}<br>工具：${esc(p.tools.map((t) => t.tool + ' ×' + t.events).join('、') || '无')} · 地域 / 网段：${esc(p.regions.join('、') || '未知')}</p>` +
+          table(['时间', '类型', '检测', '工具', '版本', '详情'], p.timeline.slice(-300).reverse().map((e) => `<tr><td>${esc(e.at)}</td><td>${esc(e.type)}</td><td>${esc((e.code + ' ' + e.name).trim())}</td><td>${esc(e.tool || '')}</td><td>${esc(e.version)}</td><td>${esc(e.detail)}</td></tr>`))
+        $('#fxDev').scrollIntoView({ behavior: 'smooth' })
+      }))
+    })
+    const t2 = (h, rows) => table(h, rows)
+    return `<div class="card row"><span class="mut">时间范围</span><input type="date" id="fxFrom" value="${from}"> ~ <input type="date" id="fxTo" value="${to}"><button class="b" id="fxGo">统计</button>
+      <span style="flex:1"></span><span class="mut">月报</span><input type="month" id="fxMon" value="${to.slice(0, 7)}"><button class="g" id="fxRep">下载月报</button></div>
+      <div class="kpi"><div><span class="mut">攻击设备</span><b>${s.attackDevices}</b></div><div><span class="mut">风险事件</span><b>${s.riskEvents}</b></div>
+      <div><span class="mut">被改客户端</span><b class="${s.tampered ? 'err' : ''}">${s.tampered}</b></div><div><span class="mut">高风险设备</span><b class="${s.highRisk ? 'err' : ''}">${s.highRisk}</b></div>
+      <div><span class="mut">令牌 签发 / 拒签</span><b>${s.tokenIssued} / ${s.tokenDenied}</b></div><div><span class="mut">令牌验证失败</span><b>${s.verifyFail}</b></div></div>
+      <div class="card" style="margin-top:14px"><b>每日事件</b><span class="mut">（${esc(a.from)} ~ ${esc(a.to)}）</span><div class="bars">${a.days.map((d) => `<div title="${d.day}：${d.events} 个事件、${d.devices} 台设备" style="height:${Math.max(d.events ? 3 : 0, Math.round((d.events / max) * 100))}%"></div>`).join('')}</div></div>
+      <div class="grid2"><div class="card"><b>攻击工具</b>${t2(['工具', '设备', '事件'], a.tools.map((x) => `<tr><td>${esc(x.tool)}</td><td>${x.devices}</td><td>${x.events}</td></tr>`))}</div>
+      <div class="card"><b>版本</b>${t2(['版本', '设备', '事件'], a.versions.slice(0, 15).map((x) => `<tr><td>${esc(x.version)}</td><td>${x.devices}</td><td>${x.events}</td></tr>`))}</div>
+      <div class="card"><b>渠道 / 平台</b>${t2(['渠道', '设备'], a.channels.slice(0, 10).map((x) => `<tr><td>${esc(x.channel)}</td><td>${x.devices}</td></tr>`))}${t2(['平台', '设备'], a.platforms.map((x) => `<tr><td>${esc(x.platform)}</td><td>${x.devices}</td></tr>`))}</div>
+      <div class="card"><b>${a.geo === 'ip-db' ? '地域' : '网段'}</b>${a.geo === 'ip-db' ? '' : '<p class="mut">未配置 IP 库（环境变量 SHIELD_GEO_CSV），按 /16 网段统计</p>'}${t2([a.geo === 'ip-db' ? '地域' : '网段', '设备'], a.regions.map((x) => `<tr><td>${esc(x.region)}</td><td>${x.devices}</td></tr>`))}</div></div>
+      <div class="card"><b>攻击设备</b><span class="mut">（事件最多的 50 台，点设备号看画像与时间线）</span>${t2(['设备', '平台', '版本', '工具', '事件', '地域 / 网段', '风险', '最近'], a.devices.map((d) => `<tr><td><a class="dv" data-dev="${esc(d.device)}">${esc(d.device.slice(0, 16))}</a>${d.revoked ? ' <span class="tag err">已吊销</span>' : ''}</td><td>${esc(d.platform)}</td><td>${esc(d.versions.join(' '))}</td><td>${esc(d.tools.join('、'))}</td><td>${d.events}</td><td>${esc(d.regions.join('、'))}</td><td>${lvl(d.level)} ${d.score}</td><td>${esc(d.last)}</td></tr>`))}</div>
+      <div class="card" id="fxDev"><span class="mut">点上面的设备号查看画像与时间线</span></div>`
   },
   async events() {
     const e = await api('/api/admin/events?limit=500')

@@ -223,7 +223,9 @@ export function createRiskCtl({ readJson, writeJson, event, revokeDevice, isRevo
     }
   }
 
-  return { sigsFor, signatures, setSignatures, onSeen, onRisk, fuseOverrides, resetFuse, score, topRisk, alert, config: cfg, setConfig: (v) => writeJson('riskctl.json', v), state }
+  /** 设备出现过的 IP（取证画像用） */
+  const ipsOf = (id) => [...new Set((state.dev[id]?.ips || []).map((x) => x[1]))]
+  return { sigsFor, signatures, setSignatures, onSeen, onRisk, fuseOverrides, resetFuse, score, topRisk, alert, config: cfg, setConfig: (v) => writeJson('riskctl.json', v), state, ipsOf }
 }
 
 // ── 三端策略一致（BK-081）：统一检测项名称；同一策略下发到各端时换成各端的名字 ──
