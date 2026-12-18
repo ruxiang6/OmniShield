@@ -493,7 +493,7 @@ try {
     case 'rekey': {
       // 更换数据加密主密钥（服务器停止时执行）：SHIELD_NEW_MASTER_KEY=… shield rekey [--data 数据目录]
       const r = await (await import('./core/onsite.mjs')).rekey(opt('data'))
-      log.ok(`已用新主密钥重新加密 ${r.files} 个文件；之后用新主密钥启动服务器（旧主密钥不再能解开）`)
+      log.ok(`已用新主密钥重新加密 ${r.files} 个文件、${r.rows || 0} 条数据库记录；之后用新主密钥启动服务器（旧主密钥不再能解开）`)
       break
     }
     case 'serve':

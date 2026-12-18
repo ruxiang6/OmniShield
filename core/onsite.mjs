@@ -53,8 +53,11 @@ export async function rekey(opt) {
     if (!p) throw new Error(`${f} 用现在的主密钥解不开，未做任何改动`)
     return [f, p]
   })
+  // 数据库里字段级加密的记录（事件 / 设备）：先换（一个事务，失败不改动任何文件），再写回文件
+  const { rekeyDb } = await import('../server/store.mjs')
+  const rows = rekeyDb(DATA, oldKey, newKey)
   for (const [f, p] of plain) writeFileSync(f, SS.seal(p, basename(f), newKey), { mode: 0o600 })
-  return { files: plain.length }
+  return { files: plain.length, rows }
 }
 
 /**

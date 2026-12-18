@@ -32,6 +32,7 @@ docker compose -f deploy/server/docker-compose.yml logs | grep 管理员令牌  
 - 平台设备证明密钥（`attest-secret`）；
 - 全部配置（`config.json`、`riskctl.json`、CI 令牌、SaaS 账号等）；
 - 构建记录（`builds/*/build.json`，含在线托管密钥与混淆种子）；
+- 设备与风险事件库 `shield.db` 里每条记录的内容（字段级，详见下文「5. 安全建议」）；
 - 崩溃堆栈还原映射（桌面源码映射 `maps/*.map`、鸿蒙行号 / sourceMaps / 名称缓存、iOS 符号表、SDK 的 R8 `mapping.txt`）：它们等于反混淆对照表。`shield restack` 用主密钥照常还原，查看可用 `shield datafile cat`。
 
 算法是 AES-256-GCM，以文件名作为附加数据，互换文件会被识别。
@@ -120,7 +121,7 @@ GitHub Actions / GitLab CI / Jenkins 模板见 `ci/`，完整步骤见 `docs/CI�
 
 - 管理员令牌等同于服务器全部权限，只在 HTTPS 下使用，定期更换（`node shield.mjs admin-token --reset`）。
 - 构建记录含加壳种子与托管密钥，已加密存放；混淆映射文件（`mapping.txt`、`maps/`）是明文，`data/builds/` 不要外传。
-- 设备与风险事件库（`store.db`）未做文件级加密，请放在加密卷上（云盘加密 / LUKS / BitLocker）。
+- 设备与风险事件库（`shield.db`）是字段级加密：每条事件 / 设备记录的内容（风险详情、设备指纹、IP 等）用主密钥 AES-256-GCM 加密；用于查询的列（时间、类型、设备号、构建号、检测项、风险代码、是否被改）保持明文。老的明文记录在启动后由后台分批转成密文，完成后清理空闲页并重建库文件，旧明文不残留。`shield rekey` 会一并重新加密库里的记录。加密后本机实测端到端持续约 7500 TPS（未加密约 10600），接入峰值约 2.4 万 TPS。需要整盘保护时仍建议放在加密卷上。
 - 客户自带的 TLS 证书私钥（`config.json` 里 `tls.key` 指向的文件）按客户自己的方式保管。
 - 加固任务会执行客户上传的工程构建（源码模式），建议服务器单独部署、不与其他业务混用。
 
