@@ -1,5 +1,6 @@
 // A 类：源码级防护（日志删除 → 检测因子织入 → 深度混淆）。
 // 顺序有讲究：先删日志、再织入检测因子，最后整体混淆——织入的检测调用和业务代码一起被打散、字符串加密，无法按特征批量清除。
+import { writeMaybeSealed } from '../../core/secure-store.mjs'
 import { createRequire } from 'module'
 import { existsSync, readFileSync, writeFileSync, readdirSync } from 'fs'
 import { basename, dirname, join } from 'path'
@@ -87,7 +88,8 @@ function obfuscateOne(file, opts, mapDir, root) {
   let out = r.getObfuscatedCode()
   // 映射文件只留在本机（H-07），不能出现在安装包里：去掉 sourceMappingURL 注释
   out = out.replace(/\n?\/\/# sourceMappingURL=.*$/m, '')
-  if (mapDir) writeFileSync(join(ensureDir(join(mapDir, dirname(rel(root, file)))), basename(file) + '.map'), r.getSourceMap())
+  // 源码映射（崩溃堆栈还原用，泄露即等于给了反混淆对照表）：服务器部署时用主密钥加密存放
+  if (mapDir) writeMaybeSealed(join(ensureDir(join(mapDir, dirname(rel(root, file)))), basename(file) + '.map'), r.getSourceMap())
   return out
 }
 

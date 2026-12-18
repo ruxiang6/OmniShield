@@ -31,7 +31,8 @@ docker compose -f deploy/server/docker-compose.yml logs | grep 管理员令牌  
 - 服务端私钥（`server-key.pem`、`server-ec.pem`）；
 - 平台设备证明密钥（`attest-secret`）；
 - 全部配置（`config.json`、`riskctl.json`、CI 令牌、SaaS 账号等）；
-- 构建记录（`builds/*/build.json`，含在线托管密钥与混淆种子）。
+- 构建记录（`builds/*/build.json`，含在线托管密钥与混淆种子）；
+- 崩溃堆栈还原映射（桌面源码映射 `maps/*.map`、鸿蒙行号 / sourceMaps / 名称缓存、iOS 符号表、SDK 的 R8 `mapping.txt`）：它们等于反混淆对照表。`shield restack` 用主密钥照常还原，查看可用 `shield datafile cat`。
 
 算法是 AES-256-GCM，以文件名作为附加数据，互换文件会被识别。
 

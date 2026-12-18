@@ -1,5 +1,6 @@
 // 鸿蒙 ArkTS 源码工程加固：复制工程 → 基线编译 → 注入运行时防护 → 逐文件变换 → hvigor 编译（出错自动回滚再编）→ 开启 ArkGuard → 产物复检
 // 遵守华为规则：不加壳、不改 .abc、不 hook 系统库、不动态加载代码；只在编译前改写源码（源到源）。
+import { writeMaybeSealed } from '../../core/secure-store.mjs'
 import { spawnSync, execFileSync } from 'child_process'
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'fs'
 import { basename, delimiter, dirname, join, relative, resolve } from 'path'
@@ -1045,7 +1046,8 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
     mkdirSync(hd, { recursive: true })
     const lm = {}
     for (const f of files) if (f.lines && !f.skip) lm[relative(outDir, f.path).replace(/\\/g, '/')] = { lines: f.lines, renames: f.renames || {}, funcs: f.funcs || {} }
-    writeFileSync(join(hd, 'lines.json'), JSON.stringify(lm))
+    // 堆栈还原映射（加固后行号 / 改名表 / sourceMaps / 名称缓存）：服务器部署时用主密钥加密存放
+    writeMaybeSealed(join(hd, 'lines.json'), JSON.stringify(lm))
     const maps = {}
     const names = {}
     // 只取本次构建的产品 / 模式下的映射（build/<产品>/cache/<目标>/<目标>@CompileArkTS/esmodule/<模式>/）：多产品工程里其他产品的旧缓存不能混进来
@@ -1057,8 +1059,8 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
     // 华为官方字节码混淆的最终名称缓存（outputs/<目标>/symbol/<模式>/<模块>-nameCache.json）：在源码级缓存之后合并，覆盖同一文件的条目
     for (const nc of findFiles(outDir, (p) => inProd(p) && p.replace(/\\/g, '/').includes(`/symbol/${bmode}/`) && /-nameCache\.json$/.test(p))) Object.assign(names, JSON.parse(readFileSync(nc, 'utf8')))
     if (!Object.keys(maps).length) log.warn(`没有找到产品 ${prod}（${bmode}）的编译器 sourceMaps，崩溃堆栈只能按加固行号映射还原`)
-    writeFileSync(join(hd, 'sourceMaps.json'), JSON.stringify(maps))
-    writeFileSync(join(hd, 'nameCache.json'), JSON.stringify(names))
+    writeMaybeSealed(join(hd, 'sourceMaps.json'), JSON.stringify(maps))
+    writeMaybeSealed(join(hd, 'nameCache.json'), JSON.stringify(names))
   } catch (e) {
     log.warn(`崩溃堆栈还原映射保存失败：${e.message}`)
   }

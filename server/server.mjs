@@ -59,7 +59,17 @@ export async function start({ port = 8790, data, local = false, token, host, qui
     // 迁移：老版本留下的明文转成密文
     for (const f of readdirSync(DATA)) if (/\.json$|^server-key\.pem$|^server-ec\.pem$|^attest-secret$/.test(f) && statSync(F(f)).isFile()) SS.sealInPlace(F(f))
     const { BUILDS_DIR: BD } = await import('../core/build-record.mjs')
-    if (existsSync(BD)) for (const d of readdirSync(BD)) if (existsSync(join(BD, d, 'build.json'))) SS.sealInPlace(join(BD, d, 'build.json'))
+    if (existsSync(BD))
+      for (const d of readdirSync(BD)) {
+        if (existsSync(join(BD, d, 'build.json'))) SS.sealInPlace(join(BD, d, 'build.json'))
+        // 崩溃堆栈还原映射（源码映射 / 鸿蒙行号与名称缓存 / iOS 符号表 / SDK mapping）：等于反混淆对照表，同样加密
+        const walk = (p) => {
+          if (!existsSync(p)) return
+          if (statSync(p).isDirectory()) for (const e of readdirSync(p)) walk(join(p, e))
+          else if (/\.map$|^(lines|sourceMaps|nameCache|symbols)\.json$|^mapping\.txt$/.test(basename(p))) SS.sealInPlace(p)
+        }
+        for (const x of ['maps', 'harmony', 'symbols.json', 'mapping.txt']) walk(join(BD, d, x))
+      }
   }
   // 配置类 JSON 读取缓存 1 秒（高并发上报时不再逐条读盘）；本进程写入时同步更新缓存
   const jcache = new Map()

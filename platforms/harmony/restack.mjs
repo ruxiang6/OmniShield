@@ -2,6 +2,7 @@
 //   at <函数名> (entry|entry|1.0.0|src/main/ets/pages/Index.ts:12:5)
 // 还原三步：① 编译器 sourceMaps：编译产物位置 → 加固后 .ets 行 ② 加固记录的行号映射：加固后行 → 原文行
 //           ③ 名称：ArkGuard 名称缓存（混淆名 → 原名）+ 加固时的局部改名表
+import { readMaybeSealed } from '../../core/secure-store.mjs'
 import { existsSync, readFileSync } from 'fs'
 import { createRequire } from 'module'
 import { join } from 'path'
@@ -12,9 +13,9 @@ export function harmonyRestack(rec, text) {
   const hd = join(buildDir(rec.buildId), 'harmony')
   if (!existsSync(join(hd, 'lines.json'))) throw new Error(`构建 ${rec.buildId} 没有鸿蒙堆栈还原映射（1.1.0 之前的构建不支持）`)
   const { SourceMapConsumer } = createRequire(join(PROJECT_ROOT, 'package.json'))('source-map-js')
-  const lines = JSON.parse(readFileSync(join(hd, 'lines.json'), 'utf8'))
-  const maps = JSON.parse(readFileSync(join(hd, 'sourceMaps.json'), 'utf8'))
-  const names = JSON.parse(readFileSync(join(hd, 'nameCache.json'), 'utf8'))
+  const lines = JSON.parse(readMaybeSealed(join(hd, 'lines.json')).toString('utf8'))
+  const maps = JSON.parse(readMaybeSealed(join(hd, 'sourceMaps.json')).toString('utf8'))
+  const names = JSON.parse(readMaybeSealed(join(hd, 'nameCache.json')).toString('utf8'))
   const cons = {}
   const consumer = (key) => {
     if (!(key in cons)) {

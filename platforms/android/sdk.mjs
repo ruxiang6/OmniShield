@@ -4,6 +4,7 @@
 //   3. 日志删除：Log.v/d/i/w/e/wtf、printStackTrace、System.out/err 打印
 //   4. 复检：公开 API 清单前后逐条比对（宿主 App 照常编译）+ d8 转 DEX（宿主 App 照常打包）
 //   产出 mapping.txt（还原 SDK 崩溃堆栈用），存进构建记录。
+import { writeMaybeSealed } from '../../core/secure-store.mjs'
 import { execFileSync } from 'child_process'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, copyFileSync } from 'fs'
 import { tmpdir } from 'os'
@@ -126,7 +127,7 @@ export async function hardenSdk(input, policy, opts = {}) {
         cur = r8
         const renamed = readFileSync(map, 'utf8').split('\n').filter((l) => /^\S.* -> \S+:$/.test(l) && !/^(\S+) -> \1:$/.test(l)).length
         add('ok', 'rename', `名称混淆：内部类 / 成员改名（${renamed} 个类名改变），公开 API 不变${unresolved.length ? `；${unresolved.length} 个类继承依赖库，方法名保留` : ''}`)
-        cpSync(map, join(buildDir(buildId), 'mapping.txt'))
+        writeMaybeSealed(join(buildDir(buildId), 'mapping.txt'), readFileSync(map)) // 服务器部署时用主密钥加密存放
       } catch (e) {
         add('warn', 'rename', `名称混淆跳过：${String(e.stderr || e.message).split('\n').find(Boolean)?.slice(0, 160)}（其余加固照常进行）`)
       }

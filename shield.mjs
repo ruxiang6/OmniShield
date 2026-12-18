@@ -160,20 +160,21 @@ function scanTargets(targets) {
 
 async function restack(id, file) {
   const { SourceMapConsumer } = (await import('module')).createRequire(join(PROJECT_ROOT, 'package.json'))('source-map-js')
+  const { readMaybeSealed } = await import('./core/secure-store.mjs')
   const rec = loadBuild(id)
   if (String(rec.platform || '').startsWith('harmony')) {
     const text = file ? readFileSync(file, 'utf8') : readFileSync(0, 'utf8')
     process.stdout.write((await import('./platforms/harmony/restack.mjs')).harmonyRestack(rec, text))
     return
   }
-  const mapDir = join(SHIELD_DIR, 'builds', rec.buildId, 'maps')
+  const mapDir = join((await import('./core/build-record.mjs')).buildDir(rec.buildId), 'maps')
   const text = file ? readFileSync(file, 'utf8') : readFileSync(0, 'utf8')
   const cache = {}
   const out = text.replace(/((?:out[\\/][\w\\/.-]+\.js)):(\d+):(\d+)/g, (m, f, l, c) => {
     const key = f.replace(/\\/g, '/').replace(/^.*?(out\/)/, '$1')
     const mf = join(mapDir, `${key}.map`)
     if (!existsSync(mf)) return m
-    cache[mf] ??= new SourceMapConsumer(JSON.parse(readFileSync(mf, 'utf8')))
+    cache[mf] ??= new SourceMapConsumer(JSON.parse(readMaybeSealed(mf).toString('utf8')))
     const p = cache[mf].originalPositionFor({ line: +l, column: +c - 1 })
     return p.line ? `${key}:${p.line}:${p.column + 1}${p.name ? ` (${p.name})` : ''}` : m
   })

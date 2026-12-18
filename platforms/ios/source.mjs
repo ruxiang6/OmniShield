@@ -1,4 +1,5 @@
 // iOS / macOS（Objective-C、Swift）源码工程加固：复制工程 → 逐文件变换 → 注入运行时防护 → 编译验证（失败自动回滚出错处再编）
+import { writeMaybeSealed } from '../../core/secure-store.mjs'
 import { execFileSync, spawnSync } from 'child_process'
 import { cpSync, existsSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'fs'
 import { basename, dirname, join, relative, resolve } from 'path'
@@ -128,7 +129,7 @@ export async function hardenIosSource(input, policy, opts = {}) {
       const chk = opts.verify === false ? { ok: true } : build(join(outDir, proj), join(outDir, '.shield-sym'), opts)
       rmSync(join(outDir, '.shield-sym'), { recursive: true, force: true })
       if (chk.ok) {
-        writeFileSync(join(buildDir(buildId), 'symbols.json'), JSON.stringify(Object.fromEntries(Object.entries(sym.map).map(([a, b]) => [b, a])), null, 1))
+        writeMaybeSealed(join(buildDir(buildId), 'symbols.json'), JSON.stringify(Object.fromEntries(Object.entries(sym.map).map(([a, b]) => [b, a])), null, 1))
         log.ok(`符号混淆：${sym.stats.symbols} 个类 / 协议 / 方法名改为随机名（${sym.stats.refs} 处引用），系统 / 第三方 / 字符串与界面引用到的名字保留 ${Object.values(sym.stats.kept).reduce((a, b) => a + b, 0)} 个；映射表已存入构建记录`)
       } else {
         files.forEach((f, i) => (f.src = before[i]))
