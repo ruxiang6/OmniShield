@@ -1,0 +1,9 @@
+plugins { id 'application' }
+repositories { mavenCentral() }
+dependencies {
+  implementation 'com.github.zhkl0228:unidbg-android:0.9.8'
+  implementation 'com.github.zhkl0228:unidbg-unicorn2:0.9.8'
+  implementation 'com.github.zhkl0228:unidbg-dynarmic:0.9.8'
+}
+java { toolchain { languageVersion = JavaLanguageVersion.of(17) } }
+application { mainClass = 'Emu' }
