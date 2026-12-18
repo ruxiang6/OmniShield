@@ -26,7 +26,7 @@ function builderCli() {
   throw new Error('找不到 electron-builder：在引擎目录执行 npm install -D electron-builder')
 }
 // 引擎里随客户端发布的内容（测试、构建记录、报告、证书、文档、部署脚本以外）
-const ENGINE = ['shield.mjs', 'policy.json', 'package.json', 'core', 'platforms', 'server', 'vendor', 'bin', 'hvigor-plugin', 'xcode-plugin', 'android-plugin', 'deploy/client/main.cjs', 'LICENSE'] // bin：LLVM 编译器级混淆（omni-clang）
+const ENGINE = ['shield.mjs', 'policy.json', 'package.json', 'core', 'platforms', 'server', 'vendor', 'bin', 'hvigor-plugin', 'xcode-plugin', 'android-plugin', 'sdk', 'deploy/client/main.cjs', 'LICENSE'] // bin：LLVM 编译器级混淆（omni-clang）
 // 引擎来源：发布用的商业版引擎（scripts/build-engine.mjs：去内部资料 + 交付保护——闭源实现与核心 C 源码加密、授权相关文件强混淆），不直接拷开发仓库
 //   开源仓库里没有 build-engine.mjs（开源版没有需要保护的闭源实现）：直接用仓库本身
 const hasRel = existsSync(join(ROOT, 'scripts', 'build-engine.mjs'))
