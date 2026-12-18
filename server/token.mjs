@@ -129,12 +129,22 @@ export function createTokenService(deps) {
       const peer = createPublicKey({ key: Buffer.from(String(body.eph || ''), 'base64'), format: 'der', type: 'spki' })
       const eph = peer.asymmetricKeyType === 'ec' ? generateKeyPairSync('ec', { namedCurve: 'prime256v1' }) : generateKeyPairSync('x25519')
       const shared = diffieHellman({ privateKey: eph.privateKey, publicKey: peer })
-      const kk = Buffer.from(hkdfSync('sha256', shared, Buffer.from(jti), Buffer.from('slb-token/wrap'), 32))
-      const iv = randomBytes(12)
-      const c = createCipheriv('aes-256-gcm', kk, iv)
-      c.setAAD(Buffer.from(jti))
-      const ct = Buffer.concat([c.update(sk), c.final()])
-      skEnc = Buffer.concat([iv, c.getAuthTag(), ct]).toString('base64')
+      if (body.wrap === 'ctr-hmac') {
+        // iOS（Objective-C 没有公开的 AES-GCM）：AES-256-CTR + HMAC-SHA256；布局 iv(16) | tag(32) | 密文，tag = HMAC(mk, iv ‖ 密文)
+        const ek = Buffer.from(hkdfSync('sha256', shared, Buffer.from(jti), Buffer.from('slb-token/wrap-ctr-e'), 32))
+        const mk = Buffer.from(hkdfSync('sha256', shared, Buffer.from(jti), Buffer.from('slb-token/wrap-ctr-m'), 32))
+        const iv = randomBytes(16)
+        const c = createCipheriv('aes-256-ctr', ek, iv)
+        const ct = Buffer.concat([c.update(sk), c.final()])
+        skEnc = Buffer.concat([iv, createHmac('sha256', mk).update(iv).update(ct).digest(), ct]).toString('base64')
+      } else {
+        const kk = Buffer.from(hkdfSync('sha256', shared, Buffer.from(jti), Buffer.from('slb-token/wrap'), 32))
+        const iv = randomBytes(12)
+        const c = createCipheriv('aes-256-gcm', kk, iv)
+        c.setAAD(Buffer.from(jti))
+        const ct = Buffer.concat([c.update(sk), c.final()])
+        skEnc = Buffer.concat([iv, c.getAuthTag(), ct]).toString('base64')
+      }
       deps.event({ type: 'token-issue', device: body.device, buildId: body.buildId, dev: claims.dev, lvl: claims.lvl })
       return { ok: true, token, exp: claims.exp, eph: eph.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'), sk: skEnc }
     } catch {

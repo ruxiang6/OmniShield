@@ -70,6 +70,128 @@ static void __slbg_rn_${id}(void) {
 `
 }
 
+/**
+ * 应用完整性令牌（iOS / macOS 安装包模式）：向风控服务器申领令牌，业务经 SLBIntegrity 类（按类名动态查找，不用链接）取请求头。
+ * P-256 ECDH（Security 框架）收会话密钥（服务端用 AES-256-CTR + HMAC 包装：Objective-C 没有公开的 AES-GCM）
+ */
+function tokenGuard(id) {
+  return `
+static NSString *__slbg_ittok_${id};
+static NSData *__slbg_itsk_${id};
+static long long __slbg_itexp_${id}, __slbg_itlast_${id};
+static NSObject *__slbg_itlock_${id};
+static NSData *__slbg_hkdf_${id}(NSData *ikm, NSData *salt, NSString *info) {
+  uint8_t prk[32], out[32];
+  CCHmac(kCCHmacAlgSHA256, salt.bytes, salt.length, ikm.bytes, ikm.length, prk);
+  NSMutableData *t = [[info dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];
+  uint8_t one = 1;
+  [t appendBytes:&one length:1];
+  CCHmac(kCCHmacAlgSHA256, prk, 32, t.bytes, t.length, out);
+  return [NSData dataWithBytes:out length:32];
+}
+static NSData *__slbg_b64u_${id}(NSString *s) {
+  NSString *t = [[s stringByReplacingOccurrencesOfString:@"-" withString:@"+"] stringByReplacingOccurrencesOfString:@"_" withString:@"/"];
+  while (t.length % 4) t = [t stringByAppendingString:@"="];
+  return [[NSData alloc] initWithBase64EncodedString:t options:0];
+}
+static BOOL __slbg_itfetch_${id}(void) {
+  @synchronized(__slbg_itlock_${id}) {
+    long long now = (long long)([NSDate date].timeIntervalSince1970 * 1000);
+    if (__slbg_ittok_${id} && now < __slbg_itexp_${id} - (__slbg_itexp_${id} - __slbg_itlast_${id}) / 5) return YES;
+    NSDictionary *ka = @{(__bridge id)kSecAttrKeyType : (__bridge id)kSecAttrKeyTypeECSECPrimeRandom, (__bridge id)kSecAttrKeySizeInBits : @256};
+    SecKeyRef priv = SecKeyCreateRandomKey((__bridge CFDictionaryRef)ka, NULL);
+    if (!priv) return NO;
+    SecKeyRef pub = SecKeyCopyPublicKey(priv);
+    NSData *raw = CFBridgingRelease(SecKeyCopyExternalRepresentation(pub, NULL));
+    CFRelease(pub);
+    /* P-256 公钥：SPKI DER = 固定前缀 + 04|X|Y */
+    static const uint8_t spki[26] = {0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00};
+    NSMutableData *der = [NSMutableData dataWithBytes:spki length:26];
+    [der appendData:raw];
+    NSMutableArray *risks = [NSMutableArray array];
+    @synchronized(__slbg_fired_${id}) {
+      for (NSString *k in __slbg_fired_${id}) [risks addObject:[NSString stringWithFormat:@"I%02d", [[k componentsSeparatedByString:@"|"].firstObject intValue]]];
+    }
+    NSDictionary *r = __slbg_call_${id}(@"/api/v1/token", @{@"eph" : [der base64EncodedStringWithOptions:0], @"wrap" : @"ctr-hmac", @"risks" : risks}, 10);
+    if (![r[@"ok"] boolValue]) { CFRelease(priv); return NO; }
+    NSString *tok = r[@"token"];
+    NSArray *parts = [tok componentsSeparatedByString:@"."];
+    NSDictionary *cl = parts.count == 3 ? [NSJSONSerialization JSONObjectWithData:__slbg_b64u_${id}(parts[1]) options:0 error:nil] : nil;
+    NSString *jti = cl[@"jti"];
+    NSData *sder = [[NSData alloc] initWithBase64EncodedString:r[@"eph"] ?: @"" options:0];
+    NSData *blob = [[NSData alloc] initWithBase64EncodedString:r[@"sk"] ?: @"" options:0];
+    if (!jti || sder.length < 65 || blob.length != 16 + 32 + 32) { CFRelease(priv); return NO; }
+    NSDictionary *pa = @{(__bridge id)kSecAttrKeyType : (__bridge id)kSecAttrKeyTypeECSECPrimeRandom, (__bridge id)kSecAttrKeyClass : (__bridge id)kSecAttrKeyClassPublic, (__bridge id)kSecAttrKeySizeInBits : @256};
+    SecKeyRef spub = SecKeyCreateWithData((__bridge CFDataRef)[sder subdataWithRange:NSMakeRange(sder.length - 65, 65)], (__bridge CFDictionaryRef)pa, NULL);
+    NSData *shared = spub ? CFBridgingRelease(SecKeyCopyKeyExchangeResult(priv, kSecKeyAlgorithmECDHKeyExchangeStandard, spub, (__bridge CFDictionaryRef)@{}, NULL)) : nil;
+    if (spub) CFRelease(spub);
+    CFRelease(priv);
+    if (shared.length != 32) return NO;
+    NSData *salt = [jti dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *ek = __slbg_hkdf_${id}(shared, salt, @"slb-token/wrap-ctr-e"), *mk = __slbg_hkdf_${id}(shared, salt, @"slb-token/wrap-ctr-m");
+    const uint8_t *b = blob.bytes;
+    uint8_t mac[32], diff = 0;
+    CCHmacContext hc;
+    CCHmacInit(&hc, kCCHmacAlgSHA256, mk.bytes, 32);
+    CCHmacUpdate(&hc, b, 16);
+    CCHmacUpdate(&hc, b + 48, 32);
+    CCHmacFinal(&hc, mac);
+    for (int i = 0; i < 32; i++) diff |= mac[i] ^ b[16 + i];
+    if (diff) return NO;
+    uint8_t sk[32];
+    size_t moved = 0;
+    CCCryptorRef c = NULL;
+    if (CCCryptorCreateWithMode(kCCDecrypt, kCCModeCTR, kCCAlgorithmAES, ccNoPadding, b, ek.bytes, 32, NULL, 0, 0, kCCModeOptionCTR_BE, &c) != kCCSuccess) return NO;
+    CCCryptorUpdate(c, b + 48, 32, sk, 32, &moved);
+    CCCryptorRelease(c);
+    __slbg_itsk_${id} = [NSData dataWithBytes:sk length:32];
+    memset(sk, 0, 32);
+    __slbg_ittok_${id} = tok;
+    __slbg_itlast_${id} = (long long)([NSDate date].timeIntervalSince1970 * 1000);
+    __slbg_itexp_${id} = [r[@"exp"] longLongValue] ?: __slbg_itlast_${id} + 600000;
+    return YES;
+  }
+}
+/** 业务接口（类名固定，业务代码用 NSClassFromString(@"SLBIntegrity") 动态调用，未加固时找不到类即返回空） */
+@interface SLBIntegrity : NSObject
+@end
+@implementation SLBIntegrity
++ (BOOL)available { return YES; }
++ (NSString *)token {
+  long long now = (long long)([NSDate date].timeIntervalSince1970 * 1000);
+  if (!__slbg_ittok_${id} || now > __slbg_itexp_${id} - (__slbg_itexp_${id} - __slbg_itlast_${id}) / 5)
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ __slbg_itfetch_${id}(); });
+  return __slbg_ittok_${id} && now < __slbg_itexp_${id} ? __slbg_ittok_${id} : nil;
+}
++ (NSDictionary *)headersForMethod:(NSString *)method url:(NSURL *)url body:(NSData *)body {
+  NSString *tok = [self token];
+  if (!tok && !NSThread.isMainThread) {
+    __slbg_itfetch_${id}();
+    long long now = (long long)([NSDate date].timeIntervalSince1970 * 1000);
+    tok = __slbg_ittok_${id} && now < __slbg_itexp_${id} ? __slbg_ittok_${id} : nil;
+  }
+  NSData *sk = __slbg_itsk_${id};
+  if (!tok || !sk) return @{};
+  NSString *path = url.path.length ? url.path : @"/";
+  NSString *q = url.query;
+  if (q.length) path = [path stringByAppendingFormat:@"?%@", q];
+  long long ts = (long long)([NSDate date].timeIntervalSince1970 * 1000);
+  uint8_t h[32];
+  CC_SHA256(body.bytes, (CC_LONG)body.length, h);
+  NSMutableString *hx = [NSMutableString string];
+  for (int i = 0; i < 32; i++) [hx appendFormat:@"%02x", h[i]];
+  NSString *base = [NSString stringWithFormat:@"%lld\\n%@\\n%@\\n%@", ts, method.uppercaseString, path, hx];
+  NSData *bd = [base dataUsingEncoding:NSUTF8StringEncoding];
+  uint8_t mac[32];
+  CCHmac(kCCHmacAlgSHA256, sk.bytes, sk.length, bd.bytes, bd.length, mac);
+  NSString *sig = [[[[NSData dataWithBytes:mac length:32] base64EncodedStringWithOptions:0] stringByReplacingOccurrencesOfString:@"+" withString:@"-"] stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
+  sig = [sig stringByReplacingOccurrencesOfString:@"=" withString:@""];
+  return @{@"X-SLB-Integrity" : tok, @"X-SLB-Integrity-Sig" : [NSString stringWithFormat:@"%lld.%@", ts, sig]};
+}
+@end
+`
+}
+
 export function objcGuard(policy, buildId, extra = {}) {
   const id = randomBytes(3).toString('hex')
   const BLUR = policy.ios?.backgroundBlur === false ? 0 : 1
@@ -113,7 +235,7 @@ export function objcGuard(policy, buildId, extra = {}) {
 #include <mach-o/getsect.h>
 #include <crt_externs.h>
 #include <CommonCrypto/CommonDigest.h>
-${extra.rn ? '#include <CommonCrypto/CommonCrypto.h>\n#include <compression.h>\n' : ''}#import <Security/Security.h>
+${extra.rn || (extra.token && srv.url) ? '#include <CommonCrypto/CommonCrypto.h>\n' : ''}${extra.rn ? '#include <compression.h>\n' : ''}#import <Security/Security.h>
 #if TARGET_OS_IPHONE
 #import <UIKit/UIKit.h>
 #else
@@ -617,9 +739,9 @@ static void __slbg_location_${id}(void) {
     ((void (*)(id, SEL, id))orig)(me, s, d);
   }));
 }
-${extra.rn ? rnGuard(id, extra.rn) : ''}__attribute__((constructor)) static void __slbg_boot_${id}(void) {
+${extra.rn ? rnGuard(id, extra.rn) : ''}${extra.token && srv.url ? tokenGuard(id) : ''}__attribute__((constructor)) static void __slbg_boot_${id}(void) {
   __slbg_fired_${id} = [NSMutableSet set];
-${extra.rn ? `  __slbg_rn_${id}();\n` : ''}${srv.url ? `  __slbg_queue_${id} = [NSMutableArray array];
+${extra.rn ? `  __slbg_rn_${id}();\n` : ''}${extra.token && srv.url ? `  __slbg_itlock_${id} = [NSObject new];\n  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ __slbg_itfetch_${id}(); });\n` : ''}${srv.url ? `  __slbg_queue_${id} = [NSMutableArray array];
   @try { __slbg_applysigs_${id}([NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:__slbg_sigpath_${id}()] ?: [NSData data] options:0 error:nil]); } @catch (id e) {}
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ @autoreleasepool { __slbg_pull_${id}(); __slbg_flush_${id}(NO);${attest ? ` __slbg_attest_${id}();` : ''} } });` : ''}
   if (__slbg_acts_${id}[0] >= 4) {

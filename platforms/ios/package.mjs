@@ -112,7 +112,7 @@ export async function hardenIosPackage(input, policy, opts = {}) {
     }
     const integrity = policy.ios?.detections?.integrity?.action !== 'ignore' ? integrityManifest(app, info.CFBundleExecutable, bin, sls) : null
     if (integrity) integrity.skip.push(`Frameworks/${libName}`)
-    const src = transformFile(objcGuard(policy, buildId, { integrity, rn }), 'objc', { strings: new Set(), noCff: new Set(), noAll: new Set() }, {})
+    const src = transformFile(objcGuard(policy, buildId, { integrity, rn, token: !!policy.integrityToken?.enable }), 'objc', { strings: new Set(), noCff: new Set(), noAll: new Set() }, {})
     const srcFile = join(work, 'guard.m')
     writeFileSync(srcFile, src.code)
     const parts = []
@@ -139,6 +139,7 @@ export async function hardenIosPackage(input, policy, opts = {}) {
     if (parts.length > 1) execFileSync('xcrun', ['lipo', '-create', ...parts, '-output', lib])
     else writeFileSync(lib, readFileSync(parts[0]))
     if (integrity) findings.push({ level: 'ok', id: 'integrity', msg: `完整性清单：主程序代码段 ${Object.keys(integrity.text).length} 个架构 + 资源文件 ${Object.keys(integrity.files).length} 个（清单随防护库一起加密）；代码被打补丁、资源被替换 / 删除 / 加入即按 integrity 处置` })
+    if (policy.integrityToken?.enable) findings.push(policy.server?.url && policy.server?.serverEcPublicKey ? { level: 'ok', id: 'token', msg: '应用完整性令牌：防护库提供 SLBIntegrity（业务按类名动态调用 headersForMethod:url:body:），向风控服务器申领令牌，每个请求带令牌 + 请求签名' } : { level: 'warn', id: 'token', msg: '开启了完整性令牌（integrityToken.enable），但没配风控服务器（server.url / serverEcPublicKey）：SLBIntegrity 不可用' })
     findings.push({ level: 'ok', id: 'guard', msg: `运行时防护动态库 ${libName}：字符串加密 ${src.stats.strings} 处，平坦化 ${src.stats.cff} 段，虚假控制流 ${src.stats.op} 处` })
 
     // 2. 主程序注入 LC_LOAD_DYLIB
