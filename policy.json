@@ -466,6 +466,10 @@
     "_rn": "React Native 包加密：assets 里的 index.android.bundle 等（JS 或 Hermes 字节码）压缩加密后换名存放，原文件删除；运行时壳解密、原生核心接管 RN 读包从内存供给，明文不落盘。需要原生核心",
     "rn": {
       "encrypt": true
+    },
+    "_unity": "Unity IL2CPP：global-metadata.dat（全部类名 / 方法名 / 字符串常量）加密，运行时原生核心接管 libil2cpp 的读取在内存里解密，明文不落盘；需要原生核心。Mono 后端只提示改用 IL2CPP",
+    "unity": {
+      "encryptMetadata": true
     }
   },
   "ios": {

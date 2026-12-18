@@ -11,6 +11,7 @@ import { Pool, serialize, virtualizeSmali, vmpMatcher } from './vmp.mjs'
 import { flattenSmali } from './cff.mjs'
 import { unzipTo } from '../../core/cli.mjs'
 import { patchRnLoaders } from './rn.mjs'
+import { patchUnityLoads } from './unity.mjs'
 import { gradeAssets, dotted as dottedCls, LIB_EXCLUDE as ASSET_LIB_EXCLUDE } from './assets.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -173,6 +174,13 @@ export function encryptDexStrings(t, input, work, opts = {}) {
     for (const f of walk(join(sm, d))) {
       const rel = relative(join(sm, d), f).replace(/\\/g, '/')
       // React Native 包加密：RN 读包的 JNI 调用前插入壳调用（RN 属第三方库，其余改写不做）
+      if (opts.unity && rel.startsWith('com/unity3d/')) {
+        const r = patchUnityLoads(readFileSync(f, 'utf8'), opts.unity)
+        if (r.n) {
+          writeFileSync(f, r.out)
+          stats.unity = (stats.unity || 0) + r.n
+        }
+      }
       if (opts.rn) {
         const r = patchRnLoaders(readFileSync(f, 'utf8'), opts.rn)
         if (r.n) {

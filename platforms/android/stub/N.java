@@ -44,6 +44,9 @@ final class N {
     /** React Native 包加密：登记内存里的明文包（plain 为 null 时只重新接管），接管已加载应用库的 AAsset 读取；返回本次改写的导入项数，负数失败 */
     static native int g(byte[] plain, String name);
 
+    /** Unity IL2CPP 元数据：交出密钥（ek ‖ mk，64 字节），接管应用库的 dlopen / open；返回改写的导入项数，负数失败 */
+    static native int u(byte[] key);
+
     /** 原生库的 ABI */
     static native String a();
 }

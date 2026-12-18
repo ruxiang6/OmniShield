@@ -747,6 +747,38 @@ public final class L {
      * 第一次解密 assets 里的密文交给原生核心；之后每次都让原生核心重新接管已加载的应用库（覆盖后加载的库），明文只在内存里
      */
     static byte[] rnKey;
+
+    /** Unity IL2CPP 元数据密钥交给原生核心并接管已加载的应用库（可重复调用，已接管的不重复改） */
+    static synchronized void unity() {
+        try {
+            if (cfg == null || !cfg.optBoolean("unity") || !N.ok || rnKey == null) return;
+            byte[] salt = "u".getBytes("UTF-8");
+            byte[] k = new byte[64];
+            System.arraycopy(hkdf(rnKey, salt, "slb-unity-meta-e"), 0, k, 0, 32);
+            System.arraycopy(hkdf(rnKey, salt, "slb-unity-meta-m"), 0, k, 32, 32);
+            if (cfg.optBoolean("debug")) N.u(new byte[2]); // 诊断（测试构建）：记录 hook 看到的路径
+            int r = N.u(k);
+            java.util.Arrays.fill(k, (byte) 0);
+            G.dbg("unity " + r);
+            if (cfg.optBoolean("debug")) {
+                // 诊断（测试构建）：3 秒后再看一次接管到的导入项数与元数据打开次数
+                new Thread(new Runnable() {
+                    public void run() {
+                        try {
+                            Thread.sleep(3000);
+                            G.dbg("unity later " + N.u(null) + " opens " + N.u(new byte[1]));
+                            byte[] dg = new byte[2048];
+                            int dn = N.u(dg);
+                            G.dbg("unity paths\n" + new String(dg, 0, Math.max(0, dn), "UTF-8"));
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }).start();
+            }
+        } catch (Throwable e) {
+            G.dbg("unity fail " + e);
+        }
+    }
     static final java.util.HashSet<String> rnDone = new java.util.HashSet<String>();
     static synchronized void rn(String url) {
         try {

@@ -22,6 +22,11 @@ public class A extends Application {
         G.hit(code, name, detail);
     }
 
+    /** Unity：UnityPlayer 每次加载原生库之后调用，让原生核心接管刚加载的库（IL2CPP 元数据在内存里解密） */
+    public static void u() {
+        L.unity();
+    }
+
     /** 应用完整性令牌（业务经 com.slbshield.Integrity 反射调用）：当前令牌，不阻塞 */
     public static String it() {
         return G.itToken();
