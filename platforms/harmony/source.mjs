@@ -423,8 +423,32 @@ function injectGuard(root, policy, buildId) {
   if (!onCreate) return null
   src = src.slice(0, onCreate.index + onCreate[0].length) + '\n    SlbGuard.start(this.context);' + src.slice(onCreate.index + onCreate[0].length)
   writeFileSync(em.ability, imp + src)
+  integrityStubs(em.dir, gdir)
   return relative(root, join(gdir, 'SlbGuard.ets'))
 }
+
+/** 应用完整性令牌：entry 模块里带「@slb-integrity-stub」标记的 SlbIntegrity.ets（客户拷进去的占位实现）换成真实实现（调用防护代码） */
+let integrityReplaced = 0
+function integrityStubs(modDir, gdir) {
+  integrityReplaced = 0
+  const walk = (d) => {
+    for (const e of readdirSync(d, { withFileTypes: true })) {
+      const p = join(d, e.name)
+      if (e.isDirectory()) {
+        if (!/^(build|oh_modules|\.hvigor|slbshield)$/.test(e.name)) walk(p)
+      } else if (e.name.endsWith('.ets') && readFileSync(p, 'utf8').startsWith('// @slb-integrity-stub')) {
+        const rel = relative(dirname(p), join(gdir, 'SlbGuard')).replace(/\\/g, '/')
+        writeFileSync(
+          p,
+          `// SLB-Shield 应用完整性令牌（加固时生成的真实实现）\nimport { SlbGuard } from '${rel.startsWith('.') ? rel : './' + rel}';\n\nexport class SlbIntegrity {\n  static available(): boolean {\n    return true;\n  }\n\n  static token(): string {\n    return SlbGuard.itToken();\n  }\n\n  static async headers(method: string, target: string, body: Uint8Array): Promise<Record<string, string>> {\n    return await SlbGuard.itHeaders(method, target, body);\n  }\n}\n`
+        )
+        integrityReplaced++
+      }
+    }
+  }
+  walk(join(modDir, 'src', 'main', 'ets'))
+}
+export const integrityStats = () => integrityReplaced
 
 /** 打开官方 ArkGuard（名称混淆 / 压缩 / 删日志），与源到源变换叠加；已有配置则不动 */
 /**
@@ -613,6 +637,10 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
   // 原文字符串样本（用于产物复检）
   const files = findFiles(outDir, (p) => /\.(ets|ts)$/.test(p) && !p.endsWith('.d.ts') && !SKIP.test(relative(outDir, p)) && /\/src\/main\//.test(p) && !/hvigorfile\.ts$/.test(p)).map((p) => ({ path: p, rel: relative(outDir, p), ex: { strings: new Set(), noCff: new Set(), noAll: new Set() } }))
   const guardRel = P.guard !== false ? injectGuard(outDir, policy, buildId) : null
+  if (guardRel && integrityStats()) {
+    if (policy.integrityToken?.enable && policy.server?.url) log.ok(`应用完整性令牌：${integrityStats()} 个 SlbIntegrity 占位实现换成真实实现，运行时向风控服务器申领令牌，每个请求带令牌 + 请求签名`)
+    else log.warn('业务代码带 SlbIntegrity，但没有开启完整性令牌（integrityToken.enable）或没配风控服务器（server.url）：headers() 返回空表')
+  }
   if (guardRel && !files.some((f) => f.rel === guardRel)) files.push({ path: join(outDir, guardRel), rel: guardRel, ex: { strings: new Set(), noCff: new Set(), noAll: new Set() } })
   for (const f of files) {
     f.src = readFileSync(f.path, 'utf8')
@@ -982,7 +1010,15 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
     if (P.privacy !== false) for (const h of result.haps) for (const x of privacyOfHap(h, P)) findings.push({ level: x.level === 'ok' ? 'ok' : 'warn', id: x.id, msg: `合规：${x.msg}` })
   }
   for (const x of findings) log[x.level === 'warn' ? 'warn' : 'ok'](x.msg)
-  const rec = { buildId, platform: 'harmony-source', createdAt: new Date().toISOString(), app: { name: basename(input) }, output: outDir, totals, expect: P.fingerprint ? { fingerprint: P.fingerprint } : {}, secrets: {}, platforms: {}, detections: Object.fromEntries(Object.entries(P.detections || {}).filter(([k, v]) => !k.startsWith('_') && v && v.action).map(([k, v]) => [k, v.action])) }
+  // 应用标识用 bundleName（完整性令牌的受众、三端一致性按应用归组都靠它；与安卓包名 / iOS Bundle ID 对齐），工程目录名另存
+  const bundleName = (() => {
+    try {
+      return /"bundleName"\s*:\s*"([^"]+)"/.exec(readFileSync(join(outDir, 'AppScope', 'app.json5'), 'utf8'))?.[1] || ''
+    } catch {
+      return ''
+    }
+  })()
+  const rec = { buildId, platform: 'harmony-source', createdAt: new Date().toISOString(), app: { name: bundleName || basename(input), dir: basename(input) }, output: outDir, totals, expect: P.fingerprint ? { fingerprint: P.fingerprint } : {}, secrets: {}, platforms: {}, detections: Object.fromEntries(Object.entries(P.detections || {}).filter(([k, v]) => !k.startsWith('_') && v && v.action).map(([k, v]) => [k, v.action])) }
   saveBuild(rec)
   // 崩溃堆栈还原（H-07）：每个文件的「加固后行 → 原文行」映射、局部改名表，以及编译器生成的 sourceMaps 与 ArkGuard 名称缓存
   try {

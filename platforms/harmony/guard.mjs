@@ -102,6 +102,7 @@ import display from '@ohos.display';
 import accessibility from '@ohos.accessibility';
 import cryptoFramework from '@ohos.security.cryptoFramework';
 import util from '@ohos.util';
+import url from '@ohos.url';
 import notificationManager from '@ohos.notificationManager';
 import systemDateTime from '@ohos.systemDateTime';
 import pasteboard from '@ohos.pasteboard';
@@ -128,7 +129,14 @@ class SlbAttest {
   unavailable: string = '';
 }
 
+class SlbTok {
+  eph: string = '';
+  risks: string[] = [];
+}
+
 class SlbBody {
+  eph: string = '';
+  risks: string[] = [];
   buildId: string = '';
   nonce: string = '';
   challenge: string = '';
@@ -167,8 +175,16 @@ interface SlbPolicy {
   sigs?: SlbSigs;
 }
 
+interface SlbClaims {
+  jti: string;
+}
+
 interface SlbData {
   nonce: string;
+  token?: string;
+  eph?: string;
+  sk?: string;
+  exp?: number;
   policy?: SlbPolicy;
   challenge?: string;
   ok?: boolean;
@@ -247,7 +263,12 @@ export class SlbGuard {
       setTimeout((): void => {
         SlbGuard.pullPolicy();
         SlbGuard.flush();
-      }, 2500);${attest ? `
+      }, 2500);
+      if (SlbGuard.tokenOn) {
+        setTimeout((): void => {
+          SlbGuard.itFetch();
+        }, 3000);
+      }${attest ? `
       setTimeout((): void => {
         SlbGuard.attest();
       }, 3500);` : ''}
@@ -562,8 +583,12 @@ export class SlbGuard {
   }
 
   /** 调用服务端：响应须带 ECDSA P-256 签名且回显本次随机数，验签通过才采信 */
-  private static async call(api: string, events: SlbEvent[], extra?: SlbAttest): Promise<SlbData | undefined> {
+  private static async call(api: string, events: SlbEvent[], extra?: SlbAttest, tk?: SlbTok): Promise<SlbData | undefined> {
     const b: SlbBody = new SlbBody();
+    if (tk !== undefined) {
+      b.eph = tk.eph;
+      b.risks = tk.risks;
+    }
     if (extra !== undefined) {
       b.challenge = extra.challenge;
       b.token = extra.token;
@@ -782,6 +807,141 @@ ${attest ? `  /**
     setTimeout((): void => {
       new process.ProcessManager().exit(0);
     }, 300);
+  }
+
+  // ── 应用完整性令牌：向风控服务器申领（ECC256 密钥协商收会话密钥），业务经 SlbIntegrity 取请求头 ──
+  private static tokenOn: boolean = ${policy.integrityToken?.enable && url ? 'true' : 'false'};
+  private static itTok: string = '';
+  private static itSk: Uint8Array = new Uint8Array(0);
+  private static itExp: number = 0;
+  private static itLast: number = 0;
+  private static itBusy: Promise<boolean> | undefined = undefined;
+
+  private static utf8(s: string): Uint8Array {
+    return new util.TextEncoder().encodeInto(s);
+  }
+
+  private static async hmac(key: Uint8Array, data: Uint8Array): Promise<Uint8Array> {
+    const k: cryptoFramework.SymKey = await cryptoFramework.createSymKeyGenerator('HMAC').convertKey({ data: key });
+    const m: cryptoFramework.Mac = cryptoFramework.createMac('SHA256');
+    await m.init(k);
+    await m.update({ data: data });
+    return (await m.doFinal()).data;
+  }
+
+  private static async hkdf(ikm: Uint8Array, salt: Uint8Array, info: string): Promise<Uint8Array> {
+    const prk: Uint8Array = await SlbGuard.hmac(salt, ikm);
+    const inf: Uint8Array = SlbGuard.utf8(info);
+    const t: Uint8Array = new Uint8Array(inf.length + 1);
+    t.set(inf, 0);
+    t[inf.length] = 1;
+    return await SlbGuard.hmac(prk, t);
+  }
+
+  static itFetch(): Promise<boolean> {
+    if (SlbGuard.itBusy !== undefined) {
+      return SlbGuard.itBusy;
+    }
+    const p: Promise<boolean> = SlbGuard.itFetch0().then((ok: boolean): boolean => {
+      SlbGuard.itBusy = undefined;
+      return ok;
+    });
+    SlbGuard.itBusy = p;
+    return p;
+  }
+
+  private static async itFetch0(): Promise<boolean> {
+    if (!SlbGuard.tokenOn) {
+      return false;
+    }
+    const now: number = Date.now();
+    if (SlbGuard.itTok.length > 0 && now < SlbGuard.itExp - (SlbGuard.itExp - SlbGuard.itLast) / 5) {
+      return true;
+    }
+    try {
+      const gen: cryptoFramework.AsyKeyGenerator = cryptoFramework.createAsyKeyGenerator('ECC256');
+      const kp: cryptoFramework.KeyPair = await gen.generateKeyPair();
+      const b64: util.Base64Helper = new util.Base64Helper();
+      const t: SlbTok = new SlbTok();
+      t.eph = b64.encodeToStringSync(kp.pubKey.getEncoded().data);
+      SlbGuard.fired.forEach((k: string): void => {
+        const det: number = parseInt(k.split('|')[0]);
+        t.risks.push('H' + (det < 10 ? '0' : '') + det.toString());
+      });
+      const d: SlbData | undefined = await SlbGuard.call('/api/v1/token', [], undefined, t);
+      if (d === undefined || d.ok !== true || d.token === undefined || d.eph === undefined || d.sk === undefined) {
+        SlbGuard.log('token ' + (d === undefined ? 'no-response' : (d.reason ?? '')));
+        return false;
+      }
+      const tok: string = d.token;
+      let p: string = tok.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+      while (p.length % 4 !== 0) {
+        p += '=';
+      }
+      const cl: SlbClaims = JSON.parse(new util.TextDecoder().decodeToString(b64.decodeSync(p))) as SlbClaims;
+      const spub: cryptoFramework.KeyPair = await gen.convertKey({ data: b64.decodeSync(d.eph) }, null);
+      const ka: cryptoFramework.KeyAgreement = cryptoFramework.createKeyAgreement('ECC256');
+      const shared: cryptoFramework.DataBlob = await ka.generateSecret(kp.priKey, spub.pubKey);
+      const salt: Uint8Array = SlbGuard.utf8(cl.jti);
+      const kk: Uint8Array = await SlbGuard.hkdf(shared.data, salt, 'slb-token/wrap');
+      // 包装格式 iv(12) | tag(16) | 密文（AES-256-GCM，附加数据 = jti）
+      const blob: Uint8Array = b64.decodeSync(d.sk);
+      const key: cryptoFramework.SymKey = await cryptoFramework.createSymKeyGenerator('AES256').convertKey({ data: kk });
+      const c: cryptoFramework.Cipher = cryptoFramework.createCipher('AES256|GCM|NoPadding');
+      const spec: cryptoFramework.GcmParamsSpec = { iv: { data: blob.slice(0, 12) }, aad: { data: salt }, authTag: { data: blob.slice(12, 28) }, algName: 'GcmParamsSpec' };
+      await c.init(cryptoFramework.CryptoMode.DECRYPT_MODE, key, spec);
+      const sk: cryptoFramework.DataBlob = await c.doFinal({ data: blob.slice(28) });
+      SlbGuard.itSk = sk.data;
+      SlbGuard.itTok = tok;
+      SlbGuard.itLast = Date.now();
+      SlbGuard.itExp = d.exp ?? SlbGuard.itLast + 600000;
+      SlbGuard.log('token ok');
+      return true;
+    } catch (e) {
+      SlbGuard.log('token error ' + JSON.stringify(e));
+      return false;
+    }
+  }
+
+  /** 当前令牌（不等待；快过期时后台刷新）；没有可用令牌返回空串 */
+  static itToken(): string {
+    const now: number = Date.now();
+    if (SlbGuard.tokenOn && (SlbGuard.itTok.length === 0 || now > SlbGuard.itExp - (SlbGuard.itExp - SlbGuard.itLast) / 5)) {
+      SlbGuard.itFetch();
+    }
+    return SlbGuard.itTok.length > 0 && now < SlbGuard.itExp ? SlbGuard.itTok : '';
+  }
+
+  /** 给一个请求生成请求头（令牌 + 请求签名）；没有令牌时先申领（最多一次网络请求），仍没有则返回空表 */
+  static async itHeaders(method: string, target: string, body: Uint8Array): Promise<Record<string, string>> {
+    const out: Record<string, string> = {};
+    let tok: string = SlbGuard.itToken();
+    if (tok.length === 0 && SlbGuard.tokenOn) {
+      await SlbGuard.itFetch();
+      tok = SlbGuard.itTok.length > 0 && Date.now() < SlbGuard.itExp ? SlbGuard.itTok : '';
+    }
+    if (tok.length === 0) {
+      return out;
+    }
+    try {
+      const u: url.URL = url.URL.parseURL(target);
+      const path: string = (u.pathname.length > 0 ? u.pathname : '/') + (u.search.length > 0 ? u.search : '');
+      const md: cryptoFramework.Md = cryptoFramework.createMd('SHA256');
+      await md.update({ data: body });
+      const h: Uint8Array = (await md.digest()).data;
+      let hx: string = '';
+      h.forEach((x: number): void => {
+        hx += (x < 16 ? '0' : '') + x.toString(16);
+      });
+      const ts: number = Date.now();
+      const mac: Uint8Array = await SlbGuard.hmac(SlbGuard.itSk, SlbGuard.utf8(ts.toString() + '\\n' + method.toUpperCase() + '\\n' + path + '\\n' + hx));
+      const sig: string = new util.Base64Helper().encodeToStringSync(mac).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
+      out['X-SLB-Integrity'] = tok;
+      out['X-SLB-Integrity-Sig'] = ts.toString() + '.' + sig;
+    } catch (e) {
+      SlbGuard.log('token headers error ' + JSON.stringify(e));
+    }
+    return out;
   }
 
   private static hit(det: number, detail: string): void {
