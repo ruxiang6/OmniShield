@@ -13,6 +13,63 @@ const JB_PATHS = ['/Applications/Cydia.app', '/Applications/Sileo.app', '/Applic
 const acts = (policy) => DETS.map((d) => ACTIONS[policy.ios?.detections?.[d]?.action ?? 'report'] ?? 2)
 const msgs = (policy) => policy.runtime.messages
 
+/** React Native 包解密（iOS 安装包模式）：替换 RCTJavaScriptLoader 读本地包的方法，读占位文件时从加密资源解出明文交给 RN */
+function rnGuard(id, rn) {
+  const mask = randomBytes(64)
+  const km = Buffer.concat([rn.ek, rn.mk]).map((b, i) => b ^ mask[i])
+  const arr = (b) => [...b].map((x) => '0x' + x.toString(16)).join(',')
+  const names = Object.entries(rn.map).map(([n, b]) => `  if ([name isEqualToString:@${JSON.stringify(n)}]) blob = @${JSON.stringify(b)};`).join('\n')
+  return `
+static NSData *__slbg_rnopen_${id}(NSString *path) {
+  NSString *name = path.lastPathComponent, *blob = nil;
+${names}
+  if (!blob) return nil;
+  NSData *d = [NSData dataWithContentsOfFile:[[path stringByDeletingLastPathComponent] stringByAppendingPathComponent:blob]];
+  if (d.length < 61) return nil;
+  const uint8_t *p = (const uint8_t *)d.bytes;
+  if (memcmp(p, "SLBR1", 5) != 0) return nil;
+  static const uint8_t km[64] = {${arr(km)}}, mm[64] = {${arr(mask)}};
+  uint8_t k[64], mac[32], diff = 0;
+  for (int i = 0; i < 64; i++) k[i] = km[i] ^ mm[i];
+  CCHmacContext hc;
+  CCHmacInit(&hc, kCCHmacAlgSHA256, k + 32, 32);
+  CCHmacUpdate(&hc, p + 5, 24);
+  CCHmacUpdate(&hc, p + 61, d.length - 61);
+  CCHmacFinal(&hc, mac);
+  for (int i = 0; i < 32; i++) diff |= mac[i] ^ p[29 + i];
+  if (diff) { memset(k, 0, sizeof(k)); __slbg_hit_${id}(12, @"rn-bundle"); return nil; }
+  size_t n = d.length - 61, moved = 0;
+  NSMutableData *z = [NSMutableData dataWithLength:n];
+  CCCryptorRef c = NULL;
+  CCCryptorStatus st = CCCryptorCreateWithMode(kCCDecrypt, kCCModeCTR, kCCAlgorithmAES, ccNoPadding, p + 5, k, 32, NULL, 0, 0, kCCModeOptionCTR_BE, &c);
+  memset(k, 0, sizeof(k));
+  if (st != kCCSuccess) return nil;
+  CCCryptorUpdate(c, p + 61, n, z.mutableBytes, n, &moved);
+  CCCryptorRelease(c);
+  uint64_t olen = 0;
+  for (int i = 7; i >= 0; i--) olen = (olen << 8) | p[21 + i];
+  NSMutableData *out = [NSMutableData dataWithLength:(NSUInteger)olen];
+  size_t got = compression_decode_buffer((uint8_t *)out.mutableBytes, (size_t)olen, (const uint8_t *)z.bytes, moved, NULL, COMPRESSION_ZLIB);
+  memset(z.mutableBytes, 0, z.length);
+  return got == olen ? out : nil;
+}
+static void __slbg_rn_${id}(void) {
+  Class c = NSClassFromString(@"RCTJavaScriptLoader");
+  SEL s = NSSelectorFromString(@"attemptSynchronousLoadOfBundleAtURL:sourceLength:error:");
+  Method m = c ? class_getClassMethod(c, s) : NULL;
+  if (!m) return;
+  IMP orig = method_getImplementation(m);
+  method_setImplementation(m, imp_implementationWithBlock(^NSData *(id me, NSURL *url, int64_t *len, NSError **err) {
+    if (url.isFileURL) {
+      NSData *d = __slbg_rnopen_${id}(url.path);
+      if (d) { if (len) *len = (int64_t)d.length; return d; }
+    }
+    return ((NSData * (*)(id, SEL, NSURL *, int64_t *, NSError **))orig)(me, s, url, len, err);
+  }));
+}
+`
+}
+
 export function objcGuard(policy, buildId, extra = {}) {
   const id = randomBytes(3).toString('hex')
   const BLUR = policy.ios?.backgroundBlur === false ? 0 : 1
@@ -56,7 +113,7 @@ export function objcGuard(policy, buildId, extra = {}) {
 #include <mach-o/getsect.h>
 #include <crt_externs.h>
 #include <CommonCrypto/CommonDigest.h>
-#import <Security/Security.h>
+${extra.rn ? '#include <CommonCrypto/CommonCrypto.h>\n#include <compression.h>\n' : ''}#import <Security/Security.h>
 #if TARGET_OS_IPHONE
 #import <UIKit/UIKit.h>
 #else
@@ -560,9 +617,9 @@ static void __slbg_location_${id}(void) {
     ((void (*)(id, SEL, id))orig)(me, s, d);
   }));
 }
-__attribute__((constructor)) static void __slbg_boot_${id}(void) {
+${extra.rn ? rnGuard(id, extra.rn) : ''}__attribute__((constructor)) static void __slbg_boot_${id}(void) {
   __slbg_fired_${id} = [NSMutableSet set];
-${srv.url ? `  __slbg_queue_${id} = [NSMutableArray array];
+${extra.rn ? `  __slbg_rn_${id}();\n` : ''}${srv.url ? `  __slbg_queue_${id} = [NSMutableArray array];
   @try { __slbg_applysigs_${id}([NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:__slbg_sigpath_${id}()] ?: [NSData data] options:0 error:nil]); } @catch (id e) {}
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ @autoreleasepool { __slbg_pull_${id}(); __slbg_flush_${id}(NO);${attest ? ` __slbg_attest_${id}();` : ''} } });` : ''}
   if (__slbg_acts_${id}[0] >= 4) {

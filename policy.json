@@ -531,7 +531,11 @@
       "autoMax": 30
     },
     "_stripSymbols": "安装包模式去掉主程序的本地符号（逆向工具里看不到函数名；在代码虚拟化之后做）",
-    "stripSymbols": true
+    "stripSymbols": true,
+    "_rn": "React Native 包加密（安装包模式）：main.jsbundle 等压缩加密成随机名资源，原位置留占位文件；防护库接管 RCTJavaScriptLoader 读包，内存里解密交给 RN，明文不落盘",
+    "rn": {
+      "encrypt": true
+    }
   },
   "harmony": {
     "_说明": "鸿蒙 ArkTS 源码加固策略（源到源，遵守华为规则：不加壳、不改 .abc）。arkGuard 叠加官方名称混淆；fingerprint 填正式签名证书指纹后启用重签名检测（H04）",

@@ -100,9 +100,19 @@ export async function hardenIosPackage(input, policy, opts = {}) {
 
     // 1. 运行时防护 → 字符串加密 + 平坦化 → 按切片编译动态库
     const libName = `lib${randomBytes(4).toString('hex')}.dylib`
+    // React Native 包加密：在生成完整性清单前处理（清单记录占位文件与密文资源）
+    let rn = null
+    if (policy.ios?.rn?.encrypt !== false) {
+      const { encryptIosRnBundles } = await import('./rn.mjs')
+      rn = encryptIosRnBundles(app)
+      if (rn) {
+        findings.push({ level: 'ok', id: 'rn', msg: `React Native 包加密：${rn.bundles.map((b) => `${b.name}（${b.kind === 'hermes' ? 'Hermes 字节码' : 'JS'}，${(b.size / 1024).toFixed(0)} KB）`).join('、')} 压缩加密成随机名资源，原位置只留占位文件；防护库接管 RCTJavaScriptLoader 读包，在内存里校验解密后交给 RN，明文不落盘，密文被改按 integrity 处置` })
+        if (rn.bundles.some((b) => b.kind === 'js')) findings.push({ level: 'warn', id: 'rn', msg: 'React Native 包是 JS 文本（未启用 Hermes）：解密后内存里是明文 JS；建议启用 Hermes 或在打包前用 Metro 混淆插件' })
+      }
+    }
     const integrity = policy.ios?.detections?.integrity?.action !== 'ignore' ? integrityManifest(app, info.CFBundleExecutable, bin, sls) : null
     if (integrity) integrity.skip.push(`Frameworks/${libName}`)
-    const src = transformFile(objcGuard(policy, buildId, { integrity }), 'objc', { strings: new Set(), noCff: new Set(), noAll: new Set() }, {})
+    const src = transformFile(objcGuard(policy, buildId, { integrity, rn }), 'objc', { strings: new Set(), noCff: new Set(), noAll: new Set() }, {})
     const srcFile = join(work, 'guard.m')
     writeFileSync(srcFile, src.code)
     const parts = []
@@ -117,7 +127,7 @@ export async function hardenIosPackage(input, policy, opts = {}) {
         extra.push(join(work, 'vm.c'))
       }
       try {
-        execFileSync('xcrun', ['--sdk', sdk, 'clang', '-target', target, '-fobjc-arc', '-O2', '-w', '-dynamiclib', '-fvisibility=hidden', '-framework', 'Foundation', '-framework', 'Security', s.platform === 'macos' ? '-framework' : '-framework', s.platform === 'macos' ? 'AppKit' : 'UIKit', '-install_name', `@executable_path/Frameworks/${libName}`, srcFile, ...extra, '-o', o], { stdio: ['ignore', 'pipe', 'pipe'] })
+        execFileSync('xcrun', ['--sdk', sdk, 'clang', '-target', target, '-fobjc-arc', '-O2', '-w', '-dynamiclib', '-fvisibility=hidden', '-framework', 'Foundation', '-framework', 'Security', ...(rn ? ['-lcompression'] : []), s.platform === 'macos' ? '-framework' : '-framework', s.platform === 'macos' ? 'AppKit' : 'UIKit', '-install_name', `@executable_path/Frameworks/${libName}`, srcFile, ...extra, '-o', o], { stdio: ['ignore', 'pipe', 'pipe'] })
       } catch (e) {
         throw new Error(`防护库编译失败（${s.arch}）：${String(e.stderr || e.message).split('\n').filter((l) => /error/.test(l)).slice(0, 4).join(' | ')}`)
       }
