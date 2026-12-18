@@ -612,6 +612,55 @@ async function attest(opts) {
   return { ok: true, expiresAt: r.expiresAt, secrets }
 }
 
+// ── 应用完整性令牌：服务端核对度量 / 吊销 / 风险等级后签发；业务经 __slbShield.headers() 给请求加令牌 + 请求签名 ──
+const TK = { tok: '', sk: null, exp: 0, last: 0, busy: null }
+const tkFresh = () => TK.tok && now() < TK.exp - (TK.exp - TK.last) / 5
+
+function tokenFetch() {
+  if (!CFG.server.url) return Promise.resolve(false)
+  if (tkFresh()) return Promise.resolve(true)
+  if (TK.busy) return TK.busy
+  TK.busy = (async () => {
+    const eph = crypto.generateKeyPairSync('x25519')
+    const r = await call('/api/v1/token', { ...(await baseInfo()), eph: eph.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'), risks: [...new Set(S.events.map((e) => String(e.code)))].slice(0, 20) })
+    if (!r || !r.ok || !r.token) return false
+    const jti = JSON.parse(Buffer.from(String(r.token).split('.')[1], 'base64url').toString('utf8')).jti
+    const shared = crypto.diffieHellman({ privateKey: eph.privateKey, publicKey: crypto.createPublicKey({ key: Buffer.from(r.eph, 'base64'), format: 'der', type: 'spki' }) })
+    const kk = Buffer.from(crypto.hkdfSync('sha256', shared, Buffer.from(jti), Buffer.from('slb-token/wrap'), 32))
+    const b = Buffer.from(r.sk, 'base64')
+    const d = crypto.createDecipheriv('aes-256-gcm', kk, b.subarray(0, 12))
+    d.setAAD(Buffer.from(jti))
+    d.setAuthTag(b.subarray(12, 28))
+    TK.sk = Buffer.concat([d.update(b.subarray(28)), d.final()])
+    TK.tok = r.token
+    TK.last = now()
+    TK.exp = r.exp || TK.last + 600000
+    return true
+  })()
+    .catch(() => false)
+    .finally(() => {
+      TK.busy = null
+    })
+  return TK.busy
+}
+
+/** 当前令牌（不等待；快过期时后台刷新），没有可用令牌返回 null */
+function token() {
+  if (!tkFresh() && CFG.server.url) void tokenFetch()
+  return TK.tok && now() < TK.exp ? TK.tok : null
+}
+
+/** 给一个请求生成请求头（令牌 + 请求签名）；没有令牌时先申领，仍没有返回空对象 */
+async function headers(method, url, body) {
+  if (!token()) await tokenFetch()
+  if (!TK.tok || now() >= TK.exp || !TK.sk) return {}
+  const u = new URL(url)
+  const ts = now()
+  const bh = crypto.createHash('sha256').update(body == null ? Buffer.alloc(0) : Buffer.isBuffer(body) || body instanceof Uint8Array ? body : Buffer.from(String(body))).digest('hex')
+  const sig = crypto.createHmac('sha256', TK.sk).update(`${ts}\n${String(method).toUpperCase()}\n${u.pathname || '/'}${u.search || ''}\n${bh}`).digest('base64url')
+  return { 'X-SLB-Integrity': TK.tok, 'X-SLB-Integrity-Sig': `${ts}.${sig}` }
+}
+
 // ── 织入因子：业务函数入口里的轻量调用 ─────────────────────────────
 
 function installGuard() {
@@ -634,6 +683,8 @@ function installGuard() {
     events: () => S.events.slice(),
     measure: () => ({ ...S.measure }),
     attest,
+    token,
+    headers,
     report: (code, detail) => hit(String(code), 'app', detail)
   })
   if (!Object.prototype.hasOwnProperty.call(globalThis, '__slbShield'))
