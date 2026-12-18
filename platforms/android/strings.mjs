@@ -10,6 +10,7 @@ import { ensureDir, log } from '../../core/util.mjs'
 import { Pool, serialize, virtualizeSmali, vmpMatcher } from './vmp.mjs'
 import { flattenSmali } from './cff.mjs'
 import { unzipTo } from '../../core/cli.mjs'
+import { patchRnLoaders } from './rn.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const CONTEXT_ROOTS = new Set(['Landroid/content/Context;', 'Landroid/content/ContextWrapper;', 'Landroid/view/ContextThemeWrapper;', 'Landroid/app/Activity;', 'Landroid/app/Application;', 'Landroid/app/Service;', 'Landroid/app/IntentService;', 'Landroid/app/ListActivity;', 'Landroid/app/NativeActivity;', 'Landroid/preference/PreferenceActivity;', 'Landroid/accounts/AccountAuthenticatorActivity;', 'Landroid/app/job/JobService;', 'Landroid/inputmethodservice/InputMethodService;', 'Landroid/service/notification/NotificationListenerService;', 'Landroid/accessibilityservice/AccessibilityService;', 'Landroid/app/backup/BackupAgent;', 'Landroid/app/backup/BackupAgentHelper;'])
@@ -123,6 +124,14 @@ export function encryptDexStrings(t, input, work, opts = {}) {
   for (const d of dirs) {
     for (const f of walk(join(sm, d))) {
       const rel = relative(join(sm, d), f).replace(/\\/g, '/')
+      // React Native 包加密：RN 读包的 JNI 调用前插入壳调用（RN 属第三方库，其余改写不做）
+      if (opts.rn) {
+        const r = patchRnLoaders(readFileSync(f, 'utf8'), opts.rn)
+        if (r.n) {
+          writeFileSync(f, r.out)
+          stats.rn = (stats.rn || 0) + r.n
+        }
+      }
       if (skip.some((p) => rel.startsWith(p))) {
         stats.skippedFiles++
         continue

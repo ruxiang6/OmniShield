@@ -246,7 +246,8 @@ export async function hardenApk(input, policy, opts = {}) {
     let mf = readFileSync(mfFile, 'utf8')
     const pkg = /<manifest[^>]*\spackage="([^"]+)"/.exec(mf)?.[1]
     const appTag = /<application\b[^>]*>/.exec(mf)?.[0] || (mf = mf.replace('</manifest>', '<application></application></manifest>'), '<application>')
-    const origApp = fqcn(pkg, attr(appTag, 'android:name'))
+    // 清单里写的是系统默认 Application（Flutter 模板 ${applicationName} 的默认值）：等同没有自定义 Application
+    const origApp = ((n) => (n === 'android.app.Application' ? null : n))(fqcn(pkg, attr(appTag, 'android:name')))
     const origFactory = fqcn(pkg, attr(appTag, 'android:appComponentFactory'))
     if (attr(appTag, 'android:debuggable') === 'true') F.add('warn', 'debuggable', '原包为可调试版本（android:debuggable=true），已在加固包中关闭（C-11）')
     const yml = readFileSync(join(dec, 'apktool.yml'), 'utf8')
@@ -315,8 +316,13 @@ export async function hardenApk(input, policy, opts = {}) {
     const perm = makePerm()
     let vmOut = null
     const cffOn = !!P.cff && P.cff.enabled !== false
-    if (P.stringEncrypt !== false || P.stripLogs || spEncrypt || P.detections.mockLocation || (vmpOn && nativeOk) || cffOn) {
-      const r = encryptDexStrings(t, input, work, { exclude: P.stringExclude || [], encrypt: P.stringEncrypt !== false, stripLogs: P.stripLogs, spEncrypt, spSkip: P.dataEncrypt?.skip || [], spDefault: spEncrypt && !!P.dataEncrypt?.defaultPrefs, origApp, mockLocation: (P.detections.mockLocation?.action || 'ignore') !== 'ignore', stub: `${ctx.pkg}.A`, cff: cffOn ? P.cff : null, vmp: vmpOn && nativeOk ? { include: P.vmp?.include || [], auto: !!P.vmp?.auto, maxMethods: P.vmp?.maxMethods, perm, java2c: j2cOn ? { include: P.java2c.include || [], auto: !!P.java2c.auto } : null } : null })
+    // React Native 包（index.android.bundle 等，JS 或 Hermes 字节码）：加密需要原生核心在运行时接管读包
+    const { findRnBundles } = await import('./rn.mjs')
+    const rnBundles = P.rn?.encrypt !== false ? findRnBundles(join(dec, 'assets')) : []
+    const rnOn = rnBundles.length > 0 && nativeOk
+    if (rnBundles.length && !nativeOk) F.add('warn', 'rn', `React Native 包（${rnBundles.map((b) => b.name).join('、')}）未加密：需要原生核心（${EDITION === 'oss' ? COMMERCIAL_MSG : '本机 clang / lld 且应用 ABI 受支持'}）`)
+    if (P.stringEncrypt !== false || P.stripLogs || spEncrypt || P.detections.mockLocation || (vmpOn && nativeOk) || cffOn || rnOn) {
+      const r = encryptDexStrings(t, input, work, { exclude: P.stringExclude || [], encrypt: P.stringEncrypt !== false, stripLogs: P.stripLogs, spEncrypt, spSkip: P.dataEncrypt?.skip || [], spDefault: spEncrypt && !!P.dataEncrypt?.defaultPrefs, origApp, mockLocation: (P.detections.mockLocation?.action || 'ignore') !== 'ignore', stub: `${ctx.pkg}.A`, rn: rnOn ? `L${ctx.pkg.replace(/\./g, '/')}/A;` : null, cff: cffOn ? P.cff : null, vmp: vmpOn && nativeOk ? { include: P.vmp?.include || [], auto: !!P.vmp?.auto, maxMethods: P.vmp?.maxMethods, perm, java2c: j2cOn ? { include: P.java2c.include || [], auto: !!P.java2c.auto } : null } : null })
       dexes.splice(0, dexes.length, ...r.dexes)
       dexStats = r.stats
       vmOut = r.vm
@@ -371,6 +377,23 @@ export async function hardenApk(input, policy, opts = {}) {
       const name = `${rand(6).toString('hex')}.bin`
       fx = { name, data: aesGcmEncrypt(dk, zlib.deflateRawSync(r.table, { level: 9 }), name), methods: r.methods, bytes: r.bytes }
       F.add('ok', 'extract', `函数抽取：${r.methods} 个方法的指令（${(r.bytes / 1024).toFixed(0)} KB）从 DEX 中抽出另存，内存中的 DEX 只有空方法；Android 10+ arm64 在类加载时才回填（hook ART LoadMethod），其他情况加载前一次回填`)
+    }
+    // React Native 包加密：压缩 + 加密（与业务 DEX 同一把密钥），原文件删除；运行时由壳解密、原生核心从内存供给 RN
+    const rnMap = {}
+    const rnBlobs = []
+    if (rnBundles.length && nativeOk) {
+      if (!nat) F.add('warn', 'rn', 'React Native 包未加密：原生核心构建失败')
+      else if (!dexStats?.rn) F.add('warn', 'rn', 'React Native 包未加密：业务代码里没找到 RN 读包调用（jniLoadScriptFromAssets / loadJSBundleFromAssets），可能是 RN 版本过旧或包从网络 / 文件加载（如热更新）')
+      else {
+        for (const b of rnBundles) {
+          const name = `${rand(6).toString('hex')}.bin`
+          rnBlobs.push({ name, data: aesGcmEncrypt(dk, zlib.deflateRawSync(readFileSync(join(dec, 'assets', b.name)), { level: 9 }), name) })
+          rmSync(join(dec, 'assets', b.name))
+          rnMap[b.name] = name
+        }
+        F.add('ok', 'rn', `React Native 包加密：${rnBundles.map((b) => `${b.name}（${b.kind === 'hermes' ? 'Hermes 字节码' : 'JS'}，${(b.size / 1024).toFixed(0)} KB）`).join('、')} 压缩加密后换名存放，原文件已删除（密钥绑定签名证书与原生核心）；运行时在内存里解密，原生核心接管 RN 读包（${dexStats.rn} 处读包调用），明文不落盘`)
+        if (rnBundles.some((b) => b.kind === 'js')) F.add('warn', 'rn', 'React Native 包是 JS 文本（未启用 Hermes）：运行时解密后在内存里是明文 JS；建议启用 Hermes（字节码）或在打包前用 Metro 混淆插件混淆业务代码')
+      }
     }
     // 代码虚拟化数据：压缩 + 加密（与业务 DEX 同一把密钥）
     const vmBlob = vmOut && nat ? { name: `${rand(6).toString('hex')}.bin` } : null
@@ -427,6 +450,10 @@ export async function hardenApk(input, policy, opts = {}) {
       if (soVm.funcs) F.add('ok', 'sovmp', `SO 虚拟化（BK-012）：${[...soVm.libs].join('、')} 中 ${soVm.funcs} 个函数（${soVm.insns} 条 arm64 指令）翻译成本次加固随机编码的虚拟指令，原机器码已抹掉，由注入段里的解释器执行（arm64-v8a）`)
       if (vmPats.length && !soVm.funcs) F.add('warn', 'sovmp', 'SO 虚拟化：没有选中可虚拟化的 arm64 函数（需要符号表里有函数名与大小）')
       for (const x of soVm.skipped.slice(0, 8)) F.add('warn', 'sovmp', `SO 虚拟化跳过 ${x}`)
+      // Flutter：Dart 业务代码编成 AOT 机器码 + 对象快照放在 libapp.so（字符串、类名都在快照里）
+      const flutterLib = soPacked.some((x) => x.name === 'libapp.so') && readdirSync(join(dec, 'lib')).some((a) => existsSync(join(dec, 'lib', a, 'libflutter.so')))
+      if (flutterLib) F.add('ok', 'flutter', 'Flutter：Dart 业务代码（libapp.so 里的 AOT 机器码与对象快照，含字符串常量、类名）已随 SO 代码加壳加密，blutter / reFlutter 等静态分析工具读不到；Flutter 引擎 libflutter.so 同样加壳。建议构建时再加 flutter build --obfuscate --split-debug-info 混淆 Dart 符号名')
+      else if (existsSync(join(dec, 'lib')) && readdirSync(join(dec, 'lib')).some((a) => existsSync(join(dec, 'lib', a, 'libapp.so')) && existsSync(join(dec, 'lib', a, 'libflutter.so')))) F.add('warn', 'flutter', 'Flutter：libapp.so（Dart 业务代码与快照）未加壳，Dart 字符串与类名可被静态分析；请检查 android.soPackExclude / soExclude')
       if (soPacked.length) F.add('ok', 'sopack', `SO 代码加壳：${soPacked.length} 个（${[...new Set(soPacked.map((x) => x.name))].join('、')}）的 .text / .rodata 已加密，加载时才在本应用进程内解密（密钥与包名绑定，拷到别的应用里加载即终止）；解密后代码哈希已记录，运行时比对防 inline hook`)
     }
 
@@ -434,7 +461,11 @@ export async function hardenApk(input, policy, opts = {}) {
     // 运行时只解密本机 ABI 那份到私有目录，并加入业务加载器的原生库搜索路径；System.loadLibrary 无需改动
     const soBlobs = {}
     const soSkip = P.soExclude || []
-    if (P.encryptSo && existsSync(join(dec, 'lib'))) {
+    // 自带 SO 加载器的应用（React Native 的 SoLoader、ReLinker）：不经 ClassLoader 的原生库路径，只在系统原生库目录 / APK 里找 SO，
+    // 整体移出会找不到库 → 这类应用不移出（就地 SO 代码加壳照常）
+    const ownLoader = P.encryptSo && existsSync(join(dec, 'lib')) ? [['Lcom/facebook/soloader/SoLoader;', 'SoLoader（React Native 等）'], ['Lcom/getkeepsafe/relinker/ReLinker;', 'ReLinker']].filter(([m]) => dexes.some((d) => d.includes(m))).map(([, n]) => n) : []
+    if (ownLoader.length) F.add('warn', 'soenc', `应用用 ${ownLoader.join('、')} 自行加载 SO（只在系统原生库目录 / APK 里找），SO 不整体移出 APK${soPacked.length ? '；SO 代码加壳（.text / .rodata 加密）照常生效' : ''}`)
+    if (P.encryptSo && !ownLoader.length && existsSync(join(dec, 'lib'))) {
       for (const abi of readdirSync(join(dec, 'lib'))) {
         const dir = join(dec, 'lib', abi)
         const libs = readdirSync(dir).filter((f) => f.endsWith('.so') && !soSkip.includes(f))
@@ -465,6 +496,7 @@ export async function hardenApk(input, policy, opts = {}) {
       so: Object.fromEntries(Object.entries(soBlobs).map(([abi, b]) => [abi, b.name])),
       soEph: P.soEphemeral !== false,
       ...(fx ? { fx: fx.name, fxHook: P.extractHook !== false } : {}),
+      ...(rnBlobs.length ? { rn: rnMap } : {}),
       ...(soPacked.length ? { soHash: soPacked.map((x) => ({ abi: x.abi, name: x.name, hash: x.hash, off: x.ranges[0]?.vaddr || 0, size: x.ranges[0]?.size || 0 })) } : {}),
       ...(vmBlob ? { vm: vmBlob.name, vmc: vmOut.cls } : {}),
       ...(nat ? { nk: nat.nk, nlib: nat.libName.replace(/^lib|\.so$/g, ''), nmode: nat.mode, wipe: P.antiDump !== false, db: dbEnc && !bundledDb.length } : {}),
@@ -498,6 +530,7 @@ export async function hardenApk(input, policy, opts = {}) {
     writeFileSync(join(dec, 'assets', ctx.cfgName), cfgBlob)
     for (const b of Object.values(soBlobs)) writeFileSync(join(dec, 'assets', b.name), b.data)
     if (fx) writeFileSync(join(dec, 'assets', fx.name), fx.data)
+    for (const b of rnBlobs) writeFileSync(join(dec, 'assets', b.name), b.data)
     if (vmBlob) writeFileSync(join(dec, 'assets', vmBlob.name), vmBlob.data)
     if (nat) {
       for (const abi of nat.abis) {

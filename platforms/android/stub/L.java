@@ -657,6 +657,7 @@ public final class L {
                     fail("D06");
                     return target;
                 }
+                rnKey = key;
                 int count = dexes.length;
                 // 函数抽取：Android 10+ 交给原生层 hook ART 按需回填；否则在加载前把指令全部写回
                 String fxName = cfg.optString("fx", "");
@@ -667,7 +668,7 @@ public final class L {
                     if (r != 1) fxRestore(dexes, tbl);
                     java.util.Arrays.fill(tbl, (byte) 0);
                 }
-                String libs = ai.nativeLibraryDir;
+                String libs = libPath(ai, z);
                 String so = soDir(z, key, ai);
                 if (so != null) libs = so + File.pathSeparator + libs;
                 if (Build.VERSION.SDK_INT >= 29) {
@@ -738,6 +739,78 @@ public final class L {
             if (cfg != null && cfg.optBoolean("debug")) android.util.Log.w("SLBShield", "install", t);
             fail("D06");
             return target;
+        }
+    }
+
+    /**
+     * React Native 包加密（JS / Hermes 字节码）：业务 DEX 里 RN 读包（loadScriptFromAssets）之前调这里。
+     * 第一次解密 assets 里的密文交给原生核心；之后每次都让原生核心重新接管已加载的应用库（覆盖后加载的库），明文只在内存里
+     */
+    static byte[] rnKey;
+    static final java.util.HashSet<String> rnDone = new java.util.HashSet<String>();
+    static synchronized void rn(String url) {
+        try {
+            JSONObject m = cfg == null ? null : cfg.optJSONObject("rn");
+            if (m == null || url == null || !N.ok || rnKey == null) return;
+            String name = url.startsWith("assets://") ? url.substring(9) : url;
+            String blob = m.optString(name, "");
+            if (blob.length() == 0) return;
+            byte[] plain = null;
+            if (!rnDone.contains(name)) {
+                ZipFile z = new ZipFile(apkPath);
+                try {
+                    plain = inflate(gcm(rnKey, readEntry(z, "assets/" + blob), blob));
+                } finally {
+                    z.close();
+                }
+            }
+            int r = N.g(plain, name);
+            if (plain != null) {
+                if (r >= 0) rnDone.add(name);
+                java.util.Arrays.fill(plain, (byte) 0);
+            }
+            G.dbg("rn " + name + " " + r);
+            if (r <= 0 && !rnDone.contains(name)) G.note("D06", "integrity", "rn:" + r);
+        } catch (Throwable e) {
+            G.dbg("rn fail " + e);
+        }
+    }
+
+    /**
+     * 业务加载器的原生库搜索路径，与系统给应用的一致：解压目录 + 不解压安装（extractNativeLibs=false，新版构建默认）时 APK 内的 lib/ABI
+     * （主包与各拆分包，形如 base.apk!/lib/arm64-v8a）。只给解压目录会导致 System.loadLibrary / dlopen 找不到留在 APK 里的库
+     */
+    static String libPath(ApplicationInfo ai, ZipFile z) {
+        String libs = ai.nativeLibraryDir;
+        try {
+            if (Build.VERSION.SDK_INT < 23 || (ai.flags & ApplicationInfo.FLAG_EXTRACT_NATIVE_LIBS) != 0 || libs == null) return libs;
+            String isa = libs.substring(libs.lastIndexOf('/') + 1);
+            String[] cand = "arm64".equals(isa) ? new String[] {"arm64-v8a"} : "arm".equals(isa) ? new String[] {"armeabi-v7a", "armeabi"} : new String[] {isa};
+            StringBuilder b = new StringBuilder(libs);
+            java.util.ArrayList<String> apks = new java.util.ArrayList<String>();
+            apks.add(ai.sourceDir);
+            if (ai.splitSourceDirs != null) for (String x : ai.splitSourceDirs) apks.add(x);
+            for (String apk : apks) {
+                ZipFile zz = apk.equals(ai.sourceDir) ? z : new ZipFile(apk);
+                try {
+                    for (String c : cand) {
+                        java.util.Enumeration<? extends java.util.zip.ZipEntry> en = zz.entries();
+                        boolean has = false;
+                        String pre = "lib/" + c + "/";
+                        while (en.hasMoreElements() && !has) has = en.nextElement().getName().startsWith(pre);
+                        if (has) {
+                            b.append(File.pathSeparator).append(apk).append("!/lib/").append(c);
+                            break;
+                        }
+                    }
+                } finally {
+                    if (zz != z) zz.close();
+                }
+            }
+            return b.toString();
+        } catch (Throwable e) {
+            G.dbg("libpath " + e);
+            return libs;
         }
     }
 

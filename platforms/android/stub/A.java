@@ -22,6 +22,11 @@ public class A extends Application {
         G.hit(code, name, detail);
     }
 
+    /** 供业务 DEX 里的 React Native 读包前调用（url = assets://包名）：加密的 JS / Hermes 包在内存里解密后交给原生核心 */
+    public static void rn(String url) {
+        L.rn(url);
+    }
+
     @Override
     protected void attachBaseContext(Context base) {
         super.attachBaseContext(base);
