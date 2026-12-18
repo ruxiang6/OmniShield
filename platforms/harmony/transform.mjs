@@ -240,7 +240,12 @@ export function transformArkTS(src, fileName, ex, opts = {}) {
       const j = Math.floor(Math.random() * (i + 1))
       ;[cands[i], cands[j]] = [cands[j], cands[i]]
     }
-    for (const f of cands.slice(0, opts.weave)) {
+    // 资产识别 apply：本文件的核心函数全部织入（攻击者 hook / 模拟调用核心函数时即触发检测），其余仍随机挑
+    const pref = opts.weavePrefer || new Set()
+    const nm = (f) => (f.node.name && f.node.name.text) || ''
+    const picked = [...cands.filter((f) => pref.has(nm(f))), ...cands.filter((f) => !pref.has(nm(f))).slice(0, opts.weave)]
+    stats.wovenCore = cands.filter((f) => pref.has(nm(f))).length
+    for (const f of picked) {
       const at = f.body.getStart() + 1
       strEdits.push({ start: at, end: at, text: ' SlbGuard.tick();' })
       woven++

@@ -656,6 +656,23 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
       f.guardImport = r.startsWith('.') ? r : './' + r
     }
   }
+  // 资产识别（policy.assets，按代码行为分级）：report 只列清单；apply 时 entry 模块里的核心函数全部织入检测因子
+  const AS = policy.assets || {}
+  let assetsRep = null
+  if ((AS.mode || 'report') !== 'off') {
+    const { gradeJs, tsFunctions } = await import('../../core/assets-js.mjs')
+    const ts0 = arkts()
+    const g = gradeJs(files.filter((f) => !/\/slbshield\//.test(f.path)).map((f) => ({ rel: f.rel, code: f.src, funcs: tsFunctions(ts0, f.src, f.path) })))
+    const line = (x) => `${x.label}（${x.signals.join('、')}）`
+    assetsRep = { mode: AS.mode === 'apply' ? 'apply' : 'report', counts: { core: g.byGrade.core.length, important: g.byGrade.important.length, basic: g.byGrade.basic.length }, core: g.byGrade.core.slice(0, 12).map(line), important: g.byGrade.important.slice(0, 12).map(line) }
+    log.ok(`资产识别（按代码行为分级）：核心 ${g.byGrade.core.length} 个函数、重要 ${g.byGrade.important.length} 个、基础 ${g.byGrade.basic.length} 个${g.byGrade.core.length ? `；核心：${g.byGrade.core.slice(0, 6).map(line).join('；')}` : ''}`)
+    if (AS.mode === 'apply') {
+      for (const x of g.byGrade.core) {
+        const f = files.find((y) => y.rel === x.file)
+        if (f) (f.weavePrefer ||= new Set()).add(x.name)
+      }
+    } else if (g.byGrade.core.length) log.warn(`发现 ${g.byGrade.core.length} 个核心资产函数（加解密 / 签名 / 密钥常量等）：策略 assets.mode = "apply" 时把检测因子织入全部核心函数入口（被 hook / 模拟调用即触发检测）`)
+  }
   // 数据保护辅助（每次加固随机内嵌秘密）：首选项透明加密（E-01）、证书 / 密钥文件加密（C-08）。用到的模块各放一份，业务文件只改调用处
   const secret = rand(32)
   const rawEnc = P.certEncrypt !== false ? encryptRawCerts(outDir, secret, P, cfiles0(outDir)) : []
@@ -788,13 +805,13 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
   let result
   for (;;) {
     attempt++
-    totals = { strings: 0, cff: 0, cffStmts: 0, op: 0, renamed: 0, numbers: 0, mba: 0, arith: 0, keys: 0, rdb: 0, prefs: 0, raw: 0, woven: 0 }
+    totals = { strings: 0, cff: 0, cffStmts: 0, op: 0, renamed: 0, numbers: 0, mba: 0, arith: 0, keys: 0, rdb: 0, prefs: 0, raw: 0, woven: 0, wovenCore: 0 }
     for (const f of files) {
       if (f.skip) {
         writeFileSync(f.path, f.src)
         continue
       }
-      const r = transformArkTS(f.src, f.path, f.ex, { strings: P.strings !== false, cff: P.cff !== false, op: P.opaque !== false, rename: P.rename !== false, numbers: P.numbers !== false, expressions: P.expressions !== false, stringExclude: (P.stringExclude || []).map((x) => new RegExp(x)), rdbEncrypt: P.rdbEncrypt !== false, prefsImport: f.prefsImport, rawImport: f.rawImport, guardImport: f.guardImport, weave: P.weave ?? 2, keyVault: f.vault || null, keysImport: f.keysImport, numeric: types ? types.numeric.get(f.path) : null, nestedCff: P.nestedCff !== false })
+      const r = transformArkTS(f.src, f.path, f.ex, { strings: P.strings !== false, cff: P.cff !== false, op: P.opaque !== false, rename: P.rename !== false, numbers: P.numbers !== false, expressions: P.expressions !== false, stringExclude: (P.stringExclude || []).map((x) => new RegExp(x)), rdbEncrypt: P.rdbEncrypt !== false, prefsImport: f.prefsImport, rawImport: f.rawImport, guardImport: f.guardImport, weave: P.weave ?? 2, weavePrefer: f.weavePrefer, keyVault: f.vault || null, keysImport: f.keysImport, numeric: types ? types.numeric.get(f.path) : null, nestedCff: P.nestedCff !== false })
       f.table = r.table
       f.keyRefs = r.keyRefs || []
       f.lines = r.lines
@@ -976,6 +993,8 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
     { level: 'ok', id: 'opaque', msg: `虚假控制流（不透明谓词）${totals.op} 处` },
     ...(rawEnc.length ? [{ level: 'ok', id: 'cert', msg: `rawfile 加密（证书 / 密钥 + 代码读取的配置 / 数据文件）：${rawEnc.join('、')}（ChaCha20 + HMAC，${P.fingerprint ? '密钥绑定签名指纹，重签名后解不开' : '密钥为构建内嵌秘密'}；${totals.raw} 处读取接口自动解密）` }] : []),
     { level: audit.warns.length ? 'warn' : 'ok', id: 'sbom', msg: `第三方组件审计：${audit.count} 个组件，清单（CycloneDX SBOM）已写入 slb-sbom.json${audit.warns.length ? `；风险 ${audit.warns.length} 项：${audit.warns.slice(0, 6).join('；')}` : '；未发现来源 / 完整性 / 版本固定问题'}` },
+    ...(assetsRep ? [{ level: 'ok', id: 'assets', msg: `资产识别（按代码行为分级）：核心 ${assetsRep.counts.core} 个函数、重要 ${assetsRep.counts.important} 个、基础 ${assetsRep.counts.basic} 个` }] : []),
+    ...(assetsRep?.mode === 'apply' ? [{ level: totals.wovenCore ? 'ok' : 'warn', id: 'assets', msg: totals.wovenCore ? `按资产分级加固：${totals.wovenCore} 个核心函数入口织入检测因子（被 hook / 抠出来模拟调用即触发检测）` : '按资产分级加固：核心函数不在防护所在的 entry 模块里（或函数体太短），没有织入检测因子' }] : []),
     ...(totals.woven ? [{ level: 'ok', id: 'weave', msg: `检测因子织入：${totals.woven} 个业务函数入口插入节流的环境检测（调试 / 注入 / Root 等，3 秒内最多一次），去掉启动处的一次调用也绕不过` }] : []),
     ...(totals.prefs ? [{ level: 'ok', id: 'prefs', msg: `首选项加密：${totals.prefs} 处 getPreferences 接入，键名改为 HMAC、值用 ChaCha20 + HMAC 加密（密钥绑定签名指纹 + 构建内嵌秘密 + 每文件随机盐），旧明文值首次读取时转为密文` }] : []),
     ...(totals.rdb ? [{ level: 'ok', id: 'rdb', msg: `本地数据库加密：${totals.rdb} 处 getRdbStore 接入，新建的关系型数据库自动开启系统加密（HUKS 管理密钥）；已存在的明文库保持原样（系统不支持原地转换）` }] : []),
@@ -1043,7 +1062,7 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
   } catch (e) {
     log.warn(`崩溃堆栈还原映射保存失败：${e.message}`)
   }
-  log.info(`报告：${writeReport({ kind: 'harmony-source', version: SHIELD_VERSION, buildId, createdAt: rec.createdAt, target: basename(input), ok: true, errors: 0, warns: findings.filter((x) => x.level === 'warn').length, ms: Date.now() - t0, findings })}`)
+  log.info(`报告：${writeReport({ kind: 'harmony-source', version: SHIELD_VERSION, buildId, createdAt: rec.createdAt, target: basename(input), ok: true, errors: 0, warns: findings.filter((x) => x.level === 'warn').length, ms: Date.now() - t0, findings, ...(assetsRep ? { assets: assetsRep } : {}) })}`)
   return { rec, result, outDir }
 }
 

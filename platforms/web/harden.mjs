@@ -89,9 +89,12 @@ export async function hardenWeb(input, policy, opts = {}) {
   // JS 代码虚拟化（BK-070）：web.vmp.include（函数名通配）/ web.vmp.all，或函数体首句 'use vmp'；先虚拟化再混淆（解释器一起混淆）
   const VP = P.vmp || {}
   const vmpOn = VP.enabled !== false && (VP.all || (VP.include || []).length > 0)
-  const vmp = (code, module) => {
-    if (!vmpOn && !code.includes('use vmp')) return code
-    const r = virtualizeJs(code, { include: VP.include || [], all: !!VP.all, module })
+  // 资产识别（policy.assets）：apply 时每个文件的核心函数并入 JS 虚拟化（按文件给名字，不误选别的文件里的同名函数）
+  const assetCore = new Map()
+  const vmp = (code, module, rel = '') => {
+    const extra = assetCore.get(rel) || []
+    if (!vmpOn && !extra.length && !code.includes('use vmp')) return code
+    const r = virtualizeJs(code, { include: [...(VP.include || []), ...extra], all: !!VP.all, module })
     stats.vmp += r.funcs.length
     stats.vmpProtos += r.protos || 0
     stats.vmpSkip.push(...r.skipped)
@@ -101,8 +104,8 @@ export async function hardenWeb(input, policy, opts = {}) {
   stats.equiv = 0
   stats.shell = 0
   stats.shellSkip = 0
-  const pre = (code, module) => {
-    let c = vmp(code, module)
+  const pre = (code, module, rel) => {
+    let c = vmp(code, module, rel)
     if (P.equivalent !== false) {
       const r = equivalentTransform(c, { module, ratio: P.equivalentRatio ?? 0.5 })
       stats.equiv += r.n
@@ -121,6 +124,25 @@ export async function hardenWeb(input, policy, opts = {}) {
     return r
   }
   const skip = [THIRD, ...(P.exclude || []).map((x) => new RegExp(x))]
+  const AS = policy.assets || {}
+  const inlineScripts = (html) => [...html.matchAll(/<script(\s[^>]*)?>([\s\S]*?)<\/script>/gi)].filter((m) => !/\bsrc\s*=/i.test(m[1] || '') && m[2].trim() && (!(/\btype\s*=\s*["']?([^"'\s>]+)/i.exec(m[1] || '') || [])[1] || /^(text\/javascript|application\/javascript|module)$/i.test((/\btype\s*=\s*["']?([^"'\s>]+)/i.exec(m[1] || '') || [])[1])))
+  if ((AS.mode || 'report') !== 'off' && !opts.embedded) {
+    const { gradeJs, jsFunctions } = await import('../../core/assets-js.mjs')
+    const files = []
+    for (const f of walk(out)) {
+      const rel = posix(relative(out, f))
+      if (skip.some((r) => r.test(rel))) continue
+      if (/\.js$/i.test(f)) {
+        const code = readFileSync(f, 'utf8')
+        files.push({ rel, code, funcs: jsFunctions(code) })
+      } else if (kind === 'h5' && /\.html?$/i.test(f)) inlineScripts(readFileSync(f, 'utf8')).forEach((m, i) => files.push({ rel: `${rel}#script${i}`, code: m[2], funcs: jsFunctions(m[2]) }))
+    }
+    const g = gradeJs(files)
+    const line = (x) => `${x.label}（${x.signals.join('、')}）`
+    stats.assets = { mode: AS.mode === 'apply' ? 'apply' : 'report', counts: { core: g.byGrade.core.length, important: g.byGrade.important.length, basic: g.byGrade.basic.length }, core: g.byGrade.core.slice(0, 12).map(line), important: g.byGrade.important.slice(0, 12).map(line) }
+    if (AS.mode === 'apply') for (const x of g.byGrade.core.slice(0, AS.maxCore || 60)) assetCore.set(x.file, [...(assetCore.get(x.file) || []), x.name])
+  }
+  const inlineIdx = new Map()
   for (const f of walk(out)) {
     const rel = posix(relative(out, f))
     if (/\.js$/i.test(f)) {
@@ -129,7 +151,7 @@ export async function hardenWeb(input, policy, opts = {}) {
         continue
       }
       const src = readFileSync(f, 'utf8')
-      const code = post(O.obfuscate(pre(src, isModule(src)), { ...opt, ...(isModule(src) ? { sourceType: 'module' } : {}) }).getObfuscatedCode(), isModule(src))
+      const code = post(O.obfuscate(pre(src, isModule(src), rel), { ...opt, ...(isModule(src) ? { sourceType: 'module' } : {}) }).getObfuscatedCode(), isModule(src))
       writeFileSync(f, code)
       stats.files++
       stats.before += Buffer.byteLength(src)
@@ -142,7 +164,9 @@ export async function hardenWeb(input, policy, opts = {}) {
         const type = (/\btype\s*=\s*["']?([^"'\s>]+)/i.exec(attrs) || [])[1]
         if (type && !/^(text\/javascript|application\/javascript|module)$/i.test(type)) return m
         stats.inline++
-        const code = post(O.obfuscate(pre(body, type === 'module'), { ...opt, ...(type === 'module' ? { sourceType: 'module' } : {}) }).getObfuscatedCode(), type === 'module')
+        const ii = inlineIdx.get(rel) || 0
+        inlineIdx.set(rel, ii + 1)
+        const code = post(O.obfuscate(pre(body, type === 'module', `${rel}#script${ii}`), { ...opt, ...(type === 'module' ? { sourceType: 'module' } : {}) }).getObfuscatedCode(), type === 'module')
         return `<script${attrs}>${code.replace(/<\/script/gi, '<\\/script')}</script>`
       })
       if (next !== html) writeFileSync(f, next)
@@ -199,10 +223,16 @@ export async function hardenWeb(input, policy, opts = {}) {
     findings.push({ level: 'warn', id: 'upload', msg: '上传时请保持开发者工具里的「代码压缩」「ES6 转 ES5」与加固前一致；加固产物已避开 eval / new Function' })
     if (mainSize > 2 * 1048576) bad++
   } else if (!opt.domainLock && !opts.embedded) findings.push({ level: 'warn', id: 'domain', msg: '没有配置域名绑定（policy.web.domains）：整站被拷到别的域名下仍能运行' })
+  if (stats.assets) {
+    const a = stats.assets
+    findings.push({ level: 'ok', id: 'assets', msg: `资产识别（按代码行为分级）：核心 ${a.counts.core} 个函数、重要 ${a.counts.important} 个、基础 ${a.counts.basic} 个${a.core.length ? `；核心：${a.core.slice(0, 6).join('；')}` : ''}` })
+    if (a.mode === 'apply') findings.push({ level: 'ok', id: 'assets', msg: `按资产分级加固：核心函数并入 JS 代码虚拟化（实际虚拟化 ${stats.vmp} 个；async / 生成器 / class 等不支持的保持混淆）` })
+    else if (a.counts.core) findings.push({ level: 'warn', id: 'assets', msg: `发现 ${a.counts.core} 个核心资产函数（加解密 / 签名 / 密钥常量等）：策略 assets.mode = "apply" 自动并入 JS 代码虚拟化，或在 web.vmp.include 里列出` })
+  }
   findings.push({ level: 'ok', id: 'size-js', msg: `JS 体积 ${(stats.before / 1024).toFixed(0)} KB → ${(stats.after / 1024).toFixed(0)} KB` })
   for (const x of findings) log[x.level === 'error' ? 'bad' : x.level === 'warn' ? 'warn' : 'ok'](x.msg)
   // 内嵌在安装包里时（安卓 assets 等）由安装包加固统一出报告
-  if (!opts.embedded) log.info(`报告：${writeReport({ kind: `web-${kind}`, version: '1.0.0', buildId: `web-${seed}`, createdAt: new Date().toISOString(), target: basename(input), ok: !bad, errors: bad, warns: findings.filter((x) => x.level === 'warn').length, ms: Date.now() - t0, findings })}`)
+  if (!opts.embedded) log.info(`报告：${writeReport({ kind: `web-${kind}`, version: '1.0.0', buildId: `web-${seed}`, createdAt: new Date().toISOString(), target: basename(input), ok: !bad, errors: bad, warns: findings.filter((x) => x.level === 'warn').length, ms: Date.now() - t0, findings, ...(stats.assets ? { assets: stats.assets } : {}) })}`)
   if (bad) throw new Error(`加固产物有 ${bad} 个问题`)
   log.ok(`输出 ${out}，用时 ${((Date.now() - t0) / 1000).toFixed(1)}s`)
   return { kind, out, stats }

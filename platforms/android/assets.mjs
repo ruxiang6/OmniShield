@@ -24,14 +24,14 @@ const CRYPTO_API = [
 ]
 // 像密钥的常量：PEM；十六进制长度正好是 128 / 192 / 256 位密钥；Base64 解码后正好是 16 / 24 / 32 / 48 / 64 字节（协议参数、长哈希表不算）
 const KEY_BYTES = new Set([16, 24, 32, 48, 64])
-const KEYLIKE = [
+export const KEYLIKE = [
   [/^-----BEGIN [A-Z ]*(PRIVATE|PUBLIC) KEY-----/, 'PEM 密钥'],
   [{ test: (v) => /^[0-9a-fA-F]+$/.test(v) && [32, 48, 64].includes(v.length) }, '十六进制密钥长度的常量（疑似密钥）'],
   [{ test: (v) => /^(?=[A-Za-z0-9+/]*[0-9])(?=[A-Za-z0-9+/]*[A-Z])(?=[A-Za-z0-9+/]*[a-z])[A-Za-z0-9+/]{22,}={0,2}$/.test(v) && v.length % 4 === 0 && KEY_BYTES.has(Buffer.from(v, 'base64').length) }, 'Base64 密钥长度的常量（疑似密钥）']
 ]
 // 密码学 / JWT 等通用库本身不是本应用的资产（第三方库总表 THIRD_PARTY 之外再排除这些）
 export const LIB_EXCLUDE = ['org/bouncycastle/', 'org/spongycastle/', 'org/conscrypt/', 'com/goterl/', 'org/libsodium/', 'net/i2p/crypto/', 'com/nimbusds/', 'io/jsonwebtoken/', 'com/auth0/jwt/', 'org/jose4j/', 'com/google/crypto/tink/', 'org/whispersystems/curve25519/', 'org/signal/libsignal/', 'net/sqlcipher/', 'net/zetetic/', 'org/apache/commons/codec/', 'kotlin/', 'kotlinx/', 'org/acra/', 'io/sentry/', 'com/getkeepsafe/']
-const IMPORTANT_STR = [
+export const IMPORTANT_STR = [
   [/^(\/system\/(x?bin|sbin)\/su|\/sbin\/su|su)$|magisk|supersu|frida|xposed|substrate|test-keys|goldfish|ranchu|genymotion|nox|bluestacks/i, '风控 / 环境检测特征'],
   [/(^|[^a-z])(amount|order_?no|orderid|trade_?no|currency|pay_?type|merchant|收款|金额|订单)/i, '支付 / 订单字段'],
   [/(^|[^a-z])(password|passwd|pwd|pin_?code|otp|sms_?code|验证码|口令|密码)/i, '口令 / 验证码字段'],

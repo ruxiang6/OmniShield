@@ -67,6 +67,21 @@ export async function hardenIosPackage(input, policy, opts = {}) {
     const vpats = (policy.ios?.vmp?.include || []).map(globPattern)
     const autoPick = policy.ios?.vmp?.auto ? keyFunctionCandidates(funcs, { max: policy.ios.vmp.autoMax || 30 }) : []
     for (const c of autoPick) vpats.push(new RegExp(`^${c.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`))
+    // 资产识别（按代码行为：调用了哪些密码学 / 钥匙串导入函数）：report 只列清单；apply 时核心函数并入代码虚拟化
+    const AS = policy.assets || {}
+    let assetsRep = null
+    if ((AS.mode || 'report') !== 'off' && arm) {
+      const { gradeMacho } = await import('../../core/assets-macho.mjs')
+      const g = gradeMacho(bin, arm)
+      const line = (x) => `${x.label}（${x.signals.join('、')}）`
+      assetsRep = { mode: AS.mode === 'apply' ? 'apply' : 'report', counts: { core: g.byGrade.core.length, important: g.byGrade.important.length, basic: g.byGrade.basic.length }, core: g.byGrade.core.slice(0, 12).map(line), important: g.byGrade.important.slice(0, 12).map(line) }
+      findings.push({ level: 'ok', id: 'assets', msg: `资产识别（按代码行为分级）：核心 ${g.byGrade.core.length} 个函数、重要 ${g.byGrade.important.length} 个、基础 ${g.byGrade.basic.length} 个${g.byGrade.core.length ? `；核心：${g.byGrade.core.slice(0, 6).map(line).join('；')}${g.byGrade.core.length > 6 ? ' 等' : ''}` : ''}` })
+      if (AS.mode === 'apply') {
+        const pick = g.byGrade.core.sort((a, b) => b.core.length - a.core.length || a.size - b.size).slice(0, AS.maxCore || 60)
+        for (const x of pick) vpats.push(new RegExp(`^${x.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`))
+        if (pick.length) findings.push({ level: 'ok', id: 'assets', msg: `按资产分级加固：核心 ${pick.length} 个函数并入代码虚拟化` })
+      } else if (g.byGrade.core.length) findings.push({ level: 'warn', id: 'assets', msg: `发现 ${g.byGrade.core.length} 个核心资产函数（调用加解密 / 签名 / 摘要接口）：策略 assets.mode = "apply" 自动并入代码虚拟化，或在 ios.vmp.include 里列出` })
+    }
     if (vpats.length) {
       if (!arm) findings.push({ level: 'warn', id: 'vmp', msg: '代码虚拟化只支持 arm64 切片' })
       else {
@@ -179,7 +194,7 @@ export async function hardenIosPackage(input, policy, opts = {}) {
     const rec = { buildId, platform: 'ios-package', createdAt: new Date().toISOString(), app: { name: info.CFBundleIdentifier, version: info.CFBundleShortVersionString }, output: out, guardLib: libName, expect: {}, secrets: {}, platforms: {}, detections: Object.fromEntries(Object.entries(policy.ios?.detections || {}).filter(([k, v]) => !k.startsWith('_') && v && v.action).map(([k, v]) => [k, v.action])) }
     saveBuild(rec)
     for (const x of findings) log[x.level === 'warn' ? 'warn' : 'ok'](x.msg)
-    log.info(`报告：${writeReport({ kind: 'ios-package', version: '1.0.0', buildId, createdAt: rec.createdAt, target: info.CFBundleIdentifier, ok: true, errors: 0, warns: findings.filter((x) => x.level === 'warn').length, ms: Date.now() - t0, findings })}`)
+    log.info(`报告：${writeReport({ kind: 'ios-package', version: '1.0.0', buildId, createdAt: rec.createdAt, target: info.CFBundleIdentifier, ok: true, errors: 0, warns: findings.filter((x) => x.level === 'warn').length, ms: Date.now() - t0, findings, ...(assetsRep ? { assets: assetsRep } : {}) })}`)
     log.ok(`输出 ${out}，用时 ${((Date.now() - t0) / 1000).toFixed(1)}s`)
     return rec
   } finally {

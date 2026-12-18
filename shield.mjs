@@ -21,7 +21,7 @@
  *                                                安全组件包：按应用生成密钥白盒表 + 各端安全键盘 SDK（密钥只出现在 server/wb-key.hex）
  *   node shield.mjs prepare [--root 目录]         桌面端：对编译产物 out/ 加固（build.mjs 自动调用）
  *   node shield.mjs scan <目录 | 安装包...>       安全扫描 / 复检（.exe .dmg .AppImage .deb、解包目录、out/）
- *   node shield.mjs assets <安装包.apk> [--json 输出.json] [--all]  资产识别（加固前预分析）：按代码行为把业务方法分为核心 / 重要 / 基础并给出依据与建议
+ *   node shield.mjs assets <.apk | .ipa / .app | 鸿蒙工程 | H5 目录> [--json 输出.json] [--all]  资产识别（加固前预分析）：按代码行为把业务函数分为核心 / 重要 / 基础并给出依据与建议
  *   node shield.mjs verify-dist [目录]            复检目录下全部安装包（默认 dist/）
  *   node shield.mjs restack <buildId> [堆栈文件]  把用户发来的混淆后崩溃堆栈还原成原始位置（不给文件则读标准输入）
  *   node shield.mjs secret <set|del|list> ...     管理某次构建的在线托管密钥（服务端在线证明通过后下发）
@@ -347,23 +347,67 @@ try {
       await startMenu()
       break
     case 'assets': {
-      if (!positional.length) throw new Error('用法：shield assets <安装包.apk> [--json 输出.json] [--all]')
+      if (!positional.length) throw new Error('用法：shield assets <.apk | .ipa / .app | 鸿蒙工程 | H5 目录> [--json 输出.json] [--all]')
       const { analyzeApk, dotted } = await import('./platforms/android/assets.mjs')
       const pol = loadPolicy(opt('policy'))
-      const g = await analyzeApk(resolve(positional[0]), { exclude: pol.assets?.exclude || [] })
+      const input = resolve(positional[0])
+      let g
+      if (/\.apk$/i.test(input)) {
+        g = await analyzeApk(input, { exclude: pol.assets?.exclude || [] })
+        for (const x of g.methods) x.label = `${dotted(x.cls)}#${x.name}${x.sig.replace(/\).*/, ')')}`
+      } else if (/\.(ipa|app)$/i.test(input)) {
+        const { gradeMacho } = await import('./core/assets-macho.mjs')
+        const { slices } = await import('./core/macho.mjs')
+        const { mkdtempSync, rmSync } = await import('fs')
+        const { tmpdir } = await import('os')
+        let app = input
+        let tmp = null
+        if (/\.ipa$/i.test(input)) {
+          tmp = mkdtempSync(join(tmpdir(), 'shield-assets-ipa-'))
+          spawnSync('unzip', ['-q', input, '-d', tmp])
+          const pl = join(tmp, 'Payload')
+          app = join(pl, readdirSync(pl).find((x) => x.endsWith('.app')))
+        }
+        const exe = (/<key>CFBundleExecutable<\/key>\s*<string>([^<]+)/.exec(spawnSync('plutil', ['-convert', 'xml1', '-o', '-', join(app, 'Info.plist')], { encoding: 'utf8' }).stdout) || [])[1]
+        const b = readFileSync(join(app, exe))
+        const sl = slices(b).find((x) => x.arch === 'arm64') || slices(b)[0]
+        g = gradeMacho(b, sl)
+        if (tmp) rmSync(tmp, { recursive: true, force: true })
+      } else {
+        const { gradeJs, jsFunctions, tsFunctions } = await import('./core/assets-js.mjs')
+        const files = []
+        const harmony = existsSync(join(input, 'AppScope', 'app.json5'))
+        const ts = harmony ? (await import('./platforms/harmony/transform.mjs')).arkts() : null
+        const walkDir = (d) => {
+          for (const e of readdirSync(d, { withFileTypes: true })) {
+            const p = join(d, e.name)
+            if (e.isDirectory()) {
+              if (!/^(node_modules|oh_modules|build|\.hvigor|\.git|slbshield)$/.test(e.name)) walkDir(p)
+            } else if (harmony ? /\.(ets|ts)$/.test(e.name) && !e.name.endsWith('.d.ts') && /\/src\/main\//.test(p) : /\.js$/.test(e.name)) {
+              const code = readFileSync(p, 'utf8')
+              files.push({ rel: p.slice(input.length + 1), code, funcs: harmony ? tsFunctions(ts, code, p) : jsFunctions(code) })
+            } else if (!harmony && /\.html?$/i.test(e.name)) {
+              // 页面内联脚本（与加固时的分析一致）
+              ;[...readFileSync(p, 'utf8').matchAll(/<script(\s[^>]*)?>([\s\S]*?)<\/script>/gi)].filter((m) => !/\bsrc\s*=/i.test(m[1] || '') && m[2].trim()).forEach((m, i) => files.push({ rel: `${p.slice(input.length + 1)}#script${i}`, code: m[2], funcs: jsFunctions(m[2]) }))
+            }
+          }
+        }
+        walkDir(input)
+        g = gradeJs(files)
+      }
       const lim = cli.flag('all') ? Infinity : 30
       const show = (t, list) => {
         console.log(`\n${t}（${list.length} 个方法）`)
-        for (const x of list.slice(0, lim)) console.log(`  ${dotted(x.cls)}#${x.name}${x.sig.replace(/\).*/, ')')}  — ${x.signals.join('、')}`)
+        for (const x of list.slice(0, lim)) console.log(`  ${x.label}  — ${x.signals.join('、')}`)
         if (list.length > lim) console.log(`  … 另有 ${list.length - lim} 个（--all 全部列出）`)
       }
-      log.step(`资产识别 ${basename(positional[0])}：核心 ${g.byGrade.core.length}、重要 ${g.byGrade.important.length}、基础 ${g.byGrade.basic.length}`)
-      show('核心（建议代码虚拟化 / Java2C）', g.byGrade.core)
-      show('重要（建议控制流平坦化）', g.byGrade.important)
-      console.log('\n加固时按级别自动处理：策略 assets.mode = "apply"（核心→代码虚拟化，assets.core = "java2c" 则转 C；重要→控制流平坦化）')
+      log.step(`资产识别 ${basename(input)}：核心 ${g.byGrade.core.length}、重要 ${g.byGrade.important.length}、基础 ${g.byGrade.basic.length}`)
+      show('核心', g.byGrade.core)
+      show('重要', g.byGrade.important)
+      console.log('\n加固时按级别自动处理：策略 assets.mode = "apply"——安卓：核心→代码虚拟化（assets.core = "java2c" 则转 C），重要→控制流平坦化；iOS：核心→代码虚拟化；H5：核心→JS 代码虚拟化；鸿蒙：核心函数入口织入检测因子')
       if (opt('json')) {
-        const pick = (x) => ({ method: `${dotted(x.cls)}#${x.name}`, sig: x.sig, insns: x.insns, signals: x.signals })
-        writeFileSync(opt('json'), JSON.stringify({ input: basename(positional[0]), counts: { core: g.byGrade.core.length, important: g.byGrade.important.length, basic: g.byGrade.basic.length }, core: g.byGrade.core.map(pick), important: g.byGrade.important.map(pick) }, null, 2))
+        const pick = (x) => (x.sig ? { method: `${dotted(x.cls)}#${x.name}`, sig: x.sig, insns: x.insns, signals: x.signals } : { method: x.label, signals: x.signals })
+        writeFileSync(opt('json'), JSON.stringify({ input: basename(input), counts: { core: g.byGrade.core.length, important: g.byGrade.important.length, basic: g.byGrade.basic.length }, core: g.byGrade.core.map(pick), important: g.byGrade.important.map(pick) }, null, 2))
         log.ok(`已写出 ${opt('json')}`)
       }
       break
