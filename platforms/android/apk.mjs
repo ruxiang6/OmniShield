@@ -329,9 +329,9 @@ export async function hardenApk(input, policy, opts = {}) {
     // Unity：IL2CPP 元数据加密（需要原生核心）；Mono 后端只提示
     const { detectUnity, metaKeys, sealMetadata, metadataSupported } = await import('./unity.mjs')
     const unity = detectUnity(dec)
-    const unityVerOk = metadataSupported(unity?.version)
+    const unityVerOk = metadataSupported(unity?.version) || P.unity?.forceMetadata === true
     const unityOn = !!unity?.il2cpp && P.unity?.encryptMetadata !== false && nativeOk && unityVerOk
-    if (unity?.il2cpp && P.unity?.encryptMetadata !== false && !unityVerOk) F.add('warn', 'unity', `Unity ${unity.version ? unity.version.text : '（版本未识别）'} IL2CPP：这一版的元数据可能直接从安装包读进内存，元数据加密暂不支持（已实测支持 Unity 2019 及以前），本次未加密；libil2cpp.so / libunity.so 照常随 SO 代码加壳加密`)
+    if (unity?.il2cpp && P.unity?.encryptMetadata !== false && !unityVerOk) F.add('warn', 'unity', `Unity ${unity.version ? unity.version.text : '（版本未识别）'} IL2CPP：这一版尚未实测元数据加密（已实测 Unity 2019.2、2021.3），默认不加密；确认这一版的 libil2cpp 按文件路径读元数据（自行实测加固版能进游戏）后，可设 android.unity.forceMetadata 开启；libil2cpp.so / libunity.so 照常随 SO 代码加壳加密`)
     if (unity?.il2cpp && !nativeOk && P.unity?.encryptMetadata !== false) F.add('warn', 'unity', `Unity IL2CPP 元数据（global-metadata.dat）未加密：需要原生核心（${EDITION === 'oss' ? COMMERCIAL_MSG : '本机 clang / lld 且应用 ABI 受支持'}）`)
     if (unity?.mono) F.add('warn', 'unity', 'Unity Mono 后端：C# 代码在 Assembly-CSharp.dll（.NET IL），dnSpy 等可直接反编译；建议在 Unity 里改用 IL2CPP 后端，再用本工具加密元数据')
     if (rnBundles.length && !nativeOk) F.add('warn', 'rn', `React Native 包（${rnBundles.map((b) => b.name).join('、')}）未加密：需要原生核心（${EDITION === 'oss' ? COMMERCIAL_MSG : '本机 clang / lld 且应用 ABI 受支持'}）`)
@@ -430,7 +430,7 @@ export async function hardenApk(input, policy, opts = {}) {
         const plain = readFileSync(unity.il2cpp)
         writeFileSync(unity.il2cpp, sealMetadata(plain, ek, mk))
         unityDone = true
-        F.add('ok', 'unity', `Unity IL2CPP：global-metadata.dat（${(plain.length / 1024).toFixed(0)} KB，全部类名 / 方法名 / 字符串常量）加密，Il2CppDumper 等读不出符号；Unity 拷到外部存储的也是密文，运行时原生核心接管 libil2cpp 的读取在内存里校验解密（${dexStats.unity} 处加载原生库的调用接入），明文不落盘；libil2cpp.so / libunity.so 随 SO 代码加壳加密`)
+        F.add('ok', 'unity', `Unity ${unity.version ? unity.version.text + ' ' : ''}IL2CPP${metadataSupported(unity.version) ? '' : '（按 forceMetadata 强制开启，未在本工具实测范围内，请务必实测进游戏）'}：global-metadata.dat（${(plain.length / 1024).toFixed(0)} KB，全部类名 / 方法名 / 字符串常量）加密，Il2CppDumper 等读不出符号；Unity 拷到外部存储的也是密文，运行时原生核心接管 libil2cpp 的读取在内存里校验解密（${dexStats.unity} 处加载原生库的调用接入），明文不落盘；libil2cpp.so / libunity.so 随 SO 代码加壳加密`)
       }
     }
     // 代码虚拟化数据：压缩 + 加密（与业务 DEX 同一把密钥）

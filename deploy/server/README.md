@@ -47,6 +47,8 @@ docker compose -f deploy/server/docker-compose.yml logs | grep 管理员令牌  
 |---|---|
 | 老版本的明文数据 | 首次启动时自动转成密文 |
 | 主密钥不对 | 拒绝启动，并说明原因（不会把数据当坏的覆盖） |
+| 构建目录（`SHIELD_BUILDS_DIR`）已归属另一个主密钥 | 拒绝启动，并说明原因（构建目录里有校验块，不会混用两个密钥） |
+| 数据目录是全新的，而数据目录之外的构建目录里已有记录 | 不认领、不加密，日志提示（防止临时起的服务器用临时主密钥加密本机构建记录）；确认是本服务器的构建目录后设 `SHIELD_MIGRATE_BUILDS=1` 启动一次 |
 
 运维命令（在服务器停止时执行；Docker 部署用 `docker compose run --rm omnishield node shield.mjs …`）：
 

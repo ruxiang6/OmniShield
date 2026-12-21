@@ -21,7 +21,7 @@ import http from 'http'
 import { spawn } from 'child_process'
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, timingSafeEqual, verify, sign, diffieHellman, hkdfSync, createCipheriv } from 'crypto'
 import { appendFileSync, chmodSync, copyFileSync, createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'fs'
-import { dirname, join, basename, relative } from 'path'
+import { dirname, join, basename, relative, resolve, sep } from 'path'
 import { fileURLToPath } from 'url'
 import { canonical, edSign, PROJECT_ROOT } from '../core/util.mjs'
 import { listBuilds, loadBuild, saveBuild, BUILDS_DIR } from '../core/build-record.mjs'
@@ -52,6 +52,8 @@ export async function start({ port = 8790, data, local = false, token, host, qui
   const SS = await import('../core/secure-store.mjs')
   let masterSource = ''
   if (!local || process.env.SHIELD_MASTER_KEY || process.env.SHIELD_MASTER_KEY_FILE) {
+    // 数据目录是不是全新的（首次启动）：决定要不要迁移外部构建目录（见下）
+    const freshData = !existsSync(F('master.check')) && !readdirSync(DATA).some((f) => /\.json$|\.pem$|^shield\.db$|^events\.jsonl$/.test(f))
     masterSource = SS.initMasterKey(DATA, F).source
     try {
       chmodSync(DATA, 0o700)
@@ -59,8 +61,27 @@ export async function start({ port = 8790, data, local = false, token, host, qui
     // 迁移：老版本留下的明文转成密文
     for (const f of readdirSync(DATA)) if (/\.json$|^server-key\.pem$|^server-ec\.pem$|^attest-secret$/.test(f) && statSync(F(f)).isFile()) SS.sealInPlace(F(f))
     const { BUILDS_DIR: BD } = await import('../core/build-record.mjs')
-    if (existsSync(BD))
+    // 构建目录归属：目录里的校验块记录它属于哪个主密钥。
+    //   · 校验块解不开 → 构建目录是另一个主密钥加密的，拒绝启动（否则新老记录混着两个密钥，老记录再也读不出）
+    //   · 没有校验块：数据目录是全新的（刚生成主密钥）而构建目录在数据目录之外且已有记录 → 不迁移、不认领，只提示
+    //     （典型是同一台机器上临时起的服务器 / 测试：用临时主密钥把本机的构建记录加密，密钥随临时目录丢失，记录就再也读不出）
+    const bchk = join(BD, '.master.check')
+    let migrateBuilds = false
+    if (existsSync(BD)) {
+      const entries = readdirSync(BD).filter((d) => !d.startsWith('.'))
+      if (existsSync(bchk)) {
+        if (!SS.openSealed(readFileSync(bchk), '.master.check')) throw new Error(`构建目录 ${BD} 是另一个主密钥加密的：请用原主密钥启动（或设置 SHIELD_BUILDS_DIR 指向本服务器自己的构建目录）`)
+        migrateBuilds = true
+      } else if (process.env.SHIELD_MIGRATE_BUILDS !== '1' && ((entries.length && freshData && !resolve(BD).startsWith(resolve(DATA) + sep)) || (existsSync(F('builds.skip')) && readFileSync(F('builds.skip'), 'utf8') === resolve(BD)))) {
+        // 记下这次没认领（之后用同一个数据目录重启也不认领，除非显式 SHIELD_MIGRATE_BUILDS=1）
+        writeFileSync(F('builds.skip'), resolve(BD))
+        if (!quiet) console.warn(`[shield] 构建目录 ${BD} 里已有 ${entries.length} 条记录、但数据目录是新的：不迁移加密（避免用新生成的主密钥加密别处的构建记录）。确认这是本服务器的构建目录后，设置 SHIELD_MIGRATE_BUILDS=1 再启动一次`)
+      } else migrateBuilds = true
+      if (migrateBuilds && !existsSync(bchk)) writeFileSync(bchk, SS.seal(Buffer.from('ok'), '.master.check'), { mode: 0o600 })
+    }
+    if (migrateBuilds)
       for (const d of readdirSync(BD)) {
+        if (d.startsWith('.')) continue
         if (existsSync(join(BD, d, 'build.json'))) SS.sealInPlace(join(BD, d, 'build.json'))
         // 崩溃堆栈还原映射（源码映射 / 鸿蒙行号与名称缓存 / iOS 符号表 / SDK mapping）：等于反混淆对照表，同样加密
         const walk = (p) => {

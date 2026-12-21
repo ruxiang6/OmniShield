@@ -37,9 +37,9 @@ export function unityVersion(dec) {
   return null
 }
 
-/** 元数据加密支持的 Unity 版本：2019 及以前（IL2CPP 先把元数据拷到外部存储、再按文件路径读取，已实测 2019.2）；
- *  2020 起可能直接从安装包里读进内存（不经文件路径），暂不加密，避免游戏起不来 */
-export const metadataSupported = (v) => !!v && v.major <= 2019
+/** 元数据加密默认开启的 Unity 版本：2021 及以前——IL2CPP 先把元数据拷到外部存储、再经 libc open 按文件路径读取（实测 2019.2、2021.3）。
+ *  2022 起未实测（没有可在 arm64 上运行的样本），默认不加密，避免游戏起不来；策略 android.unity.forceMetadata 可强制开启 */
+export const metadataSupported = (v) => !!v && v.major <= 2021
 
 /** 元数据密钥（与壳里 L.unity() 一致）：ek = HKDF(dk, 'u', 'slb-unity-meta-e')，mk = HKDF(dk, 'u', 'slb-unity-meta-m') */
 export const metaKeys = (dk) => ({ ek: Buffer.from(hkdfSync('sha256', dk, Buffer.from('u'), Buffer.from('slb-unity-meta-e'), 32)), mk: Buffer.from(hkdfSync('sha256', dk, Buffer.from('u'), Buffer.from('slb-unity-meta-m'), 32)) })
