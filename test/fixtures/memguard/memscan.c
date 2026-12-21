@@ -26,6 +26,8 @@ int main(int argc, char **argv) {
     char perm[8];
     if (sscanf(line, "%lx-%lx %7s", &a, &b, perm) != 3 || perm[0] != 'r' || perm[1] != 'w') continue;
     if (strstr(line, "[vvar]") || strstr(line, "[vsyscall]")) continue;
+    /* 与 GameGuardian 默认搜索范围一致：不搜栈（[stack]、线程栈 stack_and_tls）——值被读出使用的瞬间会在栈上留临时明文，修改它不影响存储的值 */
+    if (strstr(line, "[stack") || strstr(line, "stack_and_tls")) continue;
     for (unsigned long o = a; o < b; o += sizeof(buf)) {
       size_t n = b - o < sizeof(buf) ? b - o : sizeof(buf);
       ssize_t r = pread(fd, buf, n, (off_t)o);

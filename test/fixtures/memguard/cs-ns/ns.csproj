@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Unity 的 API 范围是 .NET Standard 2.0 / 2.1：只用这里有的 API，C# 7.3 语法，警告当错误 -->
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <LangVersion>7.3</LangVersion>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../../../sdk/memguard/unity/SlbSafe.cs" />
+  </ItemGroup>
+</Project>
