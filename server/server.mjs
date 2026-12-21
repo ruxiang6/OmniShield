@@ -30,6 +30,7 @@ import { stats as hardenStats, history } from '../core/report.mjs'
 import { createRiskCtl, translateDetections, consistency } from './riskctl.mjs'
 import { createTokenService } from './token.mjs'
 import { aggregate as forensicsAggregate, deviceProfile, monthlyReport } from './forensics.mjs'
+import { createPiracy, KIND as PIRACY_KIND, STATUS as PIRACY_STATUS } from './piracy.mjs'
 import { makeChallenge } from './attest/platform.mjs'
 import { createServerFor, clientCert } from './tls.mjs'
 import { createStore } from './store.mjs'
@@ -167,6 +168,10 @@ export async function start({ port = 8790, data, local = false, token, host, qui
       writeJson('revoked.json', r)
     }
   })
+
+  // 盗版仿冒监测（BK-102）：渠道巡检 + 运行时上报（重签名的应用一启动就知道）+ 处置流程 + 下架时效 + 月报
+  const piracy = createPiracy({ dataDir: DATA, readJson, writeJson, event, alert: (...a) => rc.alert(...a), log: (m) => !quiet && console.warn(m) })
+  piracy.startTimer()
 
   // 应用完整性令牌（真 App + 真设备才签发；业务后台 / WAF 在线或离线验证）
   const tokenSvc = createTokenService({ readJson, writeJson, serverEc, serverEcPub, score: (id) => rc.score(id), deviceInfo: (id) => store.device(id), event })
@@ -622,6 +627,11 @@ export async function start({ port = 8790, data, local = false, token, host, qui
         const body = req.body
         if (typeof body.nonce !== 'string' || Math.abs(Date.now() - Number(body.ts || 0)) > 10 * 60_000) return send(res, 400, { error: 'stale' })
         const mc = checkMeasure(body)
+        if (!mc.ok && mc.problems?.includes('cert')) {
+          try {
+            piracy.onRuntime(body, ipOf(req), mc.problems)
+          } catch {}
+        }
         const rv = revoked()
         const devRevoked = rv.devices.includes(body.device)
         if (path === '/api/v1/risk') {
@@ -748,6 +758,67 @@ export async function start({ port = 8790, data, local = false, token, host, qui
           const from = d(u.searchParams.get('from')) || new Date(Date.parse(to) - 29 * 86400_000).toISOString().slice(0, 10)
           if (Date.parse(to) - Date.parse(from) > 400 * 86400_000 || Date.parse(to) < Date.parse(from)) return send(res, 400, { error: '时间范围：from ≤ to，最长 400 天' })
           return send(res, 200, forensicsAggregate(fd, from, to))
+        }
+        // 盗版仿冒监测：GET 概况；PUT config；POST genuine（上传正版安装包，?name=&keywords=a,b）；DELETE genuine/<id>；
+        //   POST check（上传可疑安装包即时判定，?market=&page=）；POST scan（立即巡检，?source=）；POST recheck；GET findings（?kind=&status=&open=1）；
+        //   GET findings/<id>（?format=json|html|letter 证据 / 下架申请函）；GET findings/<id>/icon；POST findings/<id>/status {status, note}；
+        //   GET report?month=YYYY-MM&format=html|md|json；GET genuine/<id>/icon
+        if (seg[0] === 'piracy' && !ci) {
+          const q = (k) => u.searchParams.get(k) || ''
+          try {
+            if (!seg[1] && req.method === 'GET') {
+              const all = piracy.list({ all: true })
+              const by = (f) => all.reduce((o, x) => ((o[f(x)] = (o[f(x)] || 0) + 1), o), {})
+              return send(res, 200, { config: piracy.config(), kinds: PIRACY_KIND, statuses: PIRACY_STATUS, total: all.filter((x) => x.kind !== 'genuine').length, byKind: by((x) => x.kind), byStatus: by((x) => x.status), open: piracy.list({ open: true }).length, lastScan: piracy.lastScan() })
+            }
+            if (seg[1] === 'config' && req.method === 'PUT') {
+              event({ type: 'admin', action: 'piracy-config' })
+              return send(res, 200, piracy.setConfig(JSON.parse((await readBody(req)).toString('utf8') || '{}')))
+            }
+            if (seg[1] === 'genuine' && req.method === 'POST') {
+              const buf = await readBody(req, (piracy.config().maxDownloadMB || 300) << 20)
+              return send(res, 200, piracy.addGenuine(buf, { name: q('name') || undefined, keywords: q('keywords') ? q('keywords').split(/[,，]/).map((s) => s.trim()) : [], file: q('file') }))
+            }
+            if (seg[1] === 'genuine' && seg[2] && seg[3] === 'icon') {
+              const b = piracy.iconOf(seg[2])
+              return b ? send(res, 200, b, 'image/png') : send(res, 404, { error: 'icon' })
+            }
+            if (seg[1] === 'genuine' && seg[2] && req.method === 'DELETE') return send(res, 200, { removed: piracy.removeGenuine(decodeURIComponent(seg[2])) })
+            if (seg[1] === 'check' && req.method === 'POST') {
+              const buf = await readBody(req, (piracy.config().maxDownloadMB || 300) << 20)
+              return send(res, 200, piracy.analyze(buf, { type: 'manual', market: q('market'), page: q('page'), url: q('url'), file: q('file') }))
+            }
+            if (seg[1] === 'scan' && req.method === 'POST') return send(res, 200, await piracy.scan(q('source') || undefined))
+            if (seg[1] === 'recheck' && req.method === 'POST') return send(res, 200, await piracy.recheck())
+            if (seg[1] === 'report') {
+              const r = piracy.monthlyReport(q('month') || new Date().toISOString().slice(0, 7))
+              const fmt = q('format') || 'html'
+              if (fmt === 'md') return send(res, 200, r.md, 'text/markdown; charset=utf-8')
+              if (fmt === 'json') return send(res, 200, r.data)
+              return send(res, 200, r.html, 'text/html; charset=utf-8')
+            }
+            if (seg[1] === 'findings' && !seg[2]) return send(res, 200, piracy.list({ kind: q('kind'), status: q('status'), open: q('open') === '1', all: q('all') === '1' }))
+            if (seg[1] === 'findings' && seg[2] && seg[3] === 'icon') {
+              const b = piracy.iconOf(seg[2])
+              return b ? send(res, 200, b, 'image/png') : send(res, 404, { error: 'icon' })
+            }
+            if (seg[1] === 'findings' && seg[2] && seg[3] === 'status' && req.method === 'POST') {
+              const b = JSON.parse((await readBody(req)).toString('utf8') || '{}')
+              return send(res, 200, piracy.setStatus(decodeURIComponent(seg[2]), String(b.status || ''), b.note || ''))
+            }
+            if (seg[1] === 'findings' && seg[2]) {
+              const fmt = q('format')
+              if (!fmt) {
+                const x = piracy.get(decodeURIComponent(seg[2]))
+                return x ? send(res, 200, x) : send(res, 404, { error: 'finding' })
+              }
+              const e = piracy.evidence(decodeURIComponent(seg[2]), fmt)
+              return send(res, 200, e.body, e.type)
+            }
+          } catch (e) {
+            return send(res, 400, { error: e.message })
+          }
+          return send(res, 404, { error: 'not found' })
         }
         // 完整性令牌：POST 新建验证方密钥（只这次显示）；GET 离线验证材料（服务端公钥、令牌密钥，只给管理员）
         if (seg[0] === 'token-verifier' && !ci && req.method === 'POST') {
@@ -1099,6 +1170,7 @@ export async function start({ port = 8790, data, local = false, token, host, qui
   const sweepTimer = setInterval(sweep, 3600_000)
   sweepTimer.unref()
   server.on('close', () => clearInterval(sweepTimer))
+  server.on('close', () => piracy.stopTimer())
   server.sweep = sweep
   server.on('close', () => store.close())
   if (quiet) return server

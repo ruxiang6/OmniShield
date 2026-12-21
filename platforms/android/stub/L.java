@@ -749,9 +749,139 @@ public final class L {
     static byte[] rnKey;
 
     /** Unity IL2CPP 元数据密钥交给原生核心并接管已加载的应用库（可重复调用，已接管的不重复改） */
+    static boolean uaDone;
+    /**
+     * Unity 资源加密表：解析自身 APK 的中央目录，找出加密条目（cfg.ua：条目名 → 随机数）的数据起点（zipalign / 签名后偏移才确定，所以运行时算），
+     * 组装成 'A' | 条目数 | 资源密钥 | 热更新校验密钥 | 条目 × (起点, 长度, 子密钥 = SHA256(资源密钥 ‖ 随机数)) | APK 路径，交给原生核心
+     */
+    static byte[] uaTable(byte[] dk) throws Exception {
+        JSONObject ua = cfg.optJSONObject("ua");
+        String uh = cfg.optString("uh", "");
+        if (ua == null && uh.length() == 0) return null;
+        if (ua == null) ua = new JSONObject();
+        byte[] salt = "u".getBytes("UTF-8");
+        byte[] ek = hkdf(dk, salt, "slb-unity-asset-e");
+        // 热更新密钥（每个应用固定、跨版本通用；没配时全 0）
+        byte[] mk = new byte[32];
+        if (uh.length() == 64) for (int i = 0; i < 32; i++) mk[i] = (byte) Integer.parseInt(uh.substring(i * 2, i * 2 + 2), 16);
+        java.util.ArrayList<long[]> ents = new java.util.ArrayList<long[]>();
+        java.util.ArrayList<byte[]> ks = new java.util.ArrayList<byte[]>();
+        RandomAccessFile f = new RandomAccessFile(apkPath, "r");
+        try {
+            long len = f.length();
+            int tail = (int) Math.min(len, 65557);
+            byte[] t = new byte[tail];
+            f.seek(len - tail);
+            f.readFully(t);
+            ByteBuffer tb = ByteBuffer.wrap(t).order(ByteOrder.LITTLE_ENDIAN);
+            int e = -1;
+            for (int i = tail - 22; i >= 0; i--) if (tb.getInt(i) == 0x06054b50) { e = i; break; }
+            if (e < 0) return null;
+            int cdN = tb.getShort(e + 10) & 0xffff;
+            long cdSize = tb.getInt(e + 12) & 0xffffffffL;
+            long cdOff = tb.getInt(e + 16) & 0xffffffffL;
+            byte[] cd = new byte[(int) cdSize];
+            f.seek(cdOff);
+            f.readFully(cd);
+            ByteBuffer c = ByteBuffer.wrap(cd).order(ByteOrder.LITTLE_ENDIAN);
+            byte[] lh = new byte[30];
+            for (int p = 0, k = 0; k < cdN && p + 46 <= cd.length; k++) {
+                int nl = c.getShort(p + 28) & 0xffff, xl = c.getShort(p + 30) & 0xffff, cl = c.getShort(p + 32) & 0xffff;
+                int method = c.getShort(p + 10) & 0xffff;
+                long csize = c.getInt(p + 20) & 0xffffffffL;
+                long lho = c.getInt(p + 42) & 0xffffffffL;
+                String name = new String(cd, p + 46, nl, "UTF-8");
+                String nonce = ua.optString(name, "");
+                if (nonce.length() == 32 && method == 0) {
+                    f.seek(lho);
+                    f.readFully(lh);
+                    ByteBuffer l = ByteBuffer.wrap(lh).order(ByteOrder.LITTLE_ENDIAN);
+                    long start = lho + 30 + (l.getShort(26) & 0xffff) + (l.getShort(28) & 0xffff);
+                    byte[] seed = new byte[48];
+                    System.arraycopy(ek, 0, seed, 0, 32);
+                    for (int i = 0; i < 16; i++) seed[32 + i] = (byte) Integer.parseInt(nonce.substring(i * 2, i * 2 + 2), 16);
+                    ents.add(new long[] {start, csize, ks.size()});
+                    ks.add(sha256(seed));
+                }
+                p += 46 + nl + xl + cl;
+            }
+        } finally {
+            f.close();
+        }
+        java.util.Collections.sort(ents, new java.util.Comparator<long[]>() {
+            public int compare(long[] a, long[] b) {
+                return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0;
+            }
+        });
+        byte[] path = apkPath.getBytes("UTF-8");
+        ByteBuffer o = ByteBuffer.allocate(69 + ents.size() * 48 + path.length).order(ByteOrder.LITTLE_ENDIAN);
+        o.put((byte) 'A').putInt(ents.size()).put(ek).put(mk);
+        for (long[] x : ents) o.putLong(x[0]).putLong(x[1]).put(ks.get((int) x[2]));
+        o.put(path);
+        java.util.Arrays.fill(ek, (byte) 0);
+        java.util.Arrays.fill(mk, (byte) 0);
+        return o.array();
+    }
+
+    static boolean aeDone;
+    /** 脚本 / 资源加密表：'SLBAE1\0\0' | 条目数 | 条目 × (名字长 u16, 名字（assets 内相对路径）, 子密钥 = SHA256(ek ‖ 随机数)），名字按无符号字节序排好（原生二分查找） */
+    static byte[] aeTable(byte[] dk) throws Exception {
+        JSONObject ae = cfg.optJSONObject("ae");
+        if (ae == null || ae.length() == 0) return null;
+        byte[] ek = hkdf(dk, "a".getBytes("UTF-8"), "slb-asset-e");
+        java.util.ArrayList<byte[]> names = new java.util.ArrayList<byte[]>();
+        java.util.Iterator<String> it = ae.keys();
+        while (it.hasNext()) names.add(it.next().getBytes("UTF-8"));
+        java.util.Collections.sort(names, new java.util.Comparator<byte[]>() {
+            public int compare(byte[] a, byte[] b) {
+                for (int i = 0; i < Math.min(a.length, b.length); i++) if (a[i] != b[i]) return (a[i] & 0xff) - (b[i] & 0xff);
+                return a.length - b.length;
+            }
+        });
+        int size = 12;
+        for (byte[] n : names) size += 2 + n.length + 32;
+        ByteBuffer o = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN);
+        o.put("SLBAE1".getBytes("UTF-8")).put((byte) 0).put((byte) 0).putInt(names.size());
+        for (byte[] n : names) {
+            String nonce = ae.getString(new String(n, "UTF-8"));
+            byte[] seed = new byte[48];
+            System.arraycopy(ek, 0, seed, 0, 32);
+            for (int i = 0; i < 16; i++) seed[32 + i] = (byte) Integer.parseInt(nonce.substring(i * 2, i * 2 + 2), 16);
+            o.putShort((short) n.length).put(n).put(sha256(seed));
+        }
+        java.util.Arrays.fill(ek, (byte) 0);
+        return o.array();
+    }
+
     static synchronized void unity() {
         try {
-            if (cfg == null || !cfg.optBoolean("unity") || !N.ok || rnKey == null) return;
+            if (cfg == null || !N.ok || rnKey == null) return;
+            boolean meta = cfg.optBoolean("unity");
+            boolean ua = cfg.optJSONObject("ua") != null || cfg.optString("uh", "").length() > 0;
+            boolean ae = cfg.optJSONObject("ae") != null;
+            if (!meta && !ua && !ae) return;
+            if (ae && !aeDone) {
+                // 脚本 / 资源加密：表只交一次；之后每次加载原生库都重新接管新库的 AAsset 导入（N.u(null)）
+                byte[] t = aeTable(rnKey);
+                aeDone = true;
+                if (t != null) {
+                    G.dbg("assets-enc " + N.u(t) + " files " + cfg.optJSONObject("ae").length());
+                    java.util.Arrays.fill(t, (byte) 0);
+                }
+            }
+            if (!uaDone && ua) {
+                byte[] t = uaTable(rnKey);
+                if (t != null) {
+                    int r2 = N.u(t);
+                    G.dbg("unity assets " + r2 + " entries " + ((t.length - 69) / 48));
+                    java.util.Arrays.fill(t, (byte) 0);
+                }
+                uaDone = true;
+            }
+            if (!meta) {
+                N.u(null);
+                return;
+            }
             byte[] salt = "u".getBytes("UTF-8");
             byte[] k = new byte[64];
             System.arraycopy(hkdf(rnKey, salt, "slb-unity-meta-e"), 0, k, 0, 32);
@@ -766,7 +896,13 @@ public final class L {
                     public void run() {
                         try {
                             Thread.sleep(3000);
-                            G.dbg("unity later " + N.u(null) + " opens " + N.u(new byte[1]));
+                            G.dbg("unity later " + N.u(null) + " opens " + N.u(new byte[1]) + " asset-reads " + N.u(new byte[3]) + " ua " + N.u(new byte[4]) + " apk " + apkPath);
+                            // 自检：外部存储里的 slba-test.bin（热更新密文）经接管后的 open 打开，应读到解密后的明文开头
+                            try {
+                                File tf = new File(G.app.getExternalFilesDir(null), "slba-test.bin");
+                                if (tf.exists()) G.dbg("unity slba-test " + Integer.toHexString(N.u(("T" + tf.getAbsolutePath()).getBytes("UTF-8"))));
+                            } catch (Throwable ignored) {
+                            }
                             byte[] dg = new byte[2048];
                             int dn = N.u(dg);
                             G.dbg("unity paths\n" + new String(dg, 0, Math.max(0, dn), "UTF-8"));

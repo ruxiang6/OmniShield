@@ -70,3 +70,109 @@ export function patchUnityLoads(src, stubCls) {
   })
   return { out, n }
 }
+
+// ── Unity 资源加密（AssetStudio / UABE 等直接从 data.unity3d、AssetBundle、.resS 里导出模型 / 贴图 / 音频 / 场景）──
+//   安装包内：条目原地加密、不压缩存放（apktool doNotCompress），Unity 打开自身 APK 按偏移 read 时原生核心按「条目内偏移」解密
+//   热更新：shield unity-seal 把下载用的资源包加密成 'SLBA1' 文件，LoadFromFile 打开时原生核心校验解密进 memfd
+//   密钥：ek = HKDF(dk, 'u', 'slb-unity-asset-e')，mk = HKDF(dk, 'u', 'slb-unity-asset-m')；子密钥 k' = SHA256(ek ‖ 随机数16)；
+//        第 b 块密钥流 = SHA256(k' ‖ b(u64 LE))
+import { createHash } from 'crypto'
+import { statSync, openSync, readSync, closeSync, mkdirSync, writeFileSync } from 'fs'
+import { homedir } from 'os'
+import { relative, sep } from 'path'
+
+export const assetKeys = (dk) => ({ ek: Buffer.from(hkdfSync('sha256', dk, Buffer.from('u'), Buffer.from('slb-unity-asset-e'), 32)), mk: Buffer.from(hkdfSync('sha256', dk, Buffer.from('u'), Buffer.from('slb-unity-asset-m'), 32)) })
+export const subKey = (ek, nonce) => createHash('sha256').update(ek).update(nonce).digest()
+/** 原地异或密钥流（rel：在条目 / 文件内的起始偏移） */
+export function uaXor(kp, buf, rel = 0) {
+  const out = Buffer.from(buf)
+  const bb = Buffer.alloc(8)
+  let cur = -1
+  let ks
+  for (let i = 0; i < out.length; i++) {
+    const p = rel + i
+    const b = Math.floor(p / 32)
+    if (b !== cur) {
+      bb.writeBigUInt64LE(BigInt(b))
+      ks = createHash('sha256').update(kp).update(bb).digest()
+      cur = b
+    }
+    out[i] ^= ks[p % 32]
+  }
+  return out
+}
+// 不加密：引擎启动配置 / 程序集清单（文本，没有美术资源）、托管代码目录（元数据另有加密）
+const KEEP = /(^|\/)(boot\.config|unity_app_guid|RuntimeInitializeOnLoads\.json|ScriptingAssemblies\.json|[^/]+\.json|[^/]+\.txt|[^/]+\.xml)$/
+const isUnityFS = (f) => {
+  try {
+    const fd = openSync(f, 'r')
+    const b = Buffer.alloc(8)
+    readSync(fd, b, 0, 8, 0)
+    closeSync(fd)
+    return b.toString('latin1', 0, 7) === 'UnityFS'
+  } catch {
+    return false
+  }
+}
+/** 要加密的条目（相对 APK 根的路径）：assets/bin/Data 下的数据文件（data.unity3d、*.assets(.splitN)、*.resource、*.resS、level*、globalgamemanagers 等），
+ *  以及 assets 下任何 UnityFS 资源包（StreamingAssets、Addressables 的 aa/）；exclude 为正则串数组 */
+export function assetCandidates(dec, exclude = []) {
+  const out = []
+  const ex = exclude.map((x) => new RegExp(x))
+  const walk = (d) => {
+    for (const e of readdirSync(d, { withFileTypes: true })) {
+      const p = join(d, e.name)
+      if (e.isDirectory()) {
+        walk(p)
+        continue
+      }
+      const rel = relative(dec, p).split(sep).join('/')
+      if (ex.some((r) => r.test(rel))) continue
+      if (rel.startsWith('assets/bin/Data/Managed/')) continue
+      if (KEEP.test(rel)) continue
+      const size = statSync(p).size
+      if (!size) continue
+      if (rel.startsWith('assets/bin/Data/') || isUnityFS(p)) out.push({ rel, size })
+    }
+  }
+  if (existsSync(join(dec, 'assets'))) walk(join(dec, 'assets'))
+  return out
+}
+/** 热更新密钥（每个应用一把，跨版本通用：热更新资源要被多个 App 版本读取，不能用每个构建各自的密钥）：
+ *  策略 android.unity.hotKey（64 位十六进制 / base64）优先；否则 ~/.slb-shield/unity-keys/<包名>.key（首次自动生成，权限 600）。
+ *  这把密钥要和加固工程一起备份：丢了就要重新加密全部热更新资源并发新版 */
+export function hotKeyFor(pkg, policyKey = '', home = join(homedir(), '.slb-shield')) {
+  if (policyKey) {
+    const t = String(policyKey).trim()
+    const b = /^[0-9a-f]{64}$/i.test(t) ? Buffer.from(t, 'hex') : Buffer.from(t, 'base64')
+    if (b.length !== 32) throw new Error('android.unity.hotKey 要 32 字节（64 位十六进制或 base64）')
+    return { key: b, file: null }
+  }
+  const dir = join(home, 'unity-keys')
+  const file = join(dir, `${String(pkg).replace(/[^\w.-]/g, '_')}.key`)
+  if (!existsSync(file)) {
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    writeFileSync(file, randomBytes(32).toString('hex') + '\n', { mode: 0o600 })
+  }
+  const b = Buffer.from(readFileSync(file, 'utf8').trim(), 'hex')
+  if (b.length !== 32) throw new Error(`热更新密钥文件损坏：${file}`)
+  return { key: b, file }
+}
+const hotSub = (hk, tag) => createHash('sha256').update(hk).update(tag).digest()
+/** 热更新资源包加密：'SLBA1' | 随机数(16) | 原长 u64 | HMAC-SHA256(SHA256(hk‖'m'), 密文) | 密文；密钥流子密钥 = SHA256(SHA256(hk‖'e') ‖ 随机数) */
+export function sealHotAsset(plain, hk) {
+  const nonce = randomBytes(16)
+  const ct = uaXor(subKey(hotSub(hk, 'e'), nonce), plain, 0)
+  const len = Buffer.alloc(8)
+  len.writeBigUInt64LE(BigInt(plain.length))
+  return Buffer.concat([Buffer.from('SLBA1'), nonce, len, createHmac('sha256', hotSub(hk, 'm')).update(ct).digest(), ct])
+}
+/** 解开（测试 / 排查用）：校验失败抛错 */
+export function openHotAsset(buf, hk) {
+  if (buf.toString('latin1', 0, 5) !== 'SLBA1') throw new Error('不是 SLBA1 文件')
+  const nonce = buf.subarray(5, 21)
+  const len = Number(buf.readBigUInt64LE(21))
+  const ct = buf.subarray(61)
+  if (ct.length !== len || !createHmac('sha256', hotSub(hk, 'm')).update(ct).digest().equals(buf.subarray(29, 61))) throw new Error('校验失败：密钥不对或文件被改动')
+  return uaXor(subKey(hotSub(hk, 'e'), nonce), ct, 0)
+}

@@ -327,16 +327,30 @@ export async function hardenApk(input, policy, opts = {}) {
     const rnBundles = P.rn?.encrypt !== false ? findRnBundles(join(dec, 'assets')) : []
     const rnOn = rnBundles.length > 0 && nativeOk
     // Unity：IL2CPP 元数据加密（需要原生核心）；Mono 后端只提示
-    const { detectUnity, metaKeys, sealMetadata, metadataSupported } = await import('./unity.mjs')
+    const { detectUnity, metaKeys, sealMetadata, metadataSupported, assetCandidates, assetKeys, subKey, uaXor, hotKeyFor } = await import('./unity.mjs')
     const unity = detectUnity(dec)
     const unityVerOk = metadataSupported(unity?.version) || P.unity?.forceMetadata === true
     const unityOn = !!unity?.il2cpp && P.unity?.encryptMetadata !== false && nativeOk && unityVerOk
+    // 资源加密（data.unity3d / AssetBundle / .resS 等）：同样需要原生核心；已实测版本同元数据（2021 及以前），更新版本需 forceAssets
+    const uaVerOk = metadataSupported(unity?.version) || P.unity?.forceAssets === true
+    const uaOn = !!unity && P.unity?.encryptAssets !== false && nativeOk && uaVerOk
+    if (unity && P.unity?.encryptAssets !== false && !uaVerOk) F.add('warn', 'unity', `Unity ${unity.version ? unity.version.text : '（版本未识别）'}：这一版尚未实测资源加密（已实测 Unity 2019.2、2021.3），默认不加密 data.unity3d / AssetBundle；确认后可设 android.unity.forceAssets 开启，务必实测加固版能进游戏`)
+    const unityHook = unityOn || uaOn
+    // 脚本 / 资源加密（Cocos JS / jsc / Lua、内嵌 Lua 的原生游戏……）：应用库经 AAssetManager 读 assets 时原生核心按位置解密
+    const { detectEngine, nativeAssetReaders, assetEncCandidates, aeKey, sealAsset } = await import('./assetenc.mjs')
+    const AE = P.assetEncrypt || {}
+    const aeEngine = detectEngine(dec)
+    const aeReaders = AE.enable === false ? [] : nativeAssetReaders(dec)
+    const aeList = AE.enable === false ? [] : assetEncCandidates(dec, { include: AE.include || [], exclude: AE.exclude || [], engine: aeEngine.name, skip: rnBundles.map((b) => `assets/${b.name}`) })
+    const aeOn = nativeOk && aeList.length > 0 && aeReaders.length > 0
+    if (aeList.length && !aeReaders.length && AE.enable !== false) F.add('warn', 'asset-enc', `assets 里有 ${aeList.length} 个脚本（${aeList.slice(0, 3).join('、')}${aeList.length > 3 ? ' 等' : ''}），但没有原生库经 AAssetManager 读取它们（可能由 Java / WebView 读取），未加密`)
+    if (aeList.length && aeReaders.length && !nativeOk) F.add('warn', 'asset-enc', `脚本 / 资源加密需要原生核心（${EDITION === 'oss' ? COMMERCIAL_MSG : '本机 clang / lld 且应用 ABI 受支持'}），本次未加密 ${aeList.length} 个文件`)
     if (unity?.il2cpp && P.unity?.encryptMetadata !== false && !unityVerOk) F.add('warn', 'unity', `Unity ${unity.version ? unity.version.text : '（版本未识别）'} IL2CPP：这一版尚未实测元数据加密（已实测 Unity 2019.2、2021.3），默认不加密；确认这一版的 libil2cpp 按文件路径读元数据（自行实测加固版能进游戏）后，可设 android.unity.forceMetadata 开启；libil2cpp.so / libunity.so 照常随 SO 代码加壳加密`)
     if (unity?.il2cpp && !nativeOk && P.unity?.encryptMetadata !== false) F.add('warn', 'unity', `Unity IL2CPP 元数据（global-metadata.dat）未加密：需要原生核心（${EDITION === 'oss' ? COMMERCIAL_MSG : '本机 clang / lld 且应用 ABI 受支持'}）`)
     if (unity?.mono) F.add('warn', 'unity', 'Unity Mono 后端：C# 代码在 Assembly-CSharp.dll（.NET IL），dnSpy 等可直接反编译；建议在 Unity 里改用 IL2CPP 后端，再用本工具加密元数据')
     if (rnBundles.length && !nativeOk) F.add('warn', 'rn', `React Native 包（${rnBundles.map((b) => b.name).join('、')}）未加密：需要原生核心（${EDITION === 'oss' ? COMMERCIAL_MSG : '本机 clang / lld 且应用 ABI 受支持'}）`)
-    if (P.stringEncrypt !== false || P.stripLogs || spEncrypt || P.detections.mockLocation || (vmpOn && nativeOk) || cffOn || rnOn || assetsOn || unityOn) {
-      const r = encryptDexStrings(t, input, work, { exclude: P.stringExclude || [], encrypt: P.stringEncrypt !== false, stripLogs: P.stripLogs, spEncrypt, spSkip: P.dataEncrypt?.skip || [], spDefault: spEncrypt && !!P.dataEncrypt?.defaultPrefs, origApp, mockLocation: (P.detections.mockLocation?.action || 'ignore') !== 'ignore', stub: `${ctx.pkg}.A`, rn: rnOn ? `L${ctx.pkg.replace(/\./g, '/')}/A;` : null, unity: unityOn ? `L${ctx.pkg.replace(/\./g, '/')}/A;` : null, cff: cffOn ? P.cff || {} : null, assets: assetsOn ? { mode: assetsApply ? 'apply' : 'report', core: AS.core === 'java2c' ? 'java2c' : 'vmp', maxCore: AS.maxCore, exclude: AS.exclude || [], cffOnly: !userCff } : null, vmp: vmpOn && nativeOk ? { include: P.vmp?.include || [], auto: !!P.vmp?.auto, maxMethods: P.vmp?.maxMethods, perm, java2c: j2cOn ? { include: P.java2c.include || [], auto: !!P.java2c.auto } : null } : null })
+    if (P.stringEncrypt !== false || P.stripLogs || spEncrypt || P.detections.mockLocation || (vmpOn && nativeOk) || cffOn || rnOn || assetsOn || unityHook || aeOn) {
+      const r = encryptDexStrings(t, input, work, { exclude: P.stringExclude || [], encrypt: P.stringEncrypt !== false, stripLogs: P.stripLogs, spEncrypt, spSkip: P.dataEncrypt?.skip || [], spDefault: spEncrypt && !!P.dataEncrypt?.defaultPrefs, origApp, mockLocation: (P.detections.mockLocation?.action || 'ignore') !== 'ignore', stub: `${ctx.pkg}.A`, rn: rnOn ? `L${ctx.pkg.replace(/\./g, '/')}/A;` : null, unity: unityHook ? `L${ctx.pkg.replace(/\./g, '/')}/A;` : null, ae: aeOn ? `L${ctx.pkg.replace(/\./g, '/')}/A;` : null, cff: cffOn ? P.cff || {} : null, assets: assetsOn ? { mode: assetsApply ? 'apply' : 'report', core: AS.core === 'java2c' ? 'java2c' : 'vmp', maxCore: AS.maxCore, exclude: AS.exclude || [], cffOnly: !userCff } : null, vmp: vmpOn && nativeOk ? { include: P.vmp?.include || [], auto: !!P.vmp?.auto, maxMethods: P.vmp?.maxMethods, perm, java2c: j2cOn ? { include: P.java2c.include || [], auto: !!P.java2c.auto } : null } : null })
       dexes.splice(0, dexes.length, ...r.dexes)
       dexStats = r.stats
       vmOut = r.vm
@@ -422,6 +436,47 @@ export async function hardenApk(input, policy, opts = {}) {
     }
     // Unity IL2CPP 元数据：原地换成密文（运行时原生核心在内存里解密）
     let unityDone = false
+    // 资源加密：条目原地加密，记下随机数（运行时按条目名找数据起点），回包时这些条目不压缩
+    const uaMap = {}
+    const uaNoCompress = []
+    let uaHot = ''
+    if (uaOn && nat && dexStats?.unity) {
+      // 热更新密钥（每个应用固定）：随加密配置下发，运行时打开 'SLBA1' 热更新资源时用
+      if (P.unity?.hotAssets !== false) {
+        const hk = hotKeyFor(pkg, P.unity?.hotKey || '')
+        uaHot = hk.key.toString('hex')
+        F.add('ok', 'unity', `Unity 热更新资源：用 shield unity-seal --pkg ${pkg} <资源包…> 加密后下发（游戏用 AssetBundle.LoadFromFile 等读取本地文件时自动校验解密进内存，明文不落盘）；热更新密钥${hk.file ? `在 ${hk.file}，请与工程一起离线备份` : '取自策略 android.unity.hotKey'}`)
+      }
+      const { ek } = assetKeys(dk)
+      const list = assetCandidates(dec, P.unity?.assetsExclude || [])
+      let bytes = 0
+      for (const { rel } of list) {
+        const f = join(dec, ...rel.split('/'))
+        const nonce = rand(16)
+        writeFileSync(f, uaXor(subKey(ek, nonce), readFileSync(f), 0))
+        uaMap[rel] = nonce.toString('hex')
+        uaNoCompress.push(rel)
+        bytes += statSync(f).size
+      }
+      if (list.length) {
+        const bundles = list.filter((x) => !x.rel.startsWith('assets/bin/Data/')).length
+        F.add('ok', 'unity', `Unity 资源加密：${list.length} 个文件（${(bytes / 1048576).toFixed(1)} MB）原地加密——data.unity3d / 序列化资源 / .resource / .resS${bundles ? `、${bundles} 个 AssetBundle（StreamingAssets / Addressables）` : ''}，AssetStudio / UABE 等导不出模型、贴图、音频、场景；运行时 Unity 按偏移读取时原生核心逐段解密（不落盘、不占额外内存）。热更新资源包可用 shield unity-seal 加密后下发`)
+      }
+    } else if (uaOn && nat && !dexStats?.unity) F.add('warn', 'unity', 'Unity 资源未加密：业务代码里没找到 UnityPlayer 加载原生库的调用')
+    const aeMap = {}
+    if (aeOn && nat && dexStats?.ae) {
+      const ek = aeKey(dk)
+      const kinds = {}
+      for (const rel of aeList) {
+        const f = join(dec, ...rel.split('/'))
+        const nonce = rand(16)
+        writeFileSync(f, sealAsset(ek, nonce, readFileSync(f)))
+        aeMap[rel.replace(/^assets\//, '')] = nonce.toString('hex')
+        const ext = (/\.([^./]+)$/.exec(rel) || [])[1] || '其他'
+        kinds[ext] = (kinds[ext] || 0) + 1
+      }
+      F.add('ok', 'asset-enc', `脚本 / 资源加密${aeEngine.name ? `（${aeEngine.name}）` : ''}：${aeList.length} 个文件（${Object.entries(kinds).map(([k, v]) => `.${k} ${v}`).join('、')}）原地加密，解包只能拿到密文；运行时 ${aeReaders.slice(0, 3).join('、')} 经 AAssetManager 读取时原生核心按位置解密（read / getBuffer / seek，明文不落盘、不经 Java 层；${dexStats.ae} 处加载原生库的调用接入）`)
+    } else if (aeOn && nat && !dexStats?.ae) F.add('warn', 'asset-enc', '脚本 / 资源未加密：业务代码里没找到 System.loadLibrary 调用')
     if (unityOn) {
       if (!nat) F.add('warn', 'unity', 'Unity IL2CPP 元数据未加密：原生核心构建失败')
       else if (!dexStats?.unity) F.add('warn', 'unity', 'Unity IL2CPP 元数据未加密：业务代码里没找到 UnityPlayer 加载原生库的调用（com/unity3d/player 下的 System.loadLibrary）')
@@ -479,7 +534,7 @@ export async function hardenApk(input, policy, opts = {}) {
               continue
             }
             writeFileSync(join(dir, f), r.buf)
-            soPacked.push({ abi, name: f, hash: r.hash, ranges: r.ranges.filter((x) => x.n === '.text') })
+            soPacked.push({ abi, name: f, hash: r.hash, ranges: r.ranges.filter((x) => x.n === '.text'), extra: r.ranges.filter((x) => x.n !== '.text' && x.n !== '.rodata').map((x) => x.n) })
           } catch (e) {
             F.add('warn', 'sopack', `${abi}/${f} 未加壳：${e.message}`)
           }
@@ -492,7 +547,7 @@ export async function hardenApk(input, policy, opts = {}) {
       const flutterLib = soPacked.some((x) => x.name === 'libapp.so') && readdirSync(join(dec, 'lib')).some((a) => existsSync(join(dec, 'lib', a, 'libflutter.so')))
       if (flutterLib) F.add('ok', 'flutter', 'Flutter：Dart 业务代码（libapp.so 里的 AOT 机器码与对象快照，含字符串常量、类名）已随 SO 代码加壳加密，blutter / reFlutter 等静态分析工具读不到；Flutter 引擎 libflutter.so 同样加壳。建议构建时再加 flutter build --obfuscate --split-debug-info 混淆 Dart 符号名')
       else if (existsSync(join(dec, 'lib')) && readdirSync(join(dec, 'lib')).some((a) => existsSync(join(dec, 'lib', a, 'libapp.so')) && existsSync(join(dec, 'lib', a, 'libflutter.so')))) F.add('warn', 'flutter', 'Flutter：libapp.so（Dart 业务代码与快照）未加壳，Dart 字符串与类名可被静态分析；请检查 android.soPackExclude / soExclude')
-      if (soPacked.length) F.add('ok', 'sopack', `SO 代码加壳：${soPacked.length} 个（${[...new Set(soPacked.map((x) => x.name))].join('、')}）的 .text / .rodata 已加密，加载时才在本应用进程内解密（密钥与包名绑定，拷到别的应用里加载即终止）；解密后代码哈希已记录，运行时比对防 inline hook`)
+      if (soPacked.length) F.add('ok', 'sopack', `SO 代码加壳：${soPacked.length} 个（${[...new Set(soPacked.map((x) => x.name))].join('、')}）的 .text / .rodata${(() => { const ex = [...new Set(soPacked.flatMap((x) => (x.extra || []).map((n) => `${x.name} 的 ${n}`)))]; return ex.length ? ` 与其他代码节（${ex.join('、')}）` : '' })()} 已加密，加载时才在本应用进程内解密（密钥与包名绑定，拷到别的应用里加载即终止）；解密后代码哈希已记录，运行时比对防 inline hook`)
     }
 
     // SO 加壳（第一级）：lib/<ABI>/*.so 移出 APK，按 ABI 压缩加密进 assets（密钥同样绑定签名证书）。
@@ -537,6 +592,9 @@ export async function hardenApk(input, policy, opts = {}) {
       ...(fx ? { fx: fx.name, fxHook: P.extractHook !== false } : {}),
       ...(rnBlobs.length ? { rn: rnMap } : {}),
       ...(unityDone ? { unity: true } : {}),
+      ...(Object.keys(uaMap).length ? { ua: uaMap } : {}),
+      ...(uaHot ? { uh: uaHot } : {}),
+      ...(Object.keys(aeMap).length ? { ae: aeMap } : {}),
       // 应用完整性令牌：配了风控服务器且 integrityToken.enable 时，运行时向服务器申领令牌（业务经 com.slbshield.Integrity 取请求头）
       ...(policy.integrityToken?.enable && policy.server?.url ? { token: true } : {}),
       ...(soPacked.length ? { soHash: soPacked.map((x) => ({ abi: x.abi, name: x.name, hash: x.hash, off: x.ranges[0]?.vaddr || 0, size: x.ranges[0]?.size || 0 })) } : {}),
@@ -624,6 +682,19 @@ export async function hardenApk(input, policy, opts = {}) {
       if (!/^doNotCompress:/m.test(yml)) yml += '\ndoNotCompress:\n- so\n'
       else if (!/^doNotCompress:[\s\S]*?^- so$/m.test(yml)) yml = yml.replace(/^doNotCompress:\n/m, 'doNotCompress:\n- so\n')
       writeFileSync(ymlFile, yml)
+    }
+    // Unity 加密资源：必须不压缩存放（运行时按 APK 内偏移解密）
+    if (uaNoCompress.length) {
+      const ymlFile = join(dec, 'apktool.yml')
+      let yml = readFileSync(ymlFile, 'utf8')
+      const q = (x) => (/[:#'"{}[\],&*?|<>=!%@`]|^[-\s]|\s$/.test(x) ? `'${x.replace(/'/g, "''")}'` : x)
+      const have = new Set([...yml.matchAll(/^- (.+)$/gm)].map((m) => m[1].replace(/^'(.*)'$/, '$1').replace(/''/g, "'")))
+      const add = uaNoCompress.filter((x) => !have.has(x)).map((x) => `- ${q(x)}`).join('\n')
+      if (add) {
+        if (!/^doNotCompress:/m.test(yml)) yml += `\ndoNotCompress:\n${add}\n`
+        else yml = yml.replace(/^doNotCompress:\n/m, `doNotCompress:\n${add}\n`)
+        writeFileSync(ymlFile, yml)
+      }
     }
     run(t.apktool, ['b', dec, '-o', unsigned])
     // 全文件完整性清单（BK-014）：以回包后的内容为准，加密后作为一个 assets 文件追加（追加不改变其他条目）

@@ -26,9 +26,25 @@ public class B extends Activity {
         super.onCreate(b);
         shown = true;
         final String code = L.blocked == null ? "D06" : L.blocked;
+        // 阻断前把排队的风险事件（含完整性失败、安装包度量：证书 / 包名 / 安装来源）发给服务端：重签名的盗版一启动服务端就知道
+        if (G.app == null) G.app = getApplication();
+        final Thread up = new Thread(new Runnable() {
+            public void run() {
+                try {
+                    G.flush(5000);
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+        up.setDaemon(true);
+        up.start();
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Light_Dialog_Alert).setTitle(G.msg("title", code)).setMessage(G.msg("block", code)).setCancelable(false)
                 .setPositiveButton("OK", new DialogInterface.OnClickListener() {
                     public void onClick(DialogInterface d, int w) {
+                        try {
+                            up.join(3000);
+                        } catch (InterruptedException ignored) {
+                        }
                         finishAffinity();
                         Process.killProcess(Process.myPid());
                     }

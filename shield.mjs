@@ -21,6 +21,7 @@
  *                                                安全组件包：按应用生成密钥白盒表 + 各端安全键盘 SDK（密钥只出现在 server/wb-key.hex）
  *   node shield.mjs prepare [--root 目录]         桌面端：对编译产物 out/ 加固（build.mjs 自动调用）
  *   node shield.mjs scan <目录 | 安装包...>       安全扫描 / 复检（.exe .dmg .AppImage .deb、解包目录、out/）
+ *   node shield.mjs unity-seal <资源包文件或目录…> --pkg <包名> [--out 目录]  Unity 热更新资源加密（'SLBA1'，游戏 LoadFromFile 读取时原生核心自动解密）
  *   node shield.mjs assets <.apk | .ipa / .app | 鸿蒙工程 | H5 目录> [--json 输出.json] [--all]  资产识别（加固前预分析）：按代码行为把业务函数分为核心 / 重要 / 基础并给出依据与建议
  *   node shield.mjs verify-dist [目录]            复检目录下全部安装包（默认 dist/）
  *   node shield.mjs restack <buildId> [堆栈文件]  把用户发来的混淆后崩溃堆栈还原成原始位置（不给文件则读标准输入）
@@ -250,7 +251,7 @@ try {
       break
     }
     case 'perf': {
-      // 加固前后性能对比（安卓）：shield perf 原包.apk 加固包.apk [--serial 设备号] [--rounds 3] [--starts 6] [--cpu-sec 20] [--steady-after 30] [--monkey 500] [--out 报告.md]
+      // 加固前后性能对比（安卓）：shield perf 原包.apk 加固包.apk [--serial 设备号] [--rounds 3] [--starts 6] [--cpu-sec 20] [--steady-after 30] [--monkey 500] [--fps 秒数（游戏帧率对照）] [--out 报告.md]
       //   阈值默认按常见 RFP（冷启动 ≤ +300 ms、包体 ≤ +20%、CPU ≤ +5 个百分点、内存 ≤ +10%），可用策略 perf.thresholds 覆盖；全部达标退出码 0
       const [o, h] = positional.map((x) => resolve(x))
       if (!o || !h || !/\.apk$/i.test(o) || !/\.apk$/i.test(h)) throw new Error('用法：shield perf 原包.apk 加固包.apk [--serial 设备号] [--out 报告.md]')
@@ -259,7 +260,7 @@ try {
       const pol = opt('policy') ? JSON.parse(readFileSync(resolve(opt('policy')), 'utf8')) : {}
       const { perfCompare } = await import('./platforms/android/perf.mjs')
       log.step(`性能对比 ${basename(o)} ↔ ${basename(h)}（设备 ${serial}）`)
-      const r = perfCompare({ orig: o, hard: h, serial, rounds: +opt('rounds', 3), starts: +opt('starts', 6), cpuSec: +opt('cpu-sec', 20), steadyAfter: +opt('steady-after', 30), monkey: +opt('monkey', 500), thresholds: pol.perf?.thresholds || {}, log: (m) => log.info(m) })
+      const r = perfCompare({ orig: o, hard: h, serial, rounds: +opt('rounds', 3), starts: +opt('starts', 6), cpuSec: +opt('cpu-sec', 20), steadyAfter: +opt('steady-after', 30), monkey: +opt('monkey', 500), fps: +opt('fps', 0), thresholds: pol.perf?.thresholds || {}, log: (m) => log.info(m) })
       const out = resolve(opt('out', join(process.env.SHIELD_REPORTS_DIR || join(PROJECT_ROOT, 'reports'), `perf-${r.pkg}-${Date.now()}.md`)))
       mkdirSync(dirname(out), { recursive: true })
       writeFileSync(out, r.md)
@@ -347,6 +348,36 @@ try {
     case 'start':
       await startMenu()
       break
+    case 'unity-seal': {
+      // Unity 热更新资源加密：用应用的热更新密钥把资源包（AssetBundle 等）加密成 'SLBA1' 文件，游戏 LoadFromFile 读取时原生核心自动解密
+      const pkg = opt('pkg')
+      if (!positional.length || (!pkg && !opt('key'))) throw new Error('用法：shield unity-seal <资源包文件或目录…> --pkg <包名> [--key <64 位十六进制>] [--out 输出目录（默认原地加密）] [--open 解开（排查用）]')
+      const { hotKeyFor, sealHotAsset, openHotAsset } = await import('./platforms/android/unity.mjs')
+      const { statSync: st, readdirSync: rd, readFileSync: rf, writeFileSync: wf, mkdirSync: md } = await import('fs')
+      const { join: pj, relative: rel, dirname: dn } = await import('path')
+      const hk = hotKeyFor(pkg || 'custom', opt('key') || '').key
+      const files = []
+      const walk = (p, root) => (st(p).isDirectory() ? rd(p).forEach((e) => walk(pj(p, e), root)) : files.push({ p, root }))
+      for (const x of positional) walk(x, st(x).isDirectory() ? x : dn(x))
+      const out = opt('out')
+      let n = 0
+      let skipped = 0
+      for (const { p, root } of files) {
+        const b = rf(p)
+        const isSealed = b.toString('latin1', 0, 5) === 'SLBA1'
+        if (argv.includes('--open') ? !isSealed : isSealed) {
+          skipped++
+          continue
+        }
+        const r = argv.includes('--open') ? openHotAsset(b, hk) : sealHotAsset(b, hk)
+        const dst = out ? pj(out, rel(root, p)) : p
+        md(dn(dst), { recursive: true })
+        wf(dst, r)
+        n++
+      }
+      console.log(`${argv.includes('--open') ? '解开' : '加密'} ${n} 个文件${skipped ? `，跳过 ${skipped} 个（${argv.includes('--open') ? '不是' : '已是'}密文）` : ''}${out ? ` → ${out}` : '（原地）'}`)
+      break
+    }
     case 'assets': {
       if (!positional.length) throw new Error('用法：shield assets <.apk | .ipa / .app | 鸿蒙工程 | H5 目录> [--json 输出.json] [--all]')
       const { analyzeApk, dotted } = await import('./platforms/android/assets.mjs')

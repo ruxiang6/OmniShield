@@ -942,9 +942,14 @@ public final class G {
 
     // ── 服务端（响应带 ECDSA P-256 签名 + 随机数回显，验签通过才采信） ─────────
 
+    /** 上报用的 Context：应用已起来用 Application；阻断 / 预检失败时（业务 Application 没创建）退回壳的 base Context */
+    static android.content.Context ctx() {
+        return app != null ? app : L.base;
+    }
+
     static String device() {
         try {
-            String id = android.provider.Settings.Secure.getString(app.getContentResolver(), "android_id");
+            String id = android.provider.Settings.Secure.getString(ctx().getContentResolver(), "android_id");
             return L.hex(L.sha256(("slb-shield-dev|" + id).getBytes("UTF-8"))).substring(0, 32);
         } catch (Exception e) {
             return "";
@@ -991,9 +996,25 @@ public final class G {
         }
     }
 
+    /** 安装来源（哪个应用市场装的）：盗版监测按渠道定位被重打包的安装包 */
+    static String installer() {
+        try {
+            String p;
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.content.pm.InstallSourceInfo i = ctx().getPackageManager().getInstallSourceInfo(ctx().getPackageName());
+                p = i.getInstallingPackageName();
+                if (p == null) p = i.getInitiatingPackageName();
+            } else p = ctx().getPackageManager().getInstallerPackageName(ctx().getPackageName());
+            return p == null ? "" : p;
+        } catch (Throwable e) {
+            return "";
+        }
+    }
+
     static JSONObject call(String api, JSONObject body, int timeout) {
         try {
             JSONObject server = L.cfg.optJSONObject("server");
+            final android.content.Context app = ctx();
             if (server == null || server.optString("url").isEmpty() || app == null) {
                 dbg("call " + api + " skipped: server=" + (server != null) + " app=" + (app != null));
                 return null;
@@ -1001,7 +1022,7 @@ public final class G {
             String nonce = L.hex(L.sha256((System.nanoTime() + "|" + Math.random()).getBytes())).substring(0, 32);
             body.put("buildId", L.cfg.optString("buildId")).put("nonce", nonce).put("ts", System.currentTimeMillis()).put("device", device())
                     .put("platform", "android").put("arch", Build.SUPPORTED_ABIS[0]).put("appVersion", app.getPackageManager().getPackageInfo(app.getPackageName(), 0).versionName)
-                    .put("measure", new JSONObject().put("cert", L.certHex)).put("channel", L.channel);
+                    .put("measure", new JSONObject().put("cert", L.certHex).put("pkg", app.getPackageName()).put("installer", installer())).put("channel", L.channel);
             HttpURLConnection c = (HttpURLConnection) new URL(server.getString("url").replaceAll("/$", "") + api).openConnection();
             if (c instanceof javax.net.ssl.HttpsURLConnection) {
                 javax.net.ssl.SSLSocketFactory f = tls(server);

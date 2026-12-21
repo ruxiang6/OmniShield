@@ -148,6 +148,26 @@ GitHub Actions / GitLab CI / Jenkins 模板见 `ci/`，完整步骤见 `docs/CI�
 - 业务系统查设备风险：`GET /api/intel/device/<设备号>`，请求头 `x-api-key`；返回 0–100 分、等级与原因（设备指纹变化、同一指纹多设备号、账号换设备、IP 波动、启动频率 / 规律、高危环境、篡改）。客户端上报里带 `fp`（硬件指纹）/ `account`（账号）时参与交叉分析。
 - 预警格式：通用 JSON（请求头 `x-omnishield-signature` = HMAC-SHA256）、`wecom` 企业微信、`dingtalk` 钉钉、`feishu` 飞书；短信 / 邮件用你们的网关接通用 JSON。
 
+## 盗版仿冒监测（BK-102）
+
+控制台「盗版仿冒」页，用法见《使用手册》服务器部署一节。接口（管理员令牌）：
+
+| 接口 | 作用 |
+|---|---|
+| `GET /api/admin/piracy` | 概况：配置、总数、按类型 / 状态统计、未关闭数、最近一次巡检 |
+| `PUT /api/admin/piracy/config` | 配置：`sources`（market / feed / dir / urls）、`intervalMin`、`thresholds`（name / icon / prefilter）、`slaHours`、`owner` / `contact`、`maxDownloadMB`、`keepSamples` |
+| `POST /api/admin/piracy/genuine?name=&keywords=a,b` | 上传正版安装包登记（请求体为安装包） |
+| `DELETE /api/admin/piracy/genuine/<id>` | 删除正版登记 |
+| `POST /api/admin/piracy/check?market=&page=` | 上传可疑安装包即时判定并记录 |
+| `POST /api/admin/piracy/scan?source=` | 立即巡检（全部或指定来源），末尾自动复查 |
+| `POST /api/admin/piracy/recheck` | 只做复查（核实下架、超时预警） |
+| `GET /api/admin/piracy/findings?kind=&status=&open=1` | 发现列表 |
+| `GET /api/admin/piracy/findings/<id>?format=json\|html\|letter` | 单条记录 / 证据 / 下架申请函 |
+| `POST /api/admin/piracy/findings/<id>/status` | 改状态：`{ "status": "confirmed\|takedown-requested\|removed\|false-positive\|ignored", "note": "" }` |
+| `GET /api/admin/piracy/report?month=YYYY-MM&format=html\|md\|json` | 月报 |
+
+数据在数据目录：`piracy.json`（配置与正版登记）、`piracy-findings.json`（发现与处置记录），有主密钥时加密；`piracy/icons/`（图标）、`piracy/samples/`（取证留存的安装包，`keepSamples: false` 可关）。
+
 ## 容量与存储（BK-082）
 
 - 存储：数据目录下 `shield.db`（SQLite，Node 自带 `node:sqlite`，WAL + 批量事务写入）；运行环境没有 `node:sqlite` 时自动退回 JSON 文件。旧版 `devices.json` 首次启动自动导入。

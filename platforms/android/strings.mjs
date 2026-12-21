@@ -174,6 +174,14 @@ export function encryptDexStrings(t, input, work, opts = {}) {
     for (const f of walk(join(sm, d))) {
       const rel = relative(join(sm, d), f).replace(/\\/g, '/')
       // React Native 包加密：RN 读包的 JNI 调用前插入壳调用（RN 属第三方库，其余改写不做）
+      // 脚本 / 资源加密：应用里所有 System.loadLibrary / System.load 之后插壳调用（新加载的库立即接管 AAsset 读取）
+      if (opts.ae && !rel.startsWith('com/unity3d/')) {
+        const r = patchUnityLoads(readFileSync(f, 'utf8'), opts.ae)
+        if (r.n) {
+          writeFileSync(f, r.out)
+          stats.ae = (stats.ae || 0) + r.n
+        }
+      }
       if (opts.unity && rel.startsWith('com/unity3d/')) {
         const r = patchUnityLoads(readFileSync(f, 'utf8'), opts.unity)
         if (r.n) {

@@ -35,7 +35,7 @@ pre{white-space:pre-wrap;word-break:break-all;font-size:12px;background:var(--bg
 </header>
 <main id="main"><div class="card mut">请输入管理员令牌（服务端启动时打印，或环境变量 SHIELD_ADMIN_TOKEN）。</div></main>
 <script>
-const TABS = { overview: '概览', forensics: '攻击取证', events: '风险事件', devices: '设备', builds: '构建', policy: '策略下发', jobs: '加固任务', history: '加固记录' }
+const TABS = { overview: '概览', forensics: '攻击取证', piracy: '盗版仿冒', events: '风险事件', devices: '设备', builds: '构建', policy: '策略下发', jobs: '加固任务', history: '加固记录' }
 let token = ''
 try { token = sessionStorage.getItem('shield-token') || '' } catch {}
 const $ = (s) => document.querySelector(s)
@@ -63,6 +63,88 @@ const VIEWS = {
       <div><span class="mut">平均加固耗时</span><b>${o.harden.avgPrepareSec}s</b></div><div><span class="mut">进行中任务</span><b>${o.jobs}</b></div></div>
       <div class="card" style="margin-top:14px"><b>风险类型分布</b>${table(['类型', '次数'], codes)}</div>
       <div class="card"><b>服务端公钥</b><p class="mut">填进加固策略 policy.server.serverPublicKey，客户端用它验证服务端响应（防中间人）。</p><pre>${esc(o.serverPublicKey)}</pre></div>`
+  },
+  async piracy() {
+    const o = await api('/api/admin/piracy')
+    const f = (() => { try { return JSON.parse(sessionStorage.getItem('pf-filter') || '{}') } catch { return {} } })()
+    const items = await api(`/api/admin/piracy/findings?${f.kind ? 'kind=' + f.kind + '&' : ''}${f.status ? 'status=' + f.status + '&' : ''}${f.open ? 'open=1' : ''}`)
+    const K = o.kinds, S = o.statuses
+    const lv = (l) => `<span class="${l === 'high' ? 'err' : l === 'medium' ? 'warn' : 'mut'}">${l === 'high' ? '高' : l === 'medium' ? '中' : l === 'low' ? '低' : '—'}</span>`
+    const ico = (id) => `<img data-ico="${esc(id)}" width="32" height="32" style="border-radius:7px;border:1px solid var(--line);vertical-align:middle" alt="">`
+    const dl = async (url, name) => {
+      const r = await fetch(url, { headers: { authorization: 'Bearer ' + token } })
+      const el = document.createElement('a')
+      el.href = URL.createObjectURL(await r.blob())
+      el.download = name
+      el.click()
+    }
+    setTimeout(async () => {
+      // 图标要带令牌取
+      for (const im of document.querySelectorAll('[data-ico]')) {
+        const id = im.dataset.ico
+        const r = await fetch(`/api/admin/piracy/${id.startsWith('g-') ? 'genuine' : 'findings'}/${encodeURIComponent(id)}/icon`, { headers: { authorization: 'Bearer ' + token } })
+        if (r.ok) im.src = URL.createObjectURL(await r.blob())
+      }
+      $('#pfUp').onclick = async () => {
+        const file = $('#pfFile').files[0]
+        if (!file) return alert('选择正版安装包（APK / IPA / HAP）')
+        $('#pfMsg').textContent = '解析中…'
+        const r = await api(`/api/admin/piracy/genuine?keywords=${encodeURIComponent($('#pfKw').value)}&file=${encodeURIComponent(file.name)}${$('#pfName').value ? '&name=' + encodeURIComponent($('#pfName').value) : ''}`, { method: 'POST', body: file })
+        $('#pfMsg').textContent = r.error ? r.error : `已登记：${r.genuine.name}（${r.genuine.ids.join(' / ')}）`
+        if (!r.error) render()
+      }
+      $('#pfChk').onclick = async () => {
+        const file = $('#pfFile2').files[0]
+        if (!file) return alert('选择要核对的安装包')
+        $('#pfMsg2').textContent = '核对中…'
+        const r = await api(`/api/admin/piracy/check?file=${encodeURIComponent(file.name)}&market=${encodeURIComponent($('#pfMk').value)}&page=${encodeURIComponent($('#pfPg').value)}`, { method: 'POST', body: file })
+        $('#pfMsg2').textContent = r.error ? r.error : r.kind ? `${K[r.kind]}${r.reasons ? '：' + r.reasons.join('；') : ''}` : '与已登记的正版无关'
+        if (r.kind && r.kind !== 'genuine') render()
+      }
+      $('#pfScan').onclick = async () => {
+        $('#pfScan').disabled = true
+        $('#pfScan').textContent = '巡检中…'
+        const r = await api('/api/admin/piracy/scan', { method: 'POST' })
+        alert(`巡检完成：分析 ${r.analyzed}、新判定 ${r.found}、预过滤跳过 ${r.skipped}、复查下架 ${r.recheck?.removed || 0}、超时 ${r.recheck?.overdue || 0}${r.errors?.length ? '\n错误：\n' + r.errors.join('\n') : ''}`)
+        render()
+      }
+      $('#pfCfg').onclick = async () => {
+        let v
+        try { v = JSON.parse($('#pfCfgT').value) } catch (e) { return alert('JSON 格式错误：' + e.message) }
+        const r = await api('/api/admin/piracy/config', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(v) })
+        alert(r.error || '已保存')
+      }
+      $('#pfFilter').onclick = () => {
+        try { sessionStorage.setItem('pf-filter', JSON.stringify({ kind: $('#pfK').value, status: $('#pfS').value, open: $('#pfO').checked })) } catch {}
+        render()
+      }
+      $('#pfRep').onclick = () => dl(`/api/admin/piracy/report?month=${$('#pfMon').value}`, `盗版仿冒监测月报-${$('#pfMon').value}.html`)
+      document.querySelectorAll('[data-del]').forEach((b) => (b.onclick = async () => { if (confirm('删除这条正版登记？')) { await api('/api/admin/piracy/genuine/' + encodeURIComponent(b.dataset.del), { method: 'DELETE' }); render() } }))
+      document.querySelectorAll('[data-st]').forEach((sel) => (sel.onchange = async () => {
+        const note = prompt('备注（可空）：') ?? ''
+        const r = await api(`/api/admin/piracy/findings/${encodeURIComponent(sel.dataset.st)}/status`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ status: sel.value, note }) })
+        if (r.error) alert(r.error)
+        render()
+      }))
+      document.querySelectorAll('[data-ev]').forEach((b) => (b.onclick = () => dl(`/api/admin/piracy/findings/${encodeURIComponent(b.dataset.ev)}?format=${b.dataset.fmt}`, `${b.dataset.ev}-${b.dataset.fmt === 'letter' ? '下架申请函.txt' : '证据.' + b.dataset.fmt}`)))
+    })
+    const c = o.config
+    const opt = (m, v) => Object.entries(m).map(([k, n]) => `<option value="${k}" ${k === v ? 'selected' : ''}>${esc(n)}</option>`).join('')
+    const ls = o.lastScan
+    return `<div class="kpi"><div><span class="mut">发现总数</span><b>${o.total}</b></div><div><span class="mut">未关闭</span><b class="${o.open ? 'err' : ''}">${o.open}</b></div>
+      <div><span class="mut">盗版</span><b>${o.byKind.pirated || 0}</b></div><div><span class="mut">钓鱼仿冒</span><b class="${o.byKind.phishing ? 'err' : ''}">${o.byKind.phishing || 0}</b></div>
+      <div><span class="mut">仿冒 / 可疑</span><b>${(o.byKind.counterfeit || 0)} / ${(o.byKind.suspicious || 0)}</b></div><div><span class="mut">已下架</span><b class="ok">${o.byStatus.removed || 0}</b></div></div>
+      <div class="card" style="margin-top:14px"><div class="row"><b>正版登记</b><span class="mut">上传正版安装包，自动提取包名、签名证书（iOS 团队）、应用名、图标</span></div>
+        <div class="row" style="margin-top:8px"><input type="file" id="pfFile" accept=".apk,.ipa,.hap,.app"><input id="pfName" placeholder="显示名（可空）"><input id="pfKw" placeholder="品牌关键词，逗号分隔" style="width:220px"><button class="b" id="pfUp">登记</button><span id="pfMsg" class="mut"></span></div>
+        ${table(['图标', '名称', '平台', '包名', '证书 / 团队', '关键词'], c.genuine.map((g) => `<tr><td>${ico(g.id)}</td><td>${esc(g.name)}</td><td>${esc(g.platform)}</td><td>${esc(g.ids.join(' / '))}</td><td>${esc([...g.certs.map((x) => x.slice(0, 16) + '…'), ...(g.teams || [])].join(' '))}</td><td>${esc((g.keywords || []).join('、'))} <button class="g" data-del="${esc(g.id)}">删除</button></td></tr>`))}</div>
+      <div class="card"><div class="row"><b>即时核对</b><span class="mut">拿到可疑安装包时直接上传判定</span></div>
+        <div class="row" style="margin-top:8px"><input type="file" id="pfFile2" accept=".apk,.ipa,.hap"><input id="pfMk" placeholder="渠道（可空）"><input id="pfPg" placeholder="页面地址（可空）" style="width:260px"><button class="b" id="pfChk">核对</button><span id="pfMsg2" class="mut"></span></div></div>
+      <div class="card"><div class="row"><b>发现</b><select id="pfK"><option value="">全部类型</option>${opt(K, f.kind)}</select><select id="pfS"><option value="">全部状态</option>${opt(S, f.status)}</select><label><input type="checkbox" id="pfO" ${f.open ? 'checked' : ''}> 只看未关闭</label><button class="g" id="pfFilter">筛选</button>
+        <span style="flex:1"></span><button class="b" id="pfScan">立即巡检</button><input type="month" id="pfMon" value="${new Date().toISOString().slice(0, 7)}"><button class="g" id="pfRep">下载月报</button></div>
+        <p class="mut">最近巡检：${ls ? `${esc(ls.at)}，来源 ${ls.sources} 个、分析 ${ls.analyzed}、新判定 ${ls.found}${ls.errors?.length ? `，<span class="err">错误 ${ls.errors.length}</span>` : ''}` : '尚未巡检'}</p>
+        ${table(['', '类型', '级别', '应用', '渠道', '依据', '首次发现', '状态', '证据'], items.map((x) => `<tr><td>${ico(x.id)}</td><td>${esc(K[x.kind])}${x.runtime ? '<br><span class="tag">运行时</span>' : ''}${x.metaOnly ? '<br><span class="tag mut">仅元数据</span>' : ''}</td><td>${lv(x.level)}</td><td>${esc(x.app.name)}<br><span class="mut">${esc(x.app.id)} ${esc(x.app.version || '')}</span></td><td>${esc([...new Set(x.sources.map((s) => s.market || s.type))].join('、'))}${x.runtime ? `<br><span class="mut">设备 ${Object.keys(x.runtime.devices).length} 台</span>` : ''}</td><td>${esc(x.reasons.join('；'))}</td><td>${esc(x.firstSeen.slice(0, 16).replace('T', ' '))}${x.removedAt ? `<br><span class="ok">下架 ${esc(x.removedAt.slice(0, 16).replace('T', ' '))}</span>` : ''}</td><td><select data-st="${esc(x.id)}">${opt(S, x.status)}</select></td><td><button class="g" data-ev="${esc(x.id)}" data-fmt="html">证据</button> <button class="g" data-ev="${esc(x.id)}" data-fmt="letter">申请函</button></td></tr>`))}</div>
+      <div class="card"><b>巡检配置</b><p class="mut">sources：dir（采集目录）/ urls（下载清单）/ feed（外部数据源 JSON）/ market（应用市场搜索模板）；thresholds 相似度阈值；slaHours 各级别下架时效；owner / contact 写进下架申请函。预警推送沿用「策略下发 → 风控」里的 alerts。</p>
+        <textarea id="pfCfgT">${esc(JSON.stringify({ owner: c.owner, contact: c.contact, intervalMin: c.intervalMin, thresholds: c.thresholds, slaHours: c.slaHours, maxDownloadMB: c.maxDownloadMB, keepSamples: c.keepSamples, sources: c.sources }, null, 2))}</textarea><button class="b" id="pfCfg">保存</button></div>`
   },
   async forensics() {
     const q = (k, d) => { try { return sessionStorage.getItem('fx-' + k) || d } catch { return d } }

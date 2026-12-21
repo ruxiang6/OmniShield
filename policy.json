@@ -468,10 +468,24 @@
       "encrypt": true
     },
     "_unity": "Unity IL2CPP：global-metadata.dat（全部类名 / 方法名 / 字符串常量）加密，运行时原生核心接管 libil2cpp 的读取在内存里解密，明文不落盘；需要原生核心。Mono 后端只提示改用 IL2CPP",
+    "_assetEncrypt": "脚本 / 资源加密（Cocos JS / jsc / Lua、内嵌 Lua 的原生游戏、自研引擎资源）：assets 里的 .lua / .luac / .jsc（Cocos JS 引擎再加 .js）原地加密，应用原生库经 AAssetManager 读取时原生核心按位置解密（read / getBuffer / seek，明文不落盘）。有 .html 的目录（WebView 页面）不动；include 补充要加密的文件（正则，匹配 assets/... 路径，如 \"^assets/res/.*\\.(png|json)$\"），exclude 排除；没有原生库读 assets 时自动跳过并说明",
+    "assetEncrypt": {
+      "enable": true,
+      "include": [],
+      "exclude": []
+    },
     "unity": {
       "encryptMetadata": true,
       "_forceMetadata": "Unity 2022 及以后默认不加密元数据（未实测）；确认这一版 libil2cpp 按文件路径读元数据后可设 true 强制开启，务必实测加固版能进游戏",
-      "forceMetadata": false
+      "forceMetadata": false,
+      "_encryptAssets": "资源加密：data.unity3d、序列化资源（*.assets / .splitN）、.resource / .resS、StreamingAssets / Addressables 的 AssetBundle 原地加密、不压缩存放；Unity 按偏移读取时原生核心逐段解密（不落盘、不占额外内存）。实测 2019.2 / 2021.3；更新版本需 forceAssets",
+      "encryptAssets": true,
+      "forceAssets": false,
+      "_assetsExclude": "不加密的条目（正则，匹配 assets/... 相对路径），如 [\"^assets/StreamingAssets/videos/\"]（视频等交给系统播放器的文件）",
+      "assetsExclude": [],
+      "_hotAssets": "热更新资源：shield unity-seal --pkg <包名> 加密成 SLBA1，游戏 LoadFromFile 读取本地文件时自动校验解密进内存。hotKey 不填则用 ~/.slb-shield/unity-keys/<包名>.key（首次自动生成，务必离线备份）",
+      "hotAssets": true,
+      "hotKey": ""
     }
   },
   "ios": {
