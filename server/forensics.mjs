@@ -7,6 +7,7 @@ import { existsSync, readFileSync } from 'fs'
 
 // 攻击工具：先按详情特征识别具体工具，没有特征时按检测项归类
 const TOOL_RULES = [
+  [/renderdoc|gapii|gapid|libgles_mgd|gpu-debug-layers|gles\.layers|vulkan\.layers|framecap/i, 'GPU 抓帧（RenderDoc / AGI 等）'],
   [/frida|gum-js|gmain|gdbus|linjector|27042|re\.frida/i, 'Frida'],
   [/lsposed|lspd|edxposed|xposed|riru/i, 'Xposed / LSPosed'],
   [/magisk|zygisk|kernelsu|apatch|supersu|\/su\b|busybox/i, 'Magisk / Root 工具'],
@@ -25,7 +26,7 @@ const NAME_TOOL = {
   debugger: '调试器', injection: '注入框架', fridaPort: 'Frida', hook: 'Hook 框架', integrity: '重打包 / 篡改', resign: '重签名',
   emulator: '模拟器', proxy: '抓包代理（Charles / Fiddler 等）', speedHack: '变速器', speed: '变速器', root: 'Magisk / Root 工具', jailbreak: '越狱',
   multiOpen: '多开 / 虚拟空间', accessibility: '无障碍滥用', screenShare: '投屏 / 录屏', mirror: '投屏 / 录屏', usbDebug: 'USB 调试',
-  remoteControl: '远程控制', cloudPhone: '云手机', memoryTool: '内存修改器（GameGuardian 等）', autoClicker: '自动化脚本 / 连点器', attest: '设备证明失败'
+  remoteControl: '远程控制', cloudPhone: '云手机', memoryTool: '内存修改器（GameGuardian 等）', autoClicker: '自动化脚本 / 连点器', attest: '设备证明失败', frameCapture: 'GPU 抓帧（RenderDoc / AGI 等）'
 }
 /** 一条事件对应的攻击工具（没有就返回 null） */
 export function toolOf(e) {
@@ -89,6 +90,66 @@ const top = (m, n = 20) => [...m.entries()].sort((a, b) => b[1] - a[1]).slice(0,
 /**
  * 时间范围统计。deps: { store, score(id), revoked() }；from / to：YYYY-MM-DD（to 含当天）
  */
+/** 网段（工作室聚类用）：IPv4 /24、IPv6 /64；内网 / 本机地址也照常归组（工作室常走同一出口或同一内网） */
+export function netOf(ip) {
+  const v = String(ip || '').replace(/^::ffff:/, '')
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(v)) return v.split('.').slice(0, 3).join('.') + '.0/24'
+  if (v.includes(':')) {
+    const full = v.split('::')
+    const head = full[0].split(':').filter(Boolean)
+    return head.slice(0, 4).join(':') + '::/64'
+  }
+  return ''
+}
+// 批量作弊（工作室）常用的工具：权重高
+const STUDIO_TOOLS = /多开|云手机|模拟器|连点器|自动化脚本|内存修改器|变速器/
+/**
+ * 工作室识别（GM-116 威胁挖掘）：同一网段（/24 或 /64）出现多台攻击设备即为候选；评分 = 设备数 × (1 + 批量作弊类工具种数 × 0.5)，
+ * 渠道 / 版本高度一致再加权。minDevices 默认 3
+ */
+export function studiosOf(devs, minDevices = 3) {
+  const nets = new Map()
+  for (const d of devs) {
+    for (const n of new Set([...d.ips].map(netOf).filter(Boolean))) {
+      const g = nets.get(n) || []
+      g.push(d)
+      nets.set(n, g)
+    }
+  }
+  const out = []
+  for (const [network, ds] of nets) {
+    if (ds.length < minDevices) continue
+    const tools = new Map()
+    const chans = new Map()
+    const vers = new Map()
+    for (const d of ds) {
+      for (const t of d.tools.keys()) tools.set(t, (tools.get(t) || 0) + 1)
+      for (const c of d.channels) chans.set(c, (chans.get(c) || 0) + 1)
+      for (const v of d.versions) vers.set(v, (vers.get(v) || 0) + 1)
+    }
+    const batch = [...tools.keys()].filter((t) => STUDIO_TOOLS.test(t))
+    const topChan = [...chans.entries()].sort((a, b) => b[1] - a[1])[0]
+    const sameChan = topChan && topChan[1] / ds.length >= 0.8
+    const reasons = [`同一网段 ${ds.length} 台攻击设备`]
+    if (batch.length) reasons.push(`批量作弊工具：${batch.join('、')}`)
+    if (sameChan) reasons.push(`${Math.round((topChan[1] / ds.length) * 100)}% 来自同一渠道 ${topChan[0]}`)
+    const score = +(ds.length * (1 + batch.length * 0.5) * (sameChan ? 1.2 : 1)).toFixed(1)
+    out.push({
+      network,
+      devices: ds.length,
+      score,
+      level: score >= 12 ? 'high' : score >= 6 ? 'medium' : 'low',
+      reasons,
+      tools: [...tools.entries()].sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} ${v}`),
+      channels: [...chans.entries()].sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} ${v}`),
+      versions: [...vers.keys()],
+      sample: ds.slice(0, 10).map((d) => d.device),
+      first: ds.map((d) => d.first).sort()[0],
+      last: ds.map((d) => d.last).sort().slice(-1)[0]
+    })
+  }
+  return out.sort((a, b) => b.score - a.score)
+}
 export function aggregate(deps, from, to) {
   const f = new Date(`${from}T00:00:00.000Z`).toISOString()
   const t = new Date(Date.parse(`${to}T00:00:00.000Z`) + 86400_000).toISOString()
@@ -175,7 +236,8 @@ export function aggregate(deps, from, to) {
     platforms: [...platDev.entries()].map(([k, s]) => ({ platform: k, devices: s.size })).sort((a, b) => b.devices - a.devices),
     regions: [...regionDev.entries()].map(([k, s]) => ({ region: k, devices: s.size })).sort((a, b) => b.devices - a.devices).slice(0, 30),
     days,
-    devices
+    devices,
+    studios: studiosOf([...dev.values()], deps.studioMin || 3).slice(0, 30)
   }
 }
 
@@ -213,6 +275,9 @@ function advice(a) {
   if (old.length) out.push(`攻击集中在多个版本（${a.versions.slice(0, 3).map((v) => v.version).join('、')}）：旧版本防护较弱时考虑强制升级`)
   const hi = a.devices.filter((d) => d.level === 'high' && !d.revoked)
   if (hi.length) out.push(`${hi.length} 台高风险设备尚未吊销：在「设备」页核实后吊销`)
+  const st = (a.studios || []).filter((x) => x.level !== 'low')
+  if (st.length) out.push(`发现 ${st.length} 个疑似工作室（${st.slice(0, 3).map((x) => `${x.network} ${x.devices} 台`).join('、')}）：整批核实后吊销设备；活动 / 注册 / 领奖接口对这些网段限流或加人机验证，并结合账号侧（同设备 / 同网段多账号）一起处置`)
+  if (has('GPU 抓帧（RenderDoc / AGI 等）')) out.push('有人用 GPU 抓帧工具分析画面与美术资源：frameCapture 处置设为 exit，美术资源开启资源加密')
   if (!out.length) out.push('本期没有明显的集中攻击，保持当前策略')
   return out
 }
@@ -269,6 +334,10 @@ export function monthlyReport(deps, month) {
     '| 日期 | 事件 | 攻击设备 |',
     '|---|---|---|',
     ...a.days.filter((d) => d.events).map((d) => `| ${d.day} | ${d.events} | ${d.devices} |`),
+    '',
+    '## 疑似工作室（同一网段成批的攻击设备）',
+    '',
+    ...(a.studios.length ? ['| 网段 | 设备 | 评分 | 依据 | 工具 | 渠道 |', '|---|---|---|---|---|---|', ...a.studios.slice(0, 15).map((x) => `| ${x.network} | ${x.devices} | ${x.score}（${x.level}） | ${x.reasons.join('；')} | ${x.tools.slice(0, 5).join('、')} | ${x.channels.slice(0, 3).join('、')} |`)] : ['本月未发现（同一网段 3 台以上攻击设备）。']),
     '',
     '## 重点设备（事件最多的 15 台）',
     '',

@@ -229,10 +229,19 @@ export async function hardenWeb(input, policy, opts = {}) {
     if (a.mode === 'apply') findings.push({ level: 'ok', id: 'assets', msg: `按资产分级加固：核心函数并入 JS 代码虚拟化（实际虚拟化 ${stats.vmp} 个；async / 生成器 / class 等不支持的保持混淆）` })
     else if (a.counts.core) findings.push({ level: 'warn', id: 'assets', msg: `发现 ${a.counts.core} 个核心资产函数（加解密 / 签名 / 密钥常量等）：策略 assets.mode = "apply" 自动并入 JS 代码虚拟化，或在 web.vmp.include 里列出` })
   }
+  // 美术资源水印（GM-064）：输出目录里的 PNG 嵌入不可见水印（标识默认 web-<随机种子>，写进报告；shield watermark 提取）
+  let wmLabel = ''
+  if (policy.watermark?.enable && !opts.embedded) {
+    const { wmKeyFor, wmId, watermarkDir } = await import('../../core/watermark.mjs')
+    wmLabel = policy.watermark.id || `web-${seed}`
+    const k = await wmKeyFor(policy.watermark.app || basename(input), policy.watermark.key || '')
+    const r = await watermarkDir(out, wmId(wmLabel), k.key)
+    findings.push({ level: 'ok', id: 'watermark', msg: `美术资源水印：${r.files} 张 PNG 嵌入不可见水印（标识 ${wmLabel} → ${wmId(wmLabel).toString('hex')}）${r.skipped ? `，${r.skipped} 张太小跳过` : ''}；资源被盗用时用 shield watermark <图片> --app ${policy.watermark.app || basename(input)} 提取${k.file ? `（水印密钥 ${k.file}，请备份）` : ''}` })
+  }
   findings.push({ level: 'ok', id: 'size-js', msg: `JS 体积 ${(stats.before / 1024).toFixed(0)} KB → ${(stats.after / 1024).toFixed(0)} KB` })
   for (const x of findings) log[x.level === 'error' ? 'bad' : x.level === 'warn' ? 'warn' : 'ok'](x.msg)
   // 内嵌在安装包里时（安卓 assets 等）由安装包加固统一出报告
-  if (!opts.embedded) log.info(`报告：${writeReport({ kind: `web-${kind}`, version: '1.0.0', buildId: `web-${seed}`, createdAt: new Date().toISOString(), target: basename(input), ok: !bad, errors: bad, warns: findings.filter((x) => x.level === 'warn').length, ms: Date.now() - t0, findings, ...(stats.assets ? { assets: stats.assets } : {}) })}`)
+  if (!opts.embedded) log.info(`报告：${writeReport({ kind: `web-${kind}`, version: '1.0.0', buildId: `web-${seed}`, createdAt: new Date().toISOString(), target: basename(input), ...(wmLabel ? { watermark: { label: wmLabel } } : {}), ok: !bad, errors: bad, warns: findings.filter((x) => x.level === 'warn').length, ms: Date.now() - t0, findings, ...(stats.assets ? { assets: stats.assets } : {}) })}`)
   if (bad) throw new Error(`加固产物有 ${bad} 个问题`)
   log.ok(`输出 ${out}，用时 ${((Date.now() - t0) / 1000).toFixed(1)}s`)
   return { kind, out, stats }

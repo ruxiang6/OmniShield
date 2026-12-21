@@ -253,6 +253,10 @@ export async function hardenApk(input, policy, opts = {}) {
     const yml = readFileSync(join(dec, 'apktool.yml'), 'utf8')
     const minSdk = +(/minSdkVersion:\s*'?(\d+)/.exec(yml)?.[1] || 21)
     log.ok(`包名 ${pkg}  Application=${origApp || '（默认）'}  组件工厂=${origFactory || '（无）'}  minSdk=${minSdk}`)
+    // 纯原生模式（GM-079，android.dexShell = false）：业务 DEX 不整体加密（字符串加密 / 虚拟化 / 平坦化照常），系统多 DEX 直接加载，
+    // 没有启动解密开销、渠道打包工具能识别 DEX；保护靠原生核心、SO 加壳、资源 / 脚本加密、运行时检测与全文件完整性校验。需要 minSdk ≥ 21
+    const noShell = P.dexShell === false && minSdk >= 21
+    if (P.dexShell === false && !noShell) F.add('warn', 'dex-shell', `纯原生模式需要 minSdk ≥ 21（当前 ${minSdk}，Android 4.x 没有系统多 DEX），本次仍整体加密 DEX`)
 
     // 内嵌 H5（混合应用 assets/www 等）：JS 混淆 + 资源加密（包内只有密文）；android.h5.enable / encrypt 可关
     await (await import('./h5.mjs')).hardenEmbeddedH5(join(dec, 'assets'), policy, F)
@@ -410,7 +414,7 @@ export async function hardenApk(input, policy, opts = {}) {
     const dk = nat ? nat.DK : hkdf(sha256Buf(ctx.seed), certHash, 'slb-android/v1')
     // DEX 函数抽取（BK-003）：方法指令抽出另存（压缩 + 加密），DEX 里清零；需要原生核心在运行时回填
     let fx = null
-    if (nat && P.extract !== false) {
+    if (nat && P.extract !== false && !noShell) {
       const r = extractAll(dexes)
       dexes.splice(0, dexes.length, ...r.dexes)
       const name = `${rand(6).toString('hex')}.bin`
@@ -463,6 +467,15 @@ export async function hardenApk(input, policy, opts = {}) {
         F.add('ok', 'unity', `Unity 资源加密：${list.length} 个文件（${(bytes / 1048576).toFixed(1)} MB）原地加密——data.unity3d / 序列化资源 / .resource / .resS${bundles ? `、${bundles} 个 AssetBundle（StreamingAssets / Addressables）` : ''}，AssetStudio / UABE 等导不出模型、贴图、音频、场景；运行时 Unity 按偏移读取时原生核心逐段解密（不落盘、不占额外内存）。热更新资源包可用 shield unity-seal 加密后下发`)
       }
     } else if (uaOn && nat && !dexStats?.unity) F.add('warn', 'unity', 'Unity 资源未加密：业务代码里没找到 UnityPlayer 加载原生库的调用')
+    // 美术资源水印（GM-064）：assets 下的 PNG 嵌入不可见水印（标识 = 构建号，写进构建记录；shield watermark 提取），在脚本 / 资源加密之前做
+    let wmHex = ''
+    if (policy.watermark?.enable) {
+      const { wmKeyFor, wmId, watermarkDir } = await import('../../core/watermark.mjs')
+      const k = await wmKeyFor(policy.watermark.app || pkg, policy.watermark.key || '')
+      wmHex = wmId(buildId).toString('hex')
+      const r = existsSync(join(dec, 'assets')) ? await watermarkDir(join(dec, 'assets'), wmId(buildId), k.key, (rel) => !rel.startsWith('bin/Data/')) : { files: 0, skipped: 0 }
+      F.add(r.files ? 'ok' : 'warn', 'watermark', r.files ? `美术资源水印：assets 下 ${r.files} 张 PNG 嵌入不可见水印（标识 = 构建号 ${buildId}）${r.skipped ? `，${r.skipped} 张太小跳过` : ''}；资源被盗用时用 shield watermark <图片> --app ${policy.watermark.app || pkg} 提取并对应到本构建${k.file ? `（水印密钥 ${k.file}，请备份）` : ''}` : 'assets 下没有可嵌入水印的 PNG（Unity 等引擎的贴图在打包好的数据文件里，请在引擎导出前处理或用资源加密）')
+    }
     const aeMap = {}
     if (aeOn && nat && dexStats?.ae) {
       const ek = aeKey(dk)
@@ -557,9 +570,9 @@ export async function hardenApk(input, policy, opts = {}) {
     // 自带 SO 加载器的应用（React Native 的 SoLoader、ReLinker）：不经 ClassLoader 的原生库路径，只在系统原生库目录 / APK 里找 SO，
     // 整体移出会找不到库 → 这类应用不移出（就地 SO 代码加壳照常）
     // Unity：libmain 先按原生库目录的完整路径加载 libunity / libil2cpp（Unity 2021 实测整体移出后偶发「Failed to load Il2CPP」），同样不移出
-    const ownLoader = P.encryptSo && existsSync(join(dec, 'lib')) ? [['Lcom/facebook/soloader/SoLoader;', 'SoLoader（React Native 等）'], ['Lcom/getkeepsafe/relinker/ReLinker;', 'ReLinker'], ['Lcom/unity3d/player/UnityPlayer;', 'Unity（libmain 按原生库目录路径加载引擎库）']].filter(([m]) => dexes.some((d) => d.includes(m))).map(([, n]) => n) : []
+    const ownLoader = P.encryptSo && !noShell && existsSync(join(dec, 'lib')) ? [['Lcom/facebook/soloader/SoLoader;', 'SoLoader（React Native 等）'], ['Lcom/getkeepsafe/relinker/ReLinker;', 'ReLinker'], ['Lcom/unity3d/player/UnityPlayer;', 'Unity（libmain 按原生库目录路径加载引擎库）']].filter(([m]) => dexes.some((d) => d.includes(m))).map(([, n]) => n) : []
     if (ownLoader.length) F.add('warn', 'soenc', `应用用 ${ownLoader.join('、')} 自行加载 SO（只在系统原生库目录 / APK 里找），SO 不整体移出 APK${soPacked.length ? '；SO 代码加壳（.text / .rodata 加密）照常生效' : ''}`)
-    if (P.encryptSo && !ownLoader.length && existsSync(join(dec, 'lib'))) {
+    if (P.encryptSo && !noShell && !ownLoader.length && existsSync(join(dec, 'lib'))) {
       for (const abi of readdirSync(join(dec, 'lib'))) {
         const dir = join(dec, 'lib', abi)
         const libs = readdirSync(dir).filter((f) => f.endsWith('.so') && !soSkip.includes(f))
@@ -599,7 +612,7 @@ export async function hardenApk(input, policy, opts = {}) {
       ...(policy.integrityToken?.enable && policy.server?.url ? { token: true } : {}),
       ...(soPacked.length ? { soHash: soPacked.map((x) => ({ abi: x.abi, name: x.name, hash: x.hash, off: x.ranges[0]?.vaddr || 0, size: x.ranges[0]?.size || 0 })) } : {}),
       ...(vmBlob ? { vm: vmBlob.name, vmc: vmOut.cls } : {}),
-      ...(nat ? { nk: nat.nk, nlib: nat.libName.replace(/^lib|\.so$/g, ''), nmode: nat.mode, wipe: P.antiDump !== false, db: dbEnc && !bundledDb.length } : {}),
+      ...(nat ? { nk: nat.nk, nlib: nat.libName.replace(/^lib|\.so$/g, ''), nmode: nat.mode, wipe: P.antiDump !== false && !noShell, db: dbEnc && !bundledDb.length } : {}),
       intervalSeconds: policy.runtime.intervalSeconds,
       detections: P.detections,
       // 平台官方设备证明（Play Integrity）：开启且配了风控服务器时启用（需应用自己集成 Play Integrity 库）
@@ -615,18 +628,26 @@ export async function hardenApk(input, policy, opts = {}) {
       },
       // 仅测试构建：检测结果与失败原因写进 logcat（标签 SLBShield），方便排查误报
       debug: !!opts.debug,
+      ...(noShell ? { noShell: true } : {}),
       // AAB 模式：最终 APK 由 Play / bundletool 拆分生成，文件组成不确定，不做全文件清单（签名证书绑定照常）
       fi: !opts.aab && P.fileIntegrity !== false
     }
     const cfgBlob = aesGcmEncrypt(hkdf(sha256Buf(ctx.seed), sha256Buf(Buffer.from(ctx.cfgName)), 'slb-android/cfg'), Buffer.from(JSON.stringify(cfg)), ctx.cfgName)
-    log.ok(`业务 DEX ${dexes.length} 个（${(dexes.reduce((a, d) => a + d.length, 0) / 1048576).toFixed(2)} MB）已加密，密钥绑定签名证书 ${certHash.toString('hex').slice(0, 16)}…`)
+    if (noShell) F.add('ok', 'dex-shell', `纯原生模式：业务 DEX ${dexes.length} 个不整体加密，由系统多 DEX 直接加载（无启动解密开销，渠道打包工具可识别）；保护靠原生核心、SO 加壳、资源 / 脚本加密、运行时检测与全文件完整性校验（DEX 被改即触发 integrity），签名不符直接阻断；函数抽取、SO 整体移出、内存 DEX 抹头在此模式下不做`)
+    else log.ok(`业务 DEX ${dexes.length} 个（${(dexes.reduce((a, d) => a + d.length, 0) / 1048576).toFixed(2)} MB）已加密，密钥绑定签名证书 ${certHash.toString('hex').slice(0, 16)}…`)
 
     const stub = buildStub(t, work, ctx)
     log.ok(`壳 DEX 已生成（包名 ${ctx.pkg}，${(stub.length / 1024).toFixed(0)} KB，字符串加密 + R8 混淆）`)
     for (const f of dexNames) rmSync(join(dec, f))
-    writeFileSync(join(dec, 'classes.dex'), stub)
     ensureDir(join(dec, 'assets'))
-    writeFileSync(join(dec, 'assets', ctx.payName), payload)
+    if (noShell) {
+      // 业务 DEX 原位（classes.dex、classes2.dex…），壳放在最后一个
+      dexes.forEach((d, i) => writeFileSync(join(dec, i ? `classes${i + 1}.dex` : 'classes.dex'), d))
+      writeFileSync(join(dec, `classes${dexes.length + 1}.dex`), stub)
+    } else {
+      writeFileSync(join(dec, 'classes.dex'), stub)
+      writeFileSync(join(dec, 'assets', ctx.payName), payload)
+    }
     writeFileSync(join(dec, 'assets', ctx.cfgName), cfgBlob)
     for (const b of Object.values(soBlobs)) writeFileSync(join(dec, 'assets', b.name), b.data)
     if (fx) writeFileSync(join(dec, 'assets', fx.name), fx.data)
@@ -724,9 +745,10 @@ export async function hardenApk(input, policy, opts = {}) {
 
     // 复检：输出包里只能有壳 DEX，业务类名不能出现
     const outDex = zipList(out).filter((l) => /classes\d*\.dex$/.test(l))
-    F.add(outDex.length === 1 ? 'ok' : 'error', 'shell', `输出包 DEX 数量 ${outDex.length}（应为 1 个壳 DEX）`)
+    if (noShell) F.add(outDex.length === dexes.length + 1 ? 'ok' : 'error', 'shell', `输出包 DEX 数量 ${outDex.length}（纯原生模式：业务 DEX ${dexes.length} 个 + 壳 DEX 1 个）`)
+    else F.add(outDex.length === 1 ? 'ok' : 'error', 'shell', `输出包 DEX 数量 ${outDex.length}（应为 1 个壳 DEX）`)
     const probe = origApp || (dexStrings(dexes[0]).find((s) => s.startsWith(`L${pkg.replace(/\./g, '/')}/`)) || '').slice(1, -1).replace(/\//g, '.')
-    if (probe) {
+    if (probe && !noShell) {
       const stubStrings = dexStrings(stub)
       F.add(stubStrings.some((s) => s.includes(probe.replace(/\./g, '/'))) ? 'error' : 'ok', 'plaintext', `业务类名（${probe}）在输出包中不可见`)
     }
@@ -747,6 +769,7 @@ export async function hardenApk(input, policy, opts = {}) {
       stub: { pkg: ctx.pkg, cfg: ctx.cfgName, payload: ctx.payName },
       seed: ctx.seed.toString('base64'),
       expect: { cert: certHash.toString('hex') },
+      ...(wmHex ? { watermark: { id: wmHex } } : {}),
       secrets: {},
       platforms: { android: { cert: certHash.toString('hex') } },
       detections: Object.fromEntries(Object.entries(P.detections || {}).filter(([k, v]) => !k.startsWith('_') && v && v.action).map(([k, v]) => [k, v.action]))
@@ -767,7 +790,7 @@ export async function hardenApk(input, policy, opts = {}) {
       findings: F.items,
       ...(assetsReport ? { assets: assetsReport } : {}),
       policySummary: {
-        壳: `DEX 整体加密（${dexes.length} 个）+ 内存加载（Android 10+）；密钥绑定签名证书`,
+        壳: noShell ? `纯原生模式（业务 DEX ${dexes.length} 个不整体加密，系统多 DEX 加载）；签名不符阻断` : `DEX 整体加密（${dexes.length} 个）+ 内存加载（Android 10+）；密钥绑定签名证书`,
         DEX字符串加密: dexStats ? `${dexStats.strings} 处（${dexStats.files} 个类，第三方库 ${dexStats.skippedFiles} 个类未处理）` : '关闭',
         壳包名: ctx.pkg,
         签名: key.test ? '测试证书' : key.ks,

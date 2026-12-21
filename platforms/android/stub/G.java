@@ -572,7 +572,10 @@ public final class G {
                             if ((e.getFlags() & 0x8) != 0) hit("D22", "autoClicker", "a11y-gesture");
                             // 真实触摸屏事件工具类型为 FINGER / STYLUS；adb input、Instrumentation / MotionEvent.obtain 合成的事件为 UNKNOWN（Android 10 的 input 命令会借用真实设备号，不能只看设备号）
                             else if (e.getToolType(0) == android.view.MotionEvent.TOOL_TYPE_UNKNOWN || e.getDeviceId() <= 0) hit("D22", "autoClicker", "injected-touch");
-                            else dbg("touch real");
+                            else {
+                                dbg("touch real " + (int) e.getRawX() + "," + (int) e.getRawY() + " " + e.getEventTime()); // 每行内容不同，logd 不会把连续相同的行合并
+                                rhythm(e.getEventTime(), e.getRawX(), e.getRawY());
+                            }
                         }
                     }
                     try {
@@ -587,6 +590,36 @@ public final class G {
         }
     }
 
+    /**
+     * 点击节奏（GM-117 行为异常）：root 级连点器直接写内核触摸设备，事件和真实手指一样（工具类型、设备号都正常），但节奏机械——
+     * 最近 16 次按下全部落在 2 像素以内、且间隔的变异系数（标准差 / 均值）< 0.12 即命中 D22 rhythm。
+     * 真人连点同一个按钮，手指坐标也会抖动好几个像素，间隔变异系数通常 > 0.2
+     */
+    static final long[] tapT = new long[16];
+    static final float[] tapX = new float[16], tapY = new float[16];
+    static int tapN;
+    static synchronized void rhythm(long t, float x, float y) {
+        int i = tapN++ % 16;
+        tapT[i] = t;
+        tapX[i] = x;
+        tapY[i] = y;
+        if (tapN < 16) return;
+        float x0 = tapX[0], y0 = tapY[0];
+        for (int k = 1; k < 16; k++) if (Math.abs(tapX[k] - x0) > 2 || Math.abs(tapY[k] - y0) > 2) return;
+        long[] ts = tapT.clone();
+        java.util.Arrays.sort(ts);
+        double sum = 0, sq = 0;
+        for (int k = 1; k < 16; k++) sum += ts[k] - ts[k - 1];
+        double mean = sum / 15;
+        if (mean <= 0) return;
+        for (int k = 1; k < 16; k++) sq += (ts[k] - ts[k - 1] - mean) * (ts[k] - ts[k - 1] - mean);
+        double cv = Math.sqrt(sq / 15) / mean;
+        if (cv < 0.12) {
+            hit("D22", "autoClicker", String.format(Locale.US, "rhythm cv=%.3f interval=%.0fms", cv, mean));
+            tapN = 0;
+        }
+    }
+
     static void memoryToolCheck() {
         if (app == null || det("memoryTool") == null) return;
         android.content.pm.PackageManager pm = app.getPackageManager();
@@ -596,6 +629,43 @@ public final class G {
                 hit("D21", "memoryTool", p);
                 return;
             } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /**
+     * 反抓帧（GM-102）：GPU 抓帧 / 图形调试工具能截下每一帧的全部绘制调用、贴图、着色器与模型（美术资源、透视外挂的分析入口）。
+     *   · 进程里出现抓帧库：RenderDoc、Android GPU Inspector / GAPID（gapii）、ARM Mali Graphics Debugger、各类 Vulkan / GLES 抓帧层
+     *   · 系统对本应用开启了 GPU 调试层（开发者选项「GPU 调试层」：enable_gpu_debug_layers + gpu_debug_app = 本应用，AGI / RenderDoc 都靠它注入）
+     *   · 系统属性 debug.gles.layers / debug.vulkan.layers 设了图层（root 设备全局注入）
+     */
+    static final String[] CAPLIBS = {"renderdoc", "libgapii", "gapid", "libvklayer_agi", "libgles_mgd", "libmgd", "libvklayer_gles_renderdoc", "libvklayer_mgd", "libvklayer_capture"};
+    static void frameCaptureCheck() {
+        if (app == null || det("frameCapture") == null) return;
+        try {
+            android.content.ContentResolver cr = app.getContentResolver();
+            if (app.getPackageName().equals(android.provider.Settings.Global.getString(cr, "gpu_debug_app")) && android.provider.Settings.Global.getInt(cr, "enable_gpu_debug_layers", 0) == 1) {
+                String l = android.provider.Settings.Global.getString(cr, "gpu_debug_layers");
+                String g = android.provider.Settings.Global.getString(cr, "gpu_debug_layers_gles");
+                hit("D24", "frameCapture", "gpu-debug-layers:" + (l == null ? "" : l) + (g == null ? "" : "|" + g));
+                return;
+            }
+        } catch (Throwable ignored) {
+        }
+        for (String k : new String[] {"debug.gles.layers", "debug.vulkan.layers"}) {
+            String v = prop(k);
+            if (v != null && v.length() > 0) {
+                hit("D24", "frameCapture", k + "=" + v);
+                return;
+            }
+        }
+        String maps = read("/proc/self/maps");
+        if (maps == null) return;
+        String m = maps.toLowerCase(Locale.US);
+        for (String c : plus(CAPLIBS, "framecap")) {
+            if (m.contains(c.toLowerCase(Locale.US))) {
+                hit("D24", "frameCapture", "lib:" + c);
+                return;
             }
         }
     }
@@ -906,6 +976,7 @@ public final class G {
                 memoryToolCheck();
                 autoClickerCheck();
                 cloudPhoneCheck();
+                frameCaptureCheck();
                 nativeCheck();
                 clockCheck();
                 pullPolicy();
@@ -928,6 +999,7 @@ public final class G {
                         fridaPortCheck();
                         accessibilityCheck();
                         screenShareCheck();
+                        frameCaptureCheck();
                         nativeCheck();
                         flush(5000);
                     }

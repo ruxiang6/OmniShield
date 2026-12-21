@@ -15,7 +15,7 @@ rm -rf build && mkdir -p build/classes build/dex build/stage/assets/scripts buil
 cc -O2 -o build/luac/luac -DLUA_USE_MACOSX $(ls $LUA/*.c | grep -v '/lua.c$') -lm 2>/dev/null || cc -O2 -o build/luac/luac -DLUA_USE_LINUX $(ls $LUA/*.c | grep -v '/lua.c$') -lm
 build/luac/luac -s -o build/stage/assets/scripts/bc.luac assets/scripts/bc_src.lua
 cp assets/scripts/main.lua assets/scripts/util.lua assets/scripts/data.lua build/stage/assets/scripts/
-mkdir -p build/stage/assets/www && cp assets/www/* build/stage/assets/www/ && cp assets/notes.txt build/stage/assets/
+mkdir -p build/stage/assets/www && cp assets/www/* build/stage/assets/www/ && cp assets/notes.txt build/stage/assets/ && mkdir -p build/stage/assets/img && cp assets/img/* build/stage/assets/img/
 # 原生库：Lua 核心 + game.c
 for abi in arm64-v8a x86_64; do
   t=aarch64-linux-android23; [ $abi = x86_64 ] && t=x86_64-linux-android23

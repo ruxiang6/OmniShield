@@ -649,6 +649,31 @@ public final class L {
                         return target;
                     }
                 } else key = hkdf(sha256(SEED), certHash, "slb-android/v1");
+                if (cfg.optBoolean("noShell")) {
+                    // 纯原生模式：业务 DEX 由系统多 DEX 直接加载（没有载荷）；没有「解不开就跑不了」兜底，签名不符显式阻断
+                    if (!certHex.equals(cfg.optString("cert"))) {
+                        fail("D06");
+                        return target;
+                    }
+                    rnKey = key;
+                    loader = target;
+                    String vmName = cfg.optString("vm", "");
+                    if (vmName.length() > 0) {
+                        byte[] vb = inflate(gcm(key, readEntry(z, "assets/" + vmName), vmName));
+                        int n = N.ok ? N.y(vb) : -9;
+                        java.util.Arrays.fill(vb, (byte) 0);
+                        int r = n > 0 ? N.r(target.loadClass(cfg.optString("vmc"))) : -9;
+                        G.dbg("vm " + n + " " + r);
+                        if (n <= 0 || r != 0) {
+                            G.note("D06", "integrity", "vm:" + n + "/" + r);
+                            fail("D06");
+                            return target;
+                        }
+                    }
+                    G.dbg("noShell");
+                    installed = true;
+                    return target;
+                }
                 ByteBuffer[] dexes;
                 try {
                     dexes = payload(z, key);

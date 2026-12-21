@@ -21,6 +21,7 @@
  *                                                安全组件包：按应用生成密钥白盒表 + 各端安全键盘 SDK（密钥只出现在 server/wb-key.hex）
  *   node shield.mjs prepare [--root 目录]         桌面端：对编译产物 out/ 加固（build.mjs 自动调用）
  *   node shield.mjs scan <目录 | 安装包...>       安全扫描 / 复检（.exe .dmg .AppImage .deb、解包目录、out/）
+ *   node shield.mjs watermark <图片.png…> --app <包名>  美术资源水印提取：找到是哪个构建流出的（策略 watermark.enable 加固时嵌入）
  *   node shield.mjs unity-seal <资源包文件或目录…> --pkg <包名> [--out 目录]  Unity 热更新资源加密（'SLBA1'，游戏 LoadFromFile 读取时原生核心自动解密）
  *   node shield.mjs assets <.apk | .ipa / .app | 鸿蒙工程 | H5 目录> [--json 输出.json] [--all]  资产识别（加固前预分析）：按代码行为把业务函数分为核心 / 重要 / 基础并给出依据与建议
  *   node shield.mjs verify-dist [目录]            复检目录下全部安装包（默认 dist/）
@@ -348,6 +349,40 @@ try {
     case 'start':
       await startMenu()
       break
+    case 'watermark': {
+      // 美术资源水印提取（GM-064）：从（被盗用的）图片里提取水印标识，并在本机构建记录 / H5 报告里找到对应的构建
+      if (!positional.length || (!opt('app') && !opt('key'))) throw new Error('用法：shield watermark <图片.png…> --app <包名或 H5 目录名> [--key 64 位十六进制]')
+      const { wmKeyFor, extractWatermark, wmId } = await import('./core/watermark.mjs')
+      const { BUILDS_DIR } = await import('./core/build-record.mjs')
+      const { readMaybeSealed } = await import('./core/secure-store.mjs')
+      const key = (await wmKeyFor(opt('app') || 'custom', opt('key') || '')).key
+      // 已知标识：安卓构建记录里的 watermark.id、H5 报告里的 watermark.label
+      const known = new Map()
+      try {
+        for (const d of readdirSync(BUILDS_DIR)) {
+          try {
+            const r = JSON.parse(readMaybeSealed(join(BUILDS_DIR, d, 'build.json')).toString('utf8'))
+            if (r.watermark?.id) known.set(r.watermark.id, `构建 ${r.buildId}（${r.app?.name || ''} ${r.app?.version || ''}，${r.createdAt || ''}）`)
+          } catch {}
+        }
+      } catch {}
+      const RD = process.env.SHIELD_REPORTS_DIR || join(PROJECT_ROOT, 'reports')
+      try {
+        for (const f of readdirSync(RD).filter((x) => x.endsWith('.json'))) {
+          try {
+            const r = JSON.parse(readFileSync(join(RD, f), 'utf8'))
+            if (r.watermark?.label) known.set(wmId(r.watermark.label).toString('hex'), `H5 加固 ${r.watermark.label}（${r.target || ''}，${r.createdAt || ''}）`)
+          } catch {}
+        }
+      } catch {}
+      let found = 0
+      for (const f of positional) {
+        const r = extractWatermark(readFileSync(resolve(f)), key)
+        if (r) found++
+        console.log(`${f}：${r ? `水印 ${r.id}${known.has(r.id) ? ` → ${known.get(r.id)}` : '（本机没有对应的构建记录）'}，置信度 ${Math.round(r.votes * 100)}%` : '没有水印（或密钥不对 / 图片被有损压缩、缩放、裁剪过）'}`)
+      }
+      process.exit(found ? 0 : 1)
+    }
     case 'unity-seal': {
       // Unity 热更新资源加密：用应用的热更新密钥把资源包（AssetBundle 等）加密成 'SLBA1' 文件，游戏 LoadFromFile 读取时原生核心自动解密
       const pkg = opt('pkg')
