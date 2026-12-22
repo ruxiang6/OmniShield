@@ -155,7 +155,7 @@ export function scanApp(appDir, policy, pubPem) {
   const list = asarLib.listPackage(asar).map((x) => x.replace(/\\/g, '/').replace(/^\//, ''))
   if (list.some((x) => x.endsWith('.map'))) F.add('error', 'sourcemap', 'asar 中有 source map')
   if (list.some((x) => /\.pem$|private|keygen|签发记录|打包工具|密钥与密钥生成/.test(x))) F.add('error', 'secret', 'asar 中有私钥 / 发行脚本')
-  const shieldDir = list.filter((x) => x.includes('/_shield/'))
+  const shieldDir = list.filter((x) => /(^|\/)_shield\//.test(x))
   if (!shieldDir.some((x) => x.endsWith('.bin'))) F.add('error', 'shell', '主进程代码未加壳（asar 中没有密文）')
   else F.add('ok', 'shell', `主进程代码已加壳（${shieldDir.filter((x) => x.endsWith('.bin')).length} 个密文 + 加载器）`)
   for (const f of list.filter((x) => x.startsWith('out/') && /\.(m?js|cjs)$/.test(x))) {

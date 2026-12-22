@@ -104,7 +104,8 @@ export async function seal(context, policy) {
 
   // 3. asar 里的加载器 = 本次加固产物
   if (build.shell?.loader) {
-    const { extractFile } = req('@electron/asar')
+    const { extractFile, uncache } = req('@electron/asar')
+    uncache(asar) // 同一进程里这个路径可能被重打过（安装包模式），不用缓存的旧文件头
     const inAsar = sha256(extractFile(asar, build.shell.loader))
     if (inAsar !== build.shell.loaderHash) throw new Error(`[加固封装] ${tag}：asar 里的加载器与本次加固记录不一致（是否打包了旧的 out/？）`)
   }

@@ -9,7 +9,8 @@
     "_说明": "A 类：源码级混淆。targets 为重度（主进程），light 为轻度（渲染层），hot 为计算密集文件（只改名+字符串加密）",
     "targets": [
       "out/main/*.js",
-      "out/preload/*.js"
+      "out/preload/*.js",
+      "out/main/chunks/*.js"
     ],
     "light": [
       "out/renderer/assets/*.js"
@@ -29,7 +30,8 @@
     ],
     "stripLogsIn": [
       "out/main/*.js",
-      "out/preload/*.js"
+      "out/preload/*.js",
+      "out/main/chunks/*.js"
     ],
     "heavy": {
       "controlFlowFlattening": true,
@@ -64,7 +66,7 @@
       "stringArrayThreshold": 1,
       "splitStrings": true,
       "splitStringsChunkLength": 10,
-      "identifierNamesGenerator": "mangled",
+      "identifierNamesGenerator": "mangled-shuffled",
       "simplify": true
     }
   },

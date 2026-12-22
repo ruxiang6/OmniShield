@@ -3,7 +3,7 @@
 //   → 重打 asar（保留原来的 unpacked 文件）→ 翻转 Fuse → 写入平台 asar 完整性记录 → 签名清单 → 重新打成安装包 → 复检（含解密模拟）
 import { createRequire } from 'module'
 import { execFileSync, spawnSync } from 'child_process'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'fs'
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { basename, dirname, join, resolve } from 'path'
 import { PROJECT_ROOT, deepMerge, log } from '../../core/util.mjs'
@@ -108,6 +108,8 @@ async function hardenApp(dir, policy, work, i) {
   rmSync(`${asarFile}.unpacked`, { recursive: true, force: true })
   const pats = [...unpacked, '**/_shield/*.node']
   await asar.createPackageWithOptions(root, asarFile, { unpack: pats.length > 1 ? `{${pats.join(',')}}` : pats[0] })
+  // @electron/asar 按路径缓存文件头：前面读过原 asar，同一路径重打后必须清缓存，否则后续读取拿到的是旧头部
+  asar.uncache(asarFile)
   log.ok(`asar 已重打（保持解包 ${unpacked.length} 个原有文件 + 6 个原生核心）`)
 
   // Fuse（RunAsNode 关 / Cookie 加密开 / NODE_OPTIONS 关 / --inspect 关 / asar 校验开 / 仅 asar 开）
@@ -138,6 +140,30 @@ async function hardenApp(dir, policy, work, i) {
   return { L, arch, pkg, rec }
 }
 
+/** 去掉 AppImage 外壳文件，返回保留下来的应用图标路径（没有则 null） */
+function stripAppImageShell(dir, work) {
+  let icon = null
+  let best = 0
+  const iconRoot = join(dir, 'usr', 'share', 'icons', 'hicolor')
+  if (existsSync(iconRoot)) {
+    for (const sz of readdirSync(iconRoot)) {
+      const n = parseInt(sz, 10) || 0
+      const d = join(iconRoot, sz, 'apps')
+      const f = existsSync(d) && readdirSync(d).find((x) => x.endsWith('.png'))
+      if (f && n > best) (best = n), (icon = join(d, f))
+    }
+  }
+  if (icon) {
+    const keep = join(work, 'appimage-icon.png')
+    cpSync(icon, keep)
+    icon = keep
+  }
+  for (const f of readdirSync(dir)) {
+    if (f === 'AppRun' || f === '.DirIcon' || f === 'usr' || /\.desktop$/.test(f) || (/\.(png|svg)$/.test(f) && lstatSync(join(dir, f)).isSymbolicLink())) rmSync(join(dir, f), { recursive: true, force: true })
+  }
+  return icon
+}
+
 /** 重新打成安装包：Windows NSIS / Linux AppImage、deb 用 electron-builder 的 prepackaged 模式；mac 用 hdiutil 做 dmg */
 function rebuild(kind, results, out, work) {
   const { L, arch, pkg } = results[0]
@@ -153,7 +179,7 @@ function rebuild(kind, results, out, work) {
   }
   const proj = join(work, 'eb-proj')
   mkdirSync(proj, { recursive: true })
-  writeFileSync(join(proj, 'package.json'), JSON.stringify({ name: (pkg.name || 'app').replace(/[^a-z0-9-]/gi, '-').toLowerCase(), productName: name, version: pkg.version || '1.0.0', description: pkg.description || name, author: pkg.author || { name, email: 'noreply@example.com' } }))
+  writeFileSync(join(proj, 'package.json'), JSON.stringify({ name: (pkg.name || 'app').replace(/[^a-z0-9-]/gi, '-').toLowerCase(), productName: name, version: pkg.version || '1.0.0', description: pkg.description || name, author: pkg.author || { name, email: 'noreply@example.com' }, homepage: pkg.homepage || (typeof pkg.repository === 'string' ? pkg.repository : pkg.repository?.url) || 'https://localhost/' }))
   const electronVersion = existsSync(join(L.appOutDir, 'version')) ? readFileSync(join(L.appOutDir, 'version'), 'utf8').trim() : '33.0.0'
   const outs = []
   for (const r of results) {
@@ -166,12 +192,16 @@ function rebuild(kind, results, out, work) {
       publish: null,
       win: { target: 'nsis', signAndEditExecutable: false },
       nsis: { oneClick: false, allowToChangeInstallationDirectory: true },
-      linux: { target: kind === 'deb' ? 'deb' : 'AppImage', executableName: r.L.exeName, maintainer: name, category: 'Utility' }
+      linux: { target: kind === 'deb' ? 'deb' : 'AppImage', executableName: r.L.exeName, maintainer: name, category: 'Utility', ...(r.icon ? { icon: r.icon } : {}) }
     }
     writeFileSync(join(proj, 'cfg.json'), JSON.stringify(cfg))
     const args = [req.resolve('electron-builder/cli.js'), '--projectDir', proj, '--config', join(proj, 'cfg.json'), '--prepackaged', r.L.appOutDir, kind === 'exe' ? '--win' : '--linux', `--${r.arch}`]
     const p = spawnSync(process.execPath, args, { encoding: 'utf8', maxBuffer: 64 << 20 })
-    if (p.status !== 0) throw new Error(`重新打安装包失败：${(p.stderr || p.stdout).split('\n').slice(-8).join('\n')}`)
+    if (p.status !== 0) {
+      const all = `${p.stdout || ''}\n${p.stderr || ''}`
+      const why = all.split('\n').filter((l) => /⨯|Error:/.test(l)).slice(0, 3).join('\n') || all.split('\n').slice(-8).join('\n')
+      throw new Error(`重新打安装包失败：${why}`)
+    }
     const f = readdirSync(dist).find((x) => (kind === 'exe' ? /\.exe$/i : kind === 'deb' ? /\.deb$/i : /\.AppImage$/i).test(x))
     const target = results.length > 1 ? out.replace(/(\.[^.]+)$/, `-${r.arch}$1`) : out
     cpSync(join(dist, f), target)
@@ -183,7 +213,7 @@ function rebuild(kind, results, out, work) {
 export async function hardenElectronPackage(input, policy, opts = {}) {
   const t0 = Date.now()
   input = resolve(input)
-  const kind = (/\.(exe|dmg|appimage|deb)$/i.exec(input)?.[1] || '').toLowerCase()
+  const kind = opts.kind || (/\.(exe|dmg|appimage|deb)$/i.exec(input)?.[1] || '').toLowerCase()
   if (!kind) throw new Error('只支持 .exe / .dmg / .AppImage / .deb')
   const out = resolve(opts.out || input.replace(/(\.[^.]+)$/, '-shield$1'))
   const work = mkdtempSync(join(tmpdir(), 'shield-desk-'))
@@ -199,7 +229,10 @@ export async function hardenElectronPackage(input, policy, opts = {}) {
       mkdirSync(dirname(local), { recursive: true })
       execFileSync('ditto', [dir, local])
       execFileSync('chmod', ['-R', 'u+w', local])
-      results.push(await hardenApp(local, policy, work, i++))
+      // AppImage 解出来的是整个镜像根目录：AppRun / .desktop / .DirIcon / usr/ 是 AppImage 外壳，重新打包时 electron-builder 会再生成一份，
+      // 留着会冲突（EEXIST）。在生成签名清单之前去掉，原图标取最大一张交给重新打包
+      const icon = kind === 'appimage' ? stripAppImageShell(local, work) : null
+      results.push({ ...(await hardenApp(local, policy, work, i++)), icon })
     }
     // 一个 NSIS 里同时有 ia32 / x64 时：先打 x64
     results.sort((a, b) => (a.arch === 'x64' ? -1 : b.arch === 'x64' ? 1 : 0))

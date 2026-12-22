@@ -2,6 +2,7 @@
 //   apktool 解包（保留 DEX 原样）→ 扫描原 DEX 敏感字符串 → 生成随机包名的壳（字符串加密 + R8 混淆）
 //   → 业务 DEX 整体 AES-256-GCM 加密（密钥绑定签名证书）→ 改清单（壳 Application / 组件工厂 / 关调试 / 关备份）
 //   → 回包 → zipalign → apksigner 用客户证书签名 → 校验 → 构建记录 + 报告
+import { r8DictionaryRules } from './r8dict.mjs'
 import { execFileSync } from 'child_process'
 import zlib from 'zlib'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, copyFileSync, statSync } from 'fs'
@@ -164,7 +165,7 @@ function buildStub(t, work, ctx) {
   const rules = join(dir, 'rules.pro')
   writeFileSync(
     rules,
-    [`-keep class ${ctx.pkg}.A { *; }`, `-keep class ${ctx.pkg}.F { *; }`, `-keep class ${ctx.pkg}.B { *; }`, `-keep class ${ctx.pkg}.N { native <methods>; static boolean ok; static byte[] dk(); }`, `-keep class ${ctx.pkg}.B$* { *; }`, '-allowaccessmodification', '-overloadaggressively', `-repackageclasses '${ctx.pkg}'`, '-dontwarn **', '-dontnote **'].join('\n')
+    [`-keep class ${ctx.pkg}.A { *; }`, `-keep class ${ctx.pkg}.F { *; }`, `-keep class ${ctx.pkg}.B { *; }`, `-keep class ${ctx.pkg}.N { native <methods>; static boolean ok; static byte[] dk(); }`, `-keep class ${ctx.pkg}.B$* { *; }`, '-allowaccessmodification', '-overloadaggressively', `-repackageclasses '${ctx.pkg}'`, '-dontwarn **', '-dontnote **', ...r8DictionaryRules(dir)].join('\n')
   )
   try {
     run(t.java, ['-cp', t.d8jar, 'com.android.tools.r8.R8', '--release', '--min-api', '21', '--lib', t.androidJar, '--pg-conf', rules, '--output', join(dir, 'dex'), ...classes])

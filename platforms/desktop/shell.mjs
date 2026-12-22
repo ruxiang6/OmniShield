@@ -1,5 +1,6 @@
 // C-01 代码加壳：主进程代码整体加密，运行时由加载器在内存中解密执行。
 // 密钥 K = HKDF(sha256(种子), sha256(加载器文件), "slb-shield/v1|" + Fuse开关)，与 platforms/desktop/runtime/loader.js 中 deriveKey() 严格对应。
+import { dynamicNames } from './obfuscate.mjs'
 import { createRequire } from 'module'
 import { createCipheriv, createDecipheriv, createHmac, timingSafeEqual } from 'crypto'
 import { NATIVE_TARGETS, buildNatives, nativeToolchains } from './native.mjs'
@@ -37,7 +38,7 @@ function buildLoader(policy, ctx) {
   if (!tpl.includes('/*@@CFG@@*/ {}')) throw new Error('加载器模板缺少配置占位符')
   const src = tpl.replace('/*@@CFG@@*/ {}', JSON.stringify(runtimeConfig(policy, ctx)))
   const JavaScriptObfuscator = req('javascript-obfuscator')
-  const out = JavaScriptObfuscator.obfuscate(`(function(){${src}\n})();`, {
+  const out = JavaScriptObfuscator.obfuscate(`(function(){${src}\n})();`, dynamicNames({
     target: 'node',
     compact: true,
     seed: rand(4).readUInt32BE(0) || 1,
@@ -47,7 +48,7 @@ function buildLoader(policy, ctx) {
     deadCodeInjectionThreshold: 0.4,
     renameGlobals: false,
     unicodeEscapeSequence: false
-  }).getObfuscatedCode()
+  })).getObfuscatedCode()
   return Buffer.from(`${policy.obfuscate.skipMarked || ''}${out}`)
 }
 

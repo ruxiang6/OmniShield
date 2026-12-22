@@ -253,6 +253,13 @@ static void paths(void) {
 #endif
   Dl_info di;
   if (dladdr((void *)&paths, &di) && di.dli_fname) strncpy(mod_path, di.dli_fname, sizeof(mod_path) - 1);
+  /* 两条路径都转成真实路径再比较：macOS 的 _NSGetExecutablePath 返回启动时的原样路径（可能经过 /tmp、
+     自建软链接等），dladdr 返回的是解析后的真实路径，不统一会导致经软链接启动时派生不出密钥（D06） */
+  {
+    char rp[4096];
+    if (realpath(exe_path, rp)) { strncpy(exe_path, rp, sizeof(exe_path) - 1); exe_path[sizeof(exe_path) - 1] = 0; }
+    if (realpath(mod_path, rp)) { strncpy(mod_path, rp, sizeof(mod_path) - 1); mod_path[sizeof(mod_path) - 1] = 0; }
+  }
 #if defined(__APPLE__)
   res_paths(exe_path, mod_path, 1, 0, res_exe, res_mod);
 #else

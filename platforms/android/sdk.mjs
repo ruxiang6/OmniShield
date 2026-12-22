@@ -4,6 +4,7 @@
 //   3. 日志删除：Log.v/d/i/w/e/wtf、printStackTrace、System.out/err 打印
 //   4. 复检：公开 API 清单前后逐条比对（宿主 App 照常编译）+ d8 转 DEX（宿主 App 照常打包）
 //   产出 mapping.txt（还原 SDK 崩溃堆栈用），存进构建记录。
+import { r8DictionaryRules } from './r8dict.mjs'
 import { writeMaybeSealed } from '../../core/secure-store.mjs'
 import { execFileSync } from 'child_process'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, copyFileSync } from 'fs'
@@ -117,7 +118,8 @@ export async function hardenSdk(input, policy, opts = {}) {
         consumer,
         ...(P.keep || []),
         '-dontwarn **',
-        '-ignorewarnings'
+        '-ignorewarnings',
+        ...r8DictionaryRules(work) // 动态混淆：每次随机字典，改名结果每次不同
       ].join('\n')
       writeFileSync(join(work, 'rules.pro'), rules)
       const r8 = join(work, 'r8.jar')

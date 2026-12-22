@@ -72,6 +72,8 @@ export function weave(code, { ratio, minBodyChars, guardName }) {
   return { code: s.toString(), total, woven }
 }
 
+const benchSafeVendor = (file) => /(^|\/)vendor-[^/]+\.js$/.test(String(file).replace(/\\/g, '/'))
+
 function obfuscateOne(file, opts, mapDir, root) {
   const JavaScriptObfuscator = lazy('javascript-obfuscator')
   const src = readFileSync(file, 'utf8')
@@ -98,7 +100,29 @@ function obfuscateOne(file, opts, mapDir, root) {
  * 多样性（A-13）：每次加固随机种子，同一份源码每次产物都不同。
  * 字符串加密白名单（A-14）：reservedStrings 支持正则。
  */
+// ── 动态混淆：改名结果每次不同 ──────────────────────────────
+// javascript-obfuscator 的 mangled-shuffled 把打乱后的字母表存在类的静态字段里，同一进程只打乱一次：
+// 命令行 / 服务器（每个任务一个子进程）每次加固都是新进程，没问题；同一进程里第二次及以后的加固
+// 会拿到和上一次完全相同的名字。所以同一进程从第二次加固起改用 dictionary 生成器——字典是全部 2～3 个小写字母组合，
+// 由混淆器按本次随机种子打乱（实例级状态，每次调用独立）。第一次仍用 mangled-shuffled（名字最短、体积最小）。
+const JS_RESERVED = new Set('do if in for let new try var case else enum eval null this true void with break catch class const false super throw while yield delete export import public return static switch typeof default extends finally package private continue debugger function arguments interface protected implements instanceof await async of get set NaN'.split(' '))
+let jsBuilds = 0
+let jsDict = null
+function nameDictionary() {
+  const a = 'abcdefghijklmnopqrstuvwxyz'
+  const out = []
+  for (const x of a) for (const y of a) out.push(x + y)
+  for (const x of a) for (const y of a) for (const z of a) out.push(x + y + z)
+  return out.filter((w) => !JS_RESERVED.has(w))
+}
+/** 套用到 javascript-obfuscator 选项上：本进程第二次及以后的加固把 mangled-shuffled 换成随机字典 */
+export function dynamicNames(opts) {
+  if (!jsDict || opts.identifierNamesGenerator !== 'mangled-shuffled') return opts
+  return { ...opts, identifierNamesGenerator: 'dictionary', identifiersDictionary: jsDict }
+}
+
 export function obfuscateAll(root, policy, { guardName, mapDir }) {
+  if (++jsBuilds > 1 && !jsDict) jsDict = nameDictionary()
   const P = policy.obfuscate
   const stats = { files: [], woven: 0, functions: 0, seed: 0 }
   if (!P.enabled) return stats
@@ -112,7 +136,7 @@ export function obfuscateAll(root, policy, { guardName, mapDir }) {
     reservedStrings: P.reservedStrings || [],
     reservedNames: P.reservedNames || []
   }
-  const heavy = { target: 'node', ...common, ...P.heavy }
+  const heavy = dynamicNames({ target: 'node', ...common, ...P.heavy })
   const hot = {
     ...heavy,
     controlFlowFlattening: false,
@@ -126,15 +150,23 @@ export function obfuscateAll(root, policy, { guardName, mapDir }) {
     stringArrayWrappersChainedCalls: false,
     stringArrayCallsTransform: false
   }
-  const light = { target: 'browser', ...common, ...P.lightOptions, controlFlowFlattening: false, deadCodeInjection: false, selfDefending: false }
+  const light = dynamicNames({ target: 'browser', ...common, ...P.lightOptions, controlFlowFlattening: false, deadCodeInjection: false, selfDefending: false })
   const hotSet = new Set(expand(root, P.hot))
   const stripSet = new Set(expand(root, P.stripLogsIn))
   const weaveSet = new Set(policy.weave?.enabled ? expand(root, policy.weave.targets) : [])
 
   const jobs = [...expand(root, P.targets).map((f) => [f, hotSet.has(f) ? hot : heavy, hotSet.has(f) ? 'hot' : 'heavy']), ...expand(root, P.light).map((f) => [f, light, 'light'])]
   for (const [file, opts, kind] of jobs) {
-    let src = readFileSync(file, 'utf8')
     const r = rel(root, file)
+    // 第三方开源库分块（vendor-*.js）不混淆：重度混淆会改坏 ssh2 密钥解析等第三方代码，也避免体积/耗时暴涨
+    // 同时打上已处理标记，否则加固后扫描会把它判为「未混淆」
+    if (benchSafeVendor(file)) {
+      const vsrc = readFileSync(file, 'utf8')
+      if (P.skipMarked && !vsrc.startsWith(P.skipMarked)) writeFileSync(file, `${P.skipMarked}${vsrc}`)
+      log.info(`跳过（第三方开源库，不混淆）${r}`)
+      continue
+    }
+    let src = readFileSync(file, 'utf8')
     if (P.skipMarked && src.startsWith(P.skipMarked)) {
       log.info(`跳过（已混淆）${r}`)
       continue

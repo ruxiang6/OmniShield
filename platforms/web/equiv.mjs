@@ -1,6 +1,6 @@
 // H5 / 小程序 JS 指令等效转换（BK-070）：运算改写成语义相同的形式，每处按概率随机改写（多态）。只改操作数是变量 / 常量 / this 的位置
 // （重复求值与求值顺序都不影响结果）：
-//   位运算（对 32 位整数与 BigInt 都严格成立）：a^b → (a|b)-(a&b)；a|b → (a^b)+(a&b)；a&b → (a|b)-(a^b)
+//   位运算（对 32 位整数与 BigInt 都严格成立，每处随机挑一种）：a^b → (a|b)-(a&b) / (a&~b)|(~a&b) / ~(~a^b)；a|b → (a^b)+(a&b) / ~(~a&~b)；a&b → (a|b)-(a^b) / ~(~a|~b)
 //   比较：a<b → b>a；a<=b → b>=a；a>b → b<a；a>=b → b<=a；a===b → !(a!==b)；a!==b → !(a===b)；a==b → !(a!=b)；a!=b → !(a==b)
 //   逻辑非：!a → (a?false:true)；if 语句：翻转条件并交换两个分支
 import { randomBytes } from 'crypto'
@@ -11,6 +11,7 @@ import { PROJECT_ROOT } from '../../core/util.mjs'
 const req = createRequire(join(PROJECT_ROOT, 'package.json'))
 const pure = (n) => n && (n.type === 'Identifier' || n.type === 'ThisExpression' || (n.type === 'Literal' && !n.regex))
 const coin = (p) => randomBytes(1)[0] < p * 256
+const pick = (a) => a[randomBytes(1)[0] % a.length]
 
 function walk(n, f) {
   if (!n || typeof n !== 'object') return
@@ -45,12 +46,16 @@ export function equivalentTransform(code, { module = false, ratio = 0.5 } = {}) 
       const a = src(n.left)
       const b = src(n.right)
       const o = n.operator
-      if (o === '^') e1.push([n.start, n.end, `((${a} | ${b}) - (${a} & ${b}))`])
-      else if (o === '|') e1.push([n.start, n.end, `((${a} ^ ${b}) + (${a} & ${b}))`])
-      else if (o === '&') e1.push([n.start, n.end, `((${a} | ${b}) - (${a} ^ ${b}))`])
-      else if (flip[o]) e1.push([n.start, n.end, `(${b} ${flip[o]} ${a})`])
-      else if (neg[o]) e1.push([n.start, n.end, `!(${a} ${neg[o]} ${b})`])
-    } else if (n.type === 'UnaryExpression' && n.operator === '!' && pure(n.argument) && coin(ratio)) e1.push([n.start, n.end, `(${src(n.argument)} ? false : true)`])
+      // 每处在多种严格等价的写法里随机挑一种（全部改写时两次产物也不同）
+      const forms = {
+        '^': [`((${a} | ${b}) - (${a} & ${b}))`, `((${a} & ~${b}) | (~${a} & ${b}))`, `(~(~${a} ^ ${b}))`, `((${b} | ${a}) - (${b} & ${a}))`],
+        '|': [`((${a} ^ ${b}) + (${a} & ${b}))`, `(~(~${a} & ~${b}))`, `((${b} ^ ${a}) + (${b} & ${a}))`],
+        '&': [`((${a} | ${b}) - (${a} ^ ${b}))`, `(~(~${a} | ~${b}))`, `((${b} | ${a}) - (${b} ^ ${a}))`]
+      }[o]
+      if (forms) e1.push([n.start, n.end, pick(forms)])
+      else if (flip[o]) e1.push([n.start, n.end, `(${b} ${flip[o]} ${a})`]) // 比较不能按真假取反（NaN 时不等价），只换向
+      else if (neg[o]) e1.push([n.start, n.end, pick([`!(${a} ${neg[o]} ${b})`, `(${b} ${o} ${a})`, `!(${b} ${neg[o]} ${a})`])])
+    } else if (n.type === 'UnaryExpression' && n.operator === '!' && pure(n.argument) && coin(ratio)) e1.push([n.start, n.end, pick([`(${src(n.argument)} ? false : true)`, `(${src(n.argument)} ? !1 : !0)`, `(!${src(n.argument)} ? true : false)`])])
   })
   let out = apply(code, e1)
   // 第二遍：if / else 翻转（只取不相互嵌套的）

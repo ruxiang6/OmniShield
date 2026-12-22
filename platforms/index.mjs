@@ -101,7 +101,7 @@ export const DIRECTIONS = {
       if (d.kind === 'macho') return (await import('./desktop/macho.mjs')).hardenMacho(input, policy, { out: o.opt('out') && resolve(o.opt('out')), identity: o.opt('identity') })
       if (d.kind === 'pe') return (await import('./desktop/pe.mjs')).hardenPe(input, policy, { out: o.opt('out') && resolve(o.opt('out')) })
       if (d.mode === 'source') return (await import('./desktop/prepare.mjs')).prepare(input, policy)
-      if (/\.(exe|dmg|appimage|deb)$/i.test(input)) return (await import('./desktop/package.mjs')).hardenElectronPackage(input, policy, { out: o.opt('out') && resolve(o.opt('out')) })
+      if (d.kind === 'appimage' || /\.(exe|dmg|appimage|deb)$/i.test(input)) return (await import('./desktop/package.mjs')).hardenElectronPackage(input, policy, { out: o.opt('out') && resolve(o.opt('out')), kind: d.kind === 'appimage' ? 'appimage' : undefined })
       return { scanOnly: true }
     }
   }
@@ -129,10 +129,12 @@ export function detect(input) {
   if (statSync(input).isFile()) {
     const ext = extname(input).toLowerCase()
     // 原生程序按文件头识别：ELF（Linux 可执行程序 / 共享库）
-    const head = Buffer.alloc(4)
+    const head = Buffer.alloc(11)
     const fd = openSync(input, 'r')
-    readSync(fd, head, 0, 4, 0)
+    readSync(fd, head, 0, 11, 0)
     closeSync(fd)
+    // AppImage 本身也是 ELF（运行时 + 追加的 squashfs）：第 8 字节起魔数 "AI" + 类型 1 / 2，按安装包处理，不能当普通程序加壳
+    if (head.readUInt32BE(0) === 0x7f454c46 && (ext === '.appimage' || (head[8] === 0x41 && head[9] === 0x49 && (head[10] === 1 || head[10] === 2)))) return { platform: 'desktop', mode: 'package', kind: 'appimage' }
     if (head.readUInt32BE(0) === 0x7f454c46) return { platform: 'desktop', mode: 'package', kind: 'elf' }
     // Mach-O（单架构 / 通用二进制）：macOS 可执行程序或动态库
     if ([0xfeedfacf, 0xcafebabe].includes(head.readUInt32LE(0)) || head.readUInt32BE(0) === 0xcafebabe) return { platform: 'desktop', mode: 'package', kind: 'macho' }
