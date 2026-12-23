@@ -500,7 +500,11 @@
       "assetsExclude": [],
       "_hotAssets": "热更新资源：shield unity-seal --pkg <包名> 加密成 SLBA1，游戏 LoadFromFile 读取本地文件时自动校验解密进内存。hotKey 不填则用 ~/.slb-shield/unity-keys/<包名>.key（首次自动生成，务必离线备份）",
       "hotAssets": true,
-      "hotKey": ""
+      "hotKey": "",
+      "_encryptMono": "Mono 后端业务程序集加密（GM-023）：Assembly-CSharp*.dll 在安装包里原地加密、不压缩存放，libunity / Mono 读取时原生核心按偏移解密，dnSpy / ILSpy 解包后无法反编译。限制：Mono 加载后内存里是明文程序集；Mono 只有 32 位（armeabi-v7a），未在设备上实测，默认关闭，开启后务必在 32 位真机上实测进游戏",
+      "encryptMono": false,
+      "_monoAssemblies": "要加密的程序集文件名（正则），默认 Assembly-CSharp*.dll；系统库（mscorlib / System.* / Mono.*）与 Unity 引擎程序集（UnityEngine.* / Unity.*）始终不加密",
+      "monoAssemblies": ["^Assembly-CSharp(-firstpass)?\\.dll$"]
     }
   },
   "ios": {

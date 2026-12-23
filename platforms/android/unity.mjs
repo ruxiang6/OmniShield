@@ -3,7 +3,10 @@
 //     加密成密文（同路径同文件名，Unity 照常拷到外部存储，拷出去的也是密文）；UnityPlayer 每次 System.loadLibrary 之后插壳调用 A.u()，
 //     原生核心接管应用库的 dlopen（libmain → libunity → libil2cpp 逐层接管）与 open：libil2cpp 读元数据时在内存里校验解密进 memfd，明文不落盘。
 //     libil2cpp.so / libunity.so 本身随 SO 代码加壳加密。
-//   · Mono：C# 代码是 Assembly-CSharp.dll（.NET IL），dnSpy 可直接反编译——只在报告里提示改用 IL2CPP。
+//   · Mono：C# 代码是 Assembly-CSharp.dll（.NET IL），dnSpy 可直接反编译。android.unity.encryptMono 开启时，业务程序集
+//     （默认 Assembly-CSharp*.dll，android.unity.monoAssemblies 可改）并入下方「资源加密」：APK 里原地加密、不压缩存放，
+//     libunity / libmonobdwgc 读 APK 时原生核心按条目内偏移解密（原生核心对应用的所有库改写文件读取导入表，两条读取路径都覆盖）。
+//     限制：Mono 加载后内存里是明文程序集（Mono 运行需要），防不住内存 dump；Mono 只有 32 位（armeabi-v7a），未在设备上实测，默认关闭。
 //   策略：android.unity.encryptMetadata（默认开，需要原生核心）
 import { createHmac, hkdfSync, randomBytes } from 'crypto'
 import { existsSync, readFileSync, readdirSync } from 'fs'
@@ -138,6 +141,20 @@ export function assetCandidates(dec, exclude = []) {
   if (existsSync(join(dec, 'assets'))) walk(join(dec, 'assets'))
   return out
 }
+/** Mono 业务程序集（相对 APK 根的路径）：assets/bin/Data/Managed 下文件名匹配 include（正则串，默认 Assembly-CSharp*.dll）的 DLL；
+ *  系统库（mscorlib / System.* / Mono.*）与 Unity 引擎程序集（UnityEngine.* / Unity.*）一律不加密（体积大、无业务逻辑，也降低兼容风险） */
+export const MONO_DEFAULT = ['^Assembly-CSharp(-firstpass)?\\.dll$']
+const MONO_SYSTEM = /^(mscorlib|netstandard|System(\..+)?|Mono\..+|UnityEngine(\..+)?|Unity\..+)\.dll$/i
+export function monoCandidates(dec, include = MONO_DEFAULT) {
+  const dir = join(dec, 'assets', 'bin', 'Data', 'Managed')
+  if (!existsSync(dir)) return []
+  const pats = (include && include.length ? include : MONO_DEFAULT).map((x) => new RegExp(x, 'i'))
+  return readdirSync(dir)
+    .filter((f) => /\.dll$/i.test(f) && !MONO_SYSTEM.test(f) && pats.some((r) => r.test(f)))
+    .map((f) => ({ rel: `assets/bin/Data/Managed/${f}`, size: statSync(join(dir, f)).size }))
+    .filter((x) => x.size > 0)
+}
+
 /** 热更新密钥（每个应用一把，跨版本通用：热更新资源要被多个 App 版本读取，不能用每个构建各自的密钥）：
  *  策略 android.unity.hotKey（64 位十六进制 / base64）优先；否则 ~/.slb-shield/unity-keys/<包名>.key（首次自动生成，权限 600）。
  *  这把密钥要和加固工程一起备份：丢了就要重新加密全部热更新资源并发新版 */
