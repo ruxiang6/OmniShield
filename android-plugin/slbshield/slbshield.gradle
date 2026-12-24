@@ -2,6 +2,9 @@
 //   release 类构建（assemble*Release / bundle*Release，Android Studio「Generate Signed Bundle / APK」同样走这里）结束后，
 //   把产出的 APK / AAB 交给 slbshield/engine 加固，并用工程自己的 release 签名重新签名，原地替换；debug 构建不加固。
 //   配置：<工程根目录>/slbshield/config.json；策略（可选）：slbshield/policy.json；报告：slbshield/reports/
+//   原生代码（NDK：CMake / ndk-build）编译器级混淆：config.nativeObfuscation = off（默认）/ all（全部函数）/ key（只混淆 keyFunctions），
+//   只作用于加固的构建类型——给它们的 externalNativeBuild 挂编译器启动器 omni-clang（仍用 NDK 自带的 clang，只在 IR 层做
+//   指令替换 / 基本块分裂 / 虚假控制流 / 控制流间接化 / 字符串加密）；单个文件混淆失败时按原样编译并在构建日志里列出，不让构建失败
 import groovy.json.JsonSlurper
 
 def slbHome = new File(rootDir, 'slbshield')
@@ -86,6 +89,52 @@ def slbHarden = { File pkg, String buildType ->
     logger.lifecycle("[SLB-Shield] 加固完成：${pkg.path}")
 }
 
+// ── 原生代码编译器级混淆 ──────────────────────────────────────
+def slbObfMode = (slbCfg.nativeObfuscation ?: 'off').toString().toLowerCase()
+def slbObfStats = new File(slbHome, ".omni/stats-${project.name}.jsonl")
+if (slbCfg.enable != false && slbObfMode in ['all', 'key']) {
+    def omni = new File(slbHome, 'engine/bin/omni-clang.mjs')
+    def keys = (slbCfg.keyFunctions ?: []).collect { it.toString().trim() }.findAll { it ==~ /[\w*?.:$]+/ }
+    if (!omni.isFile()) logger.warn('[SLB-Shield] 原生代码混淆：缺少 slbshield/engine/bin/omni-clang.mjs（请重新运行安装脚本），本次不混淆')
+    else if (slbObfMode == 'key' && keys.isEmpty()) logger.warn('[SLB-Shield] 原生代码混淆：nativeObfuscation=key 但 keyFunctions 为空，本次不混淆')
+    else {
+        def opts = ['--omni-obf=sub,split,bcf,ind,str', '--omni-ratio=0.6', '--omni-fallback', "--omni-stats=${slbObfStats.path}"] + (slbObfMode == 'key' ? ["--omni-funcs=${keys.join(',')}"] : [])
+        // 编译器启动器：包装脚本（避免路径里的空格、CMake 列表分号、ndk-build 变量拆分问题）；文件名带选项摘要，选项变了 CMake 会重新配置
+        def tag = java.security.MessageDigest.getInstance('SHA-256').digest((slbNode() + omni.path + opts.join(' ')).getBytes('UTF-8')).encodeHex().toString().take(10)
+        def win = System.getProperty('os.name').toLowerCase().contains('win')
+        def wrap = new File(slbHome, ".omni/omni-cc-${tag}${win ? '.cmd' : ''}")
+        wrap.parentFile.mkdirs()
+        if (!wrap.isFile()) {
+            if (win) wrap.text = "@\"${slbNode()}\" \"${omni.path}\" ${opts.collect { "\"${it}\"" }.join(' ')} %*\r\n"
+            else {
+                def q = { String x -> "'" + x.replace("'", "'\\''") + "'" }
+                wrap.text = "#!/bin/sh\nexec ${q(slbNode())} ${q(omni.path)} ${opts.collect { q(it) }.join(' ')} \"\$@\"\n"
+                wrap.setExecutable(true)
+            }
+        }
+        // 每次构建重新统计（原生任务是最新状态时不会重新编译，也就没有统计）
+        slbObfStats.delete()
+        def types0 = (slbCfg.buildTypes ?: ['release']).collect { it.toString().toLowerCase() }
+        android.buildTypes.configureEach { bt ->
+            if (!types0.contains(bt.name.toLowerCase())) return
+            bt.externalNativeBuild.cmake.arguments("-DCMAKE_C_COMPILER_LAUNCHER=${wrap.path}", "-DCMAKE_CXX_COMPILER_LAUNCHER=${wrap.path}")
+            bt.externalNativeBuild.ndkBuild.arguments("NDK_CCACHE=${wrap.path}")
+        }
+        logger.lifecycle("[SLB-Shield] 原生代码编译器级混淆：${slbObfMode == 'all' ? '全部函数（原生代码运行会变慢约 1～2 倍）' : "关键函数 ${keys.join('、')}"}，作用于 ${types0.join('、')} 构建")
+    }
+}
+// 构建结束时汇总混淆统计（release 打包任务的 doLast 里调用）
+def slbObfReport = {
+    if (!(slbObfMode in ['all', 'key'])) return
+    if (!slbObfStats.isFile()) { logger.lifecycle('[SLB-Shield] 原生代码混淆：本次没有重新编译原生代码（沿用上次结果）'); return }
+    def rows = slbObfStats.readLines().findAll { it.trim() }.collect { new JsonSlurper().parseText(it) }
+    def fb = rows.findAll { it.fallback }
+    def ok = rows.findAll { !it.fallback }
+    def sum = { k -> ok.collect { (it[k] ?: 0) as long }.sum() ?: 0 }
+    logger.lifecycle("[SLB-Shield] 原生代码混淆：${ok.size()} 个源文件、${sum('funcs')} 个函数（指令替换 ${sum('sub')}、基本块分裂 ${sum('split')}、虚假控制流 ${sum('bcf')}、间接跳转 ${sum('ind')}、字符串加密 ${sum('str')}）")
+    if (fb) logger.warn("[SLB-Shield] 原生代码混淆：${fb.size()} 个源文件混淆失败已按原样编译：${fb.collect { new File(it.src as String).name }.unique().take(10).join('、')}${fb.size() > 10 ? ' 等' : ''}")
+}
+
 if (slbCfg.enable != false) {
     def types = (slbCfg.buildTypes ?: ['release']).collect { it.toString().toLowerCase() }
     tasks.configureEach { t ->
@@ -111,6 +160,7 @@ if (slbCfg.enable != false) {
                 if (slbCfg.failOnError != false) throw new GradleException("SLB-Shield：${t.name} 之后在 ${dir} 里找不到本变体的产物")
                 return
             }
+            slbObfReport()
             def done = slbHardened()
             mine.each { f ->
                 if (done.contains(slbSha(f))) logger.lifecycle("[SLB-Shield] ${f.name} 已是加固版（产物未重新生成），不重复加固")

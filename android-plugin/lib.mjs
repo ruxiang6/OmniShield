@@ -43,7 +43,11 @@ const DEFAULT_CONFIG = {
   enable: true,
   buildTypes: ['release'],
   failOnError: true,
-  policy: 'policy.json'
+  policy: 'policy.json',
+  _nativeObfuscation: '原生代码（NDK：CMake / ndk-build）编译器级混淆：off 不混淆（默认）；all 全部函数（原生代码运行会变慢约 1～2 倍）；key 只混淆 keyFunctions 里的函数（其余保持原性能）。只作用于上面 buildTypes 里的构建类型',
+  nativeObfuscation: 'off',
+  _keyFunctions: 'nativeObfuscation=key 时要混淆的函数名，支持 C++ 的 类名::方法 与 * 通配，如 ["SignOrder", "Crypto::*", "Java_com_example_*"]',
+  keyFunctions: []
 }
 
 export async function install(dir) {
