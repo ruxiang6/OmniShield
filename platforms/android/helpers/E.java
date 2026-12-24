@@ -37,11 +37,14 @@ import javax.crypto.spec.SecretKeySpec;
  *   开启 dataEncrypt.defaultPrefs 时（F2），加固给本应用的 Context 子类（Activity / Application / Service…）注入
  *   getSharedPreferences 覆盖 → wrap()，设置界面经 Context 打开它时同样拿到加密包装；为兼容没有经过包装的读写路径，
  *   它的旧明文条目不做一次性迁移（照常读出，经包装写入时转成密文）。
+ * Unity PlayerPrefs（包名.v2.playerprefs，UPP）：libunity 经 JNI 在 getApplicationContext() 上直接打开它（没有可改写的调用点），
+ *   Unity 应用加固时同样注入覆盖，wrap() 对它返回加密包装，并把旧明文条目一次性转成密文（老版本存档升级后照常读出）。
  */
 public final class E implements SharedPreferences {
     static final byte[] K0 = {__K__};
     static final String PFX = "_e";
     static final boolean DEF = __DEF__;
+    static final boolean UPP = __UPP__;
     static final ConcurrentHashMap<String, E> CACHE = new ConcurrentHashMap<String, E>();
     static final Set<String> SKIP = new HashSet<String>();
     static volatile byte[] dk;
@@ -65,9 +68,12 @@ public final class E implements SharedPreferences {
         return of(c, name, r, !def);
     }
 
-    /** 注入到本应用 Context 子类的 getSharedPreferences 覆盖调用：只处理默认配置文件（其他文件只在业务代码调用处加密，保持原范围） */
+    /** 注入到本应用 Context 子类的 getSharedPreferences 覆盖调用：只处理默认配置文件（DEF）与 Unity PlayerPrefs（UPP）；其他文件只在业务代码调用处加密，保持原范围 */
     public static SharedPreferences wrap(Context c, String name, SharedPreferences r) {
-        if (!DEF || r == null || r instanceof E || name == null || SKIP.contains(name) || !name.equals(c.getPackageName() + "_preferences")) return r;
+        if (r == null || r instanceof E || name == null || SKIP.contains(name)) return r;
+        String pkg = c.getPackageName();
+        if (UPP && name.equals(pkg + ".v2.playerprefs")) return of(c, name, r, true);
+        if (!DEF || !name.equals(pkg + "_preferences")) return r;
         return of(c, name, r, false);
     }
 

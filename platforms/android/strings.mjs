@@ -117,7 +117,9 @@ export function encryptDexStrings(t, input, work, opts = {}) {
   }
   // 默认配置文件加密（F2）：本应用自己的 Context 子类（每条继承链最上层的那个）注入 getSharedPreferences 覆盖
   const isApp = (c) => !skip.some((p) => c.slice(1).startsWith(p))
-  const ctxApp = new Set(opts.spDefault ? [...supers.keys()].filter((c) => isApp(c) && isContext(c)) : [])
+  // Unity PlayerPrefs（spUnity）：libunity 经 JNI 在 getApplicationContext() 上直接打开 <包名>.v2.playerprefs，没有可改写的调用点，同样靠覆盖兜住
+  const spOverride = !!(opts.spDefault || opts.spUnity)
+  const ctxApp = new Set(spOverride ? [...supers.keys()].filter((c) => isApp(c) && isContext(c)) : [])
   const doStrings = opts.encrypt !== false
   const logLevels = opts.stripLogs === true ? [...LOG_LEVELS, 'stdout'] : Array.isArray(opts.stripLogs) ? opts.stripLogs : []
   const dirs = readdirSync(sm).filter((d) => /^smali(_classes\d+)?$/.test(d))
@@ -210,7 +212,7 @@ export function encryptDexStrings(t, input, work, opts = {}) {
           n += 0.5 // 有改动但不计字符串数（下面取整）
         }
       }
-      if (opts.spDefault) {
+      if (spOverride) {
         const c = (/^\.class([^\n]*?) (L[^;\s]+;)\s*$/m.exec(src) || [])
         const su = (/^\.super (L[^;\s]+;)/m.exec(src) || [])[1]
         if (c[2] && ctxApp.has(c[2]) && !/\binterface\b/.test(c[1]) && !ctxApp.has(su) && !/^\.method [^\n]*getSharedPreferences\(Ljava\/lang\/String;I\)Landroid\/content\/SharedPreferences;/m.test(src)) {
@@ -339,11 +341,12 @@ export function encryptDexStrings(t, input, work, opts = {}) {
     .sort((a, b) => (+a.replace(/\D/g, '') || 1) - (+b.replace(/\D/g, '') || 1))
     .map((f) => readFileSync(join(dx, f)))
   if (stats.sp) log.ok(`本地数据加密：${stats.sp} 处 getSharedPreferences 调用改为加密存储`)
-  if (opts.spDefault) {
+  if (spOverride) {
     stats.spDef = stats.spDef || 0
-    // 没有自定义 Application：补一个带覆盖的 Application（由壳创建），让 getApplicationContext() 打开的默认配置文件也经过包装
+    // 没有自定义 Application：补一个带覆盖的 Application（由壳创建），让 getApplicationContext() 打开的默认配置文件 / Unity PlayerPrefs 也经过包装
     if (!opts.origApp) stats.spApp = true
-    log.ok(`默认配置文件加密（F2）：${stats.spDef} 个 Context 子类注入 getSharedPreferences 覆盖${stats.spApp ? '，补充 Application 子类' : ''}`)
+    if (opts.spUnity) stats.spUnity = true
+    log.ok(`${opts.spDefault ? '默认配置文件加密（F2）' : 'Unity PlayerPrefs 加密'}：${stats.spDef} 个 Context 子类注入 getSharedPreferences 覆盖${stats.spApp ? '，补充 Application 子类' : ''}`)
   }
   if (stats.loc) log.ok(`虚拟定位检测：${stats.loc} 处读取经纬度的调用接入检测`)
   if (cff && stats.cff) log.ok(`控制流平坦化：${stats.cff} 个方法切成 ${stats.cffBlocks} 个代码块，打乱顺序后经状态分发跳转`)
@@ -375,6 +378,7 @@ export function encryptDexStrings(t, input, work, opts = {}) {
         .replace('__K__', [...k0].map((b) => (b > 127 ? b - 256 : b)).join(','))
         .replace('__SKIP__', (opts.spSkip || []).map((x) => JSON.stringify(String(x))).join(', '))
         .replace('__DEF__', opts.spDefault ? 'true' : 'false')
+        .replace('__UPP__', opts.spUnity ? 'true' : 'false')
     )
     srcs.push('E')
     if (stats.spApp) {

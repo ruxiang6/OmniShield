@@ -335,6 +335,8 @@
     "dataEncrypt": {
       "sharedPreferences": true,
       "defaultPrefs": false,
+      "_unityPrefs": "Unity 应用的 PlayerPrefs（包名.v2.playerprefs）：libunity 经 JNI 直接打开、没有可改写的调用点，默认给 Context 子类注入覆盖使其同样加密；false 关闭",
+      "unityPrefs": true,
       "skip": [],
       "sqlite": true
     },
