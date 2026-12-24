@@ -115,6 +115,9 @@ if (process.argv[2] === 'tx') console.log(JSON.stringify(verifyTx(JSON.parse(pro
 else if (process.argv[2]) console.log(JSON.stringify(open(process.argv[2], process.argv[3] || undefined, process.argv[4] || 'aes')))
 `
 
+/** 安卓通信加密组件的服务端公钥常量 */
+const channelKeyJava = (b64) => `package com.slbshield.channel;\n\n/** 通信加密组件的服务端公钥（shield kit 生成；对应私钥在 server/channel-private.pem，只放服务端） */\npublic final class SlbChannelKey {\n    public static final String SERVER_KEY = "${b64}";\n    private SlbChannelKey() {}\n}\n`
+
 export function buildKit({ out, key, sm4Key, moduleKey, platforms = ['android', 'c', 'harmony', 'ios', 'web'], t }) {
   mkdirSync(out, { recursive: true })
   const k = key ? Buffer.from(key, 'hex') : randomBytes(16)
@@ -145,9 +148,16 @@ export function buildKit({ out, key, sm4Key, moduleKey, platforms = ['android', 
     const jd = join(out, '.build-mod', 'com', 'slbshield', 'mod')
     mkdirSync(jd, { recursive: true })
     writeFileSync(join(jd, 'ModuleVerifier.java'), javaSource(mk.spki))
-    Object.assign(res, buildAndroidKit(t, out, [join(jd, 'ModuleVerifier.java')]))
+    // 通信加密组件（安卓，与鸿蒙 / iOS 同一协议）：随 AAR 一起编译，另附源码
+    const cd = join(out, '.build-mod', 'com', 'slbshield', 'channel')
+    mkdirSync(cd, { recursive: true })
+    copyFileSync(join(HERE, 'channel', 'android', 'SlbChannel.java'), join(cd, 'SlbChannel.java'))
+    writeFileSync(join(cd, 'SlbChannelKey.java'), channelKeyJava(chKeys.publicKeyBase64))
+    Object.assign(res, buildAndroidKit(t, out, [join(jd, 'ModuleVerifier.java'), join(cd, 'SlbChannel.java'), join(cd, 'SlbChannelKey.java')]))
     mkdirSync(join(out, 'android', 'src', 'com', 'slbshield', 'mod'), { recursive: true })
     copyFileSync(join(jd, 'ModuleVerifier.java'), join(out, 'android', 'src', 'com', 'slbshield', 'mod', 'ModuleVerifier.java'))
+    mkdirSync(join(out, 'android', 'src', 'com', 'slbshield', 'channel'), { recursive: true })
+    for (const f of ['SlbChannel.java', 'SlbChannelKey.java']) copyFileSync(join(cd, f), join(out, 'android', 'src', 'com', 'slbshield', 'channel', f))
     rmSync(join(out, '.build-mod'), { recursive: true, force: true })
   }
   if (platforms.includes('c')) {
@@ -169,6 +179,8 @@ export function buildKit({ out, key, sm4Key, moduleKey, platforms = ['android', 
       const { h, m } = iosSources(mk.raw)
       writeFileSync(join(out, p, 'SLBModuleVerifier.h'), h)
       writeFileSync(join(out, p, 'SLBModuleVerifier.m'), m)
+      for (const f of ['SLBChannel.h', 'SLBChannel.m']) copyFileSync(join(HERE, 'channel', 'ios', f), join(out, p, f))
+      writeFileSync(join(out, p, 'SLBChannelKey.h'), `// 通信加密组件的服务端公钥（shield kit 生成；对应私钥在 server/channel-private.pem，只放服务端）\n#define SLB_CHANNEL_SERVER_KEY @"${chKeys.publicKeyBase64}"\n`)
     }
     if (existsSync(src)) for (const f of readdirSync(src)) copyFileSync(join(src, f), join(out, p, f))
   }
