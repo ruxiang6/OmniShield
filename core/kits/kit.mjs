@@ -170,6 +170,12 @@ export function buildKit({ out, key, sm4Key, moduleKey, platforms = ['android', 
     copyFileSync(join(HERE, 'channel', 'unity', 'SlbChannel.cs'), join(out, 'unity', 'SlbChannel.cs'))
     writeFileSync(join(out, 'unity', 'SlbChannelKey.cs'), `// 通信加密组件的服务端公钥（shield kit 生成；对应私钥在 server/channel-private.pem，只放服务端）\nnamespace SlbChannel\n{\n    public static class SlbChannelKey\n    {\n        public const string ServerKey = "${chKeys.publicKeyBase64}";\n    }\n}\n`)
   }
+  // H5 / 小程序：通信加密组件（纯 JS，不依赖 WebCrypto）
+  if (platforms.includes('web')) {
+    mkdirSync(join(out, 'web'), { recursive: true })
+    copyFileSync(join(HERE, 'channel', 'web', 'slb-channel.js'), join(out, 'web', 'slb-channel.js'))
+    writeFileSync(join(out, 'web', 'slb-channel-key.js'), `// 通信加密组件的服务端公钥（shield kit 生成；对应私钥在 server/channel-private.pem，只放服务端）\n;(function (k) { if (typeof module === 'object' && module && module.exports) module.exports = k; else (typeof globalThis !== 'undefined' ? globalThis : this).SLB_CHANNEL_SERVER_KEY = k })('${chKeys.publicKeyBase64}')\n`)
+  }
   for (const [p, dir] of [['harmony', 'harmony'], ['ios', 'ios'], ['web', 'web']]) {
     if (!platforms.includes(p)) continue
     const src = join(HERE, 'keyboard', dir)
