@@ -517,6 +517,10 @@
     "guard": true,
     "teamId": "",
     "detections": {
+        "_speedHack": "变速器（GM-092，与安卓 / 桌面同名）：应用层时钟（mach_absolute_time / clock_gettime / gettimeofday）与 Mach 内核时钟服务同类比走速，连续两个窗口偏差超过 8% 判定；老版本策略里的 speed 键兼容读取",
+        "speedHack": { "action": "report" },
+        "_memoryTool": "内存修改器（GM-090，与安卓 D21 同名）：越狱插件形式注入的修改器 / 作弊菜单（iGameGuardian、iGameGod、H5GG、GameGem、八门神器等）与越狱插件目录里的修改器文件",
+        "memoryTool": { "action": "report" },
       "debugger": {
         "action": "exit"
       },
@@ -557,9 +561,6 @@
       "_integrity": "完整性（IPA 模式）：主程序代码段与包内资源被改 / 删 / 加",
       "integrity": {
         "action": "block"
-      },
-      "speed": {
-        "action": "report"
       }
     },
     "_propertyObfuscation": "属性名混淆（ArkGuard -enable-property-obfuscation）+ 自动白名单（JSON 类型字段、路由参数键、字符串下标、原生模块用到的名字）；keepProperties 追加白名单。会改动对象属性名，需按应用回归后再开，默认关",

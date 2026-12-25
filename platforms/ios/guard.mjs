@@ -4,13 +4,20 @@ import { randomBytes } from 'crypto'
 import { existsSync, readFileSync } from 'fs'
 
 const ACTIONS = { ignore: 0, log: 1, report: 2, warn: 3, block: 4, exit: 5 }
-const DETS = ['debugger', 'injection', 'jailbreak', 'fridaPort', 'resign', 'screenCapture', 'hook', 'swizzle', 'proxy', 'screenshot', 'mirror', 'mockLocation', 'integrity', 'attest']
+const DETS = ['debugger', 'injection', 'jailbreak', 'fridaPort', 'resign', 'screenCapture', 'hook', 'swizzle', 'proxy', 'screenshot', 'mirror', 'mockLocation', 'integrity', 'attest', 'memoryTool', 'speedHack']
 // 常见的 iOS 虚拟定位插件（越狱 / 重签注入）
 const LOC_LIBS = ['locsim', 'locationfaker', 'fakelocation', 'relocate', 'ispoofer', 'gpsspoof', 'fakegps', 'locationchanger', 'anywhere']
+// 内存修改器（GM-090，检测项 memoryTool，与安卓 D21 同名）：越狱插件形式注入游戏进程的修改器 / 作弊菜单（动态库名特征），以及越狱插件目录里的修改器文件
+const MEM_LIBS = ['igameguardian', 'igamegod', 'h5gg', 'gamegem', 'gameguardian', 'bamenshenqi', 'gamekiller', 'gameplayer', 'iosgods', 'cheatmenu', 'igcheat', 'memoryeditor']
+const MEM_FILES = [
+  ...['iGameGuardian', 'iGameGod', 'H5GG', 'GameGem', 'GameGuardian', 'bamenshenqi', 'GameKiller'].flatMap((n) => [`/Library/MobileSubstrate/DynamicLibraries/${n}.dylib`, `/var/jb/Library/MobileSubstrate/DynamicLibraries/${n}.dylib`, `/var/jb/usr/lib/TweakInject/${n}.dylib`]),
+  ...['iGameGuardian', 'GameGem', 'H5GG', 'iGameGod', 'GameKiller'].flatMap((n) => [`/Applications/${n}.app`, `/var/jb/Applications/${n}.app`])
+]
 const INJECT_LIBS = ['frida', 'fridagadget', 'gum-js', 'cycript', 'mobilesubstrate', 'substrate', 'substitute', 'libhooker', 'tweakinject', 'ellekit', 'sslkillswitch', 'flexloader', 'revealserver', 'libsparkappl', 'rocketbootstrap', 'shadow.dylib']
 const JB_PATHS = ['/Applications/Cydia.app', '/Applications/Sileo.app', '/Applications/Zebra.app', '/Library/MobileSubstrate/MobileSubstrate.dylib', '/bin/bash', '/usr/sbin/sshd', '/etc/apt', '/private/var/lib/apt/', '/var/jb', '/private/preboot/jb', '/var/binpack', '/usr/lib/TweakInject', '/var/lib/cydia', '/private/var/stash']
 
-const acts = (policy) => DETS.map((d) => ACTIONS[policy.ios?.detections?.[d]?.action ?? 'report'] ?? 2)
+// speedHack：老版本策略里叫 speed（当时未实现），兼容读取
+const acts = (policy) => DETS.map((d) => ACTIONS[policy.ios?.detections?.[d]?.action ?? (d === 'speedHack' ? policy.ios?.detections?.speed?.action : undefined) ?? 'report'] ?? 2)
 const msgs = (policy) => policy.runtime.messages
 
 /** React Native 包解密（iOS 安装包模式）：替换 RCTJavaScriptLoader 读本地包的方法，读占位文件时从加密资源解出明文交给 RN */
@@ -226,6 +233,11 @@ export function objcGuard(policy, buildId, extra = {}) {
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <mach-o/dyld.h>
+#include <mach/mach.h>
+#include <mach/clock.h>
+#include <mach/mach_time.h>
+#include <sys/time.h>
+#include <time.h>
 #include <dlfcn.h>
 #include <math.h>
 #include <unistd.h>
@@ -491,7 +503,46 @@ static void __slbg_flush_${id}(BOOL sync) {}
   if (act == 4) __slbg_alert_${id}(det, YES);
   else if (act == 3 && first) __slbg_alert_${id}(det, NO);
 }
+/* 变速器（GM-092，speedHack，与安卓 D12 / 桌面同名）：应用层时钟（mach_absolute_time、clock_gettime_nsec_np、gettimeofday，变速插件接管的对象）
+   与 Mach 内核时钟服务（clock_get_time，经内核 IPC，不经这些函数）同类比走速：开机时间比 SYSTEM_CLOCK、墙上时间比 CALENDAR_CLOCK，
+   改系统时间、休眠两边同步变化不误报；窗口至少 2 秒，连续两个窗口偏差超过 8% 才判定 */
+static double __slbg_sp_${id}[5];
+static int __slbg_spinit_${id}, __slbg_spbad_${id};
+static double __slbg_mclk_${id}(clock_id_t which) {
+  clock_serv_t c;
+  mach_timespec_t t;
+  if (host_get_clock_service(mach_host_self(), which, &c) != KERN_SUCCESS) return -1;
+  kern_return_t r = clock_get_time(c, &t);
+  mach_port_deallocate(mach_task_self(), c);
+  return r == KERN_SUCCESS ? t.tv_sec + t.tv_nsec / 1e9 : -1;
+}
+static void __slbg_speed_${id}(void) {
+  static mach_timebase_info_data_t tb;
+  if (!tb.denom) mach_timebase_info(&tb);
+  double now[5];
+  struct timeval tv;
+  now[0] = (double)mach_absolute_time() * tb.numer / tb.denom / 1e9;
+  now[1] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+  gettimeofday(&tv, NULL);
+  now[2] = tv.tv_sec + tv.tv_usec / 1e6;
+  now[3] = __slbg_mclk_${id}(SYSTEM_CLOCK);
+  now[4] = __slbg_mclk_${id}(CALENDAR_CLOCK);
+  if (now[3] < 0 || now[4] < 0) return;
+  if (!__slbg_spinit_${id}) { memcpy(__slbg_sp_${id}, now, sizeof(now)); __slbg_spinit_${id} = 1; return; }
+  double ds = now[3] - __slbg_sp_${id}[3], dc = now[4] - __slbg_sp_${id}[4];
+  if (ds < 2) return; /* 窗口太短：保留上一次采样 */
+  const char *which = NULL;
+  double ratio = 1;
+  double r0 = (now[0] - __slbg_sp_${id}[0]) / ds, r1 = (now[1] - __slbg_sp_${id}[1]) / ds, r2 = dc > 1 ? (now[2] - __slbg_sp_${id}[2]) / dc : 1;
+  if (fabs(r0 - 1) > 0.08) { which = "mach_absolute_time"; ratio = r0; }
+  else if (fabs(r1 - 1) > 0.08) { which = "clock_gettime"; ratio = r1; }
+  else if (fabs(r2 - 1) > 0.08) { which = "gettimeofday"; ratio = r2; }
+  memcpy(__slbg_sp_${id}, now, sizeof(now));
+  if (!which) { __slbg_spbad_${id} = 0; return; }
+  if (++__slbg_spbad_${id} >= 2) __slbg_hit_${id}(15, [NSString stringWithFormat:@"%s:x%.2f", which, ratio]);
+}
 static void __slbg_checks_${id}(void) {
+  __slbg_speed_${id}();
   struct kinfo_proc info;
   size_t sz = sizeof(info);
   int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()};
@@ -506,8 +557,13 @@ static void __slbg_checks_${id}(void) {
     for (NSString *b in bad) if ([s.lastPathComponent containsString:b]) { __slbg_hit_${id}(1, s.lastPathComponent); break; }
     for (NSString *b in __slbg_siglibs_${id}) if ([b isKindOfClass:NSString.class] && b.length && [s.lastPathComponent containsString:b.lowercaseString]) { __slbg_hit_${id}(1, s.lastPathComponent); break; }
     for (NSString *b in @[${LOC_LIBS.map((x) => '@' + q(x)).join(', ')}]) if ([s.lastPathComponent containsString:b]) { __slbg_hit_${id}(11, s.lastPathComponent); break; }
+    for (NSString *b in @[${MEM_LIBS.map((x) => '@' + q(x)).join(', ')}]) if ([s.lastPathComponent containsString:b]) { __slbg_hit_${id}(14, s.lastPathComponent); break; }
   }
   if (getenv([@"DYLD_INSERT_LIBRARIES" UTF8String])) __slbg_hit_${id}(1, @"env");
+  /* 内存修改器文件（只判断是否存在；模拟器上这些路径不存在，不会误报） */
+  for (NSString *p in @[${[...MEM_FILES, ...(extra.testMemFiles || [])].map((x) => '@' + q(x)).join(', ')}]) {
+    if (access(p.fileSystemRepresentation, F_OK) == 0) { __slbg_hit_${id}(14, [@"file:" stringByAppendingString:p.lastPathComponent]); break; }
+  }
 #if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
   for (NSString *p in [@[${JB_PATHS.map((s) => '@' + q(s)).join(', ')}] arrayByAddingObjectsFromArray:__slbg_sigfiles_${id} ?: @[]]) {
     /* 只判断是否存在：access() 不属于苹果隐私清单的「需声明原因的 API」（stat 属于文件时间戳类，越狱检测不在允许的原因里） */
@@ -1100,7 +1156,37 @@ enum ${name} {
         method_setImplementation(m, imp_implementationWithBlock(blk))
     }
 
+    /// 变速器（GM-092，speedHack）：应用层时钟与 Mach 内核时钟服务同类比走速（说明同 ObjC 版）
+    fileprivate static var spPrev: [Double] = []
+    fileprivate static var spBad = 0
+    fileprivate static func mclk(_ which: clock_id_t) -> Double {
+        var c: clock_serv_t = 0
+        var t = mach_timespec_t()
+        guard host_get_clock_service(mach_host_self(), which, &c) == KERN_SUCCESS else { return -1 }
+        defer { mach_port_deallocate(mach_task_self_, c) }
+        return clock_get_time(c, &t) == KERN_SUCCESS ? Double(t.tv_sec) + Double(t.tv_nsec) / 1e9 : -1
+    }
+    fileprivate static func speed() {
+        var tb = mach_timebase_info_data_t()
+        mach_timebase_info(&tb)
+        var tv = timeval()
+        gettimeofday(&tv, nil)
+        let now = [Double(mach_absolute_time()) * Double(tb.numer) / Double(tb.denom) / 1e9, Double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1e9,
+                   Double(tv.tv_sec) + Double(tv.tv_usec) / 1e6, mclk(0 /* SYSTEM_CLOCK */), mclk(1 /* CALENDAR_CLOCK */)]
+        if now[3] < 0 || now[4] < 0 { return }
+        if spPrev.isEmpty { spPrev = now; return }
+        let ds = now[3] - spPrev[3], dc = now[4] - spPrev[4]
+        if ds < 2 { return }
+        let r = [(now[0] - spPrev[0]) / ds, (now[1] - spPrev[1]) / ds, dc > 1 ? (now[2] - spPrev[2]) / dc : 1]
+        let names = ["mach_absolute_time", "clock_gettime", "gettimeofday"]
+        spPrev = now
+        guard let i = r.firstIndex(where: { abs($0 - 1) > 0.08 }) else { spBad = 0; return }
+        spBad += 1
+        if spBad >= 2 { hit(15, names[i] + ":x" + String(format: "%.2f", r[i])) }
+    }
+
     fileprivate static func checks() {
+        speed()
         var info = kinfo_proc()
         var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]
         var size = MemoryLayout<kinfo_proc>.stride
@@ -1111,8 +1197,11 @@ enum ${name} {
             let n = (String(cString: c) as NSString).lastPathComponent.lowercased()
             if bad.contains(where: { n.contains($0) }) { hit(1, n); break }
             if [${LOC_LIBS.map(q).join(', ')}].contains(where: { n.contains($0) }) { hit(11, n); break }
+            if [${MEM_LIBS.map(q).join(', ')}].contains(where: { n.contains($0) }) { hit(14, n); break }
         }
         if getenv("DYLD_INSERT_LIBRARIES") != nil { hit(1, "env") }
+        // 内存修改器文件（只判断是否存在；模拟器上这些路径不存在，不会误报）
+        for p in [${[...MEM_FILES, ...(extra.testMemFiles || [])].map(q).join(', ')}] where access(p, F_OK) == 0 { hit(14, "file:" + (p as NSString).lastPathComponent); break }
         #if os(iOS) && !targetEnvironment(simulator)
         let paths: [String] = [${JB_PATHS.map(q).join(', ')}]
         for p in paths where FileManager.default.fileExists(atPath: p) { hit(2, p); break }
