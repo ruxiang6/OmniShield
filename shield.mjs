@@ -15,7 +15,7 @@
  *        鸿蒙 HAP / HSP / APP：安全检测（不改 .abc）；[--p12 证书.p12 --p12-pass 口令 --key-alias 别名 --key-pass 口令 --cert 证书.cer --profile 描述文件.p7b] 重签名
  *   node shield.mjs channel <已加固.apk> [--channels ...] [--out-dir 目录]  出渠道包（不重新加固）；不给 --channels 则读出包内渠道号
  *   node shield.mjs ndk-obf <C/C++ 源码目录> [--out 目录]  安卓 NDK 源码混淆（编译前：字符串加密、平坦化、虚假控制流、指令替换）
- *   node shield.mjs kit --out 目录 [--key 32位十六进制] [--sm4-key 32位十六进制] [--module-key 模块签名私钥.pem] [--platforms android,c,harmony,ios,web]
+ *   node shield.mjs kit --out 目录 [--key 32位十六进制] [--sm4-key 32位十六进制] [--module-key 模块签名私钥.pem] [--platforms android,c,harmony,ios,web,unity]
  *   node shield.mjs mtls --out 目录 [--hosts 域名,IP] [--client 包名,...]   风控通道双向认证：生成客户端 CA、服务端证书、应用客户端证书（E-08）
  *   node shield.mjs sign-module <模块文件> --key module-sign-private.pem --name 模块名 --version 版本号 [--bundle 包名] [--expires-days 天数]
  *                                                安全组件包：按应用生成密钥白盒表 + 各端安全键盘 SDK（密钥只出现在 server/wb-key.hex）

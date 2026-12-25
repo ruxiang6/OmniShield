@@ -1,0 +1,5 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- 只用 .NET Standard 2.0 的 API、按 C# 7.3 编译（Unity 的范围），警告当错误 -->
+  <PropertyGroup><TargetFramework>netstandard2.0</TargetFramework><LangVersion>7.3</LangVersion><Nullable>disable</Nullable><TreatWarningsAsErrors>true</TreatWarningsAsErrors></PropertyGroup>
+  <ItemGroup><Compile Include="../../../../core/kits/channel/unity/SlbChannel.cs" /></ItemGroup>
+</Project>

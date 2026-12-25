@@ -118,7 +118,7 @@ else if (process.argv[2]) console.log(JSON.stringify(open(process.argv[2], proce
 /** 安卓通信加密组件的服务端公钥常量 */
 const channelKeyJava = (b64) => `package com.slbshield.channel;\n\n/** 通信加密组件的服务端公钥（shield kit 生成；对应私钥在 server/channel-private.pem，只放服务端） */\npublic final class SlbChannelKey {\n    public static final String SERVER_KEY = "${b64}";\n    private SlbChannelKey() {}\n}\n`
 
-export function buildKit({ out, key, sm4Key, moduleKey, platforms = ['android', 'c', 'harmony', 'ios', 'web'], t }) {
+export function buildKit({ out, key, sm4Key, moduleKey, platforms = ['android', 'c', 'harmony', 'ios', 'web', 'unity'], t }) {
   mkdirSync(out, { recursive: true })
   const k = key ? Buffer.from(key, 'hex') : randomBytes(16)
   if (k.length !== 16) throw new Error('--key 须为 32 位十六进制（AES-128）')
@@ -163,6 +163,12 @@ export function buildKit({ out, key, sm4Key, moduleKey, platforms = ['android', 
   if (platforms.includes('c')) {
     mkdirSync(join(out, 'c'), { recursive: true })
     for (const f of ['slb_whitebox.c', 'slb_whitebox.h', 'slb_whitebox_sm4.c', 'slb_whitebox_sm4.h']) copyFileSync(join(HERE, 'whitebox', 'runtime', f), join(out, 'c', f))
+  }
+  // Unity / C#：通信加密组件（纯 C# 实现，Mono / IL2CPP 都可用）
+  if (platforms.includes('unity')) {
+    mkdirSync(join(out, 'unity'), { recursive: true })
+    copyFileSync(join(HERE, 'channel', 'unity', 'SlbChannel.cs'), join(out, 'unity', 'SlbChannel.cs'))
+    writeFileSync(join(out, 'unity', 'SlbChannelKey.cs'), `// 通信加密组件的服务端公钥（shield kit 生成；对应私钥在 server/channel-private.pem，只放服务端）\nnamespace SlbChannel\n{\n    public static class SlbChannelKey\n    {\n        public const string ServerKey = "${chKeys.publicKeyBase64}";\n    }\n}\n`)
   }
   for (const [p, dir] of [['harmony', 'harmony'], ['ios', 'ios'], ['web', 'web']]) {
     if (!platforms.includes(p)) continue
