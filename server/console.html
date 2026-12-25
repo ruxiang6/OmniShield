@@ -151,6 +151,7 @@ const VIEWS = {
     const to = q('to', new Date().toISOString().slice(0, 10))
     const from = q('from', new Date(Date.now() - 29 * 86400000).toISOString().slice(0, 10))
     const a = await api(`/api/admin/forensics?from=${from}&to=${to}`)
+    const adv = await api(`/api/admin/advice?from=${from}&to=${to}`)
     const s = a.summary
     const max = Math.max(1, ...a.days.map((d) => d.events))
     const lvl = (l) => `<span class="${l === 'high' ? 'err' : l === 'medium' ? 'warn' : 'mut'}">${l === 'high' ? '高' : l === 'medium' ? '中' : '低'}</span>`
@@ -163,6 +164,14 @@ const VIEWS = {
         el.href = URL.createObjectURL(b)
         el.download = `攻击取证月报-${$('#fxMon').value}.html`
         el.click()
+      }
+      if ($('#fxAdvGo')) $('#fxAdvGo').onclick = async () => {
+        const ids = [...document.querySelectorAll('[data-adv]:checked')].map((x) => x.dataset.adv)
+        if (!ids.length) return void ($('#fxAdvMsg').textContent = '先勾选要应用的建议')
+        if (!confirm(`应用 ${ids.length} 条建议：写入服务端处置覆盖，客户端下次拉取策略时生效。继续？`)) return
+        const r = await api('/api/admin/advice/apply', { method: 'POST', body: JSON.stringify({ ids, from, to }) })
+        $('#fxAdvMsg').textContent = `已应用 ${r.applied.length} 条${r.skipped.length ? `，跳过 ${r.skipped.length} 条（${r.skipped.map((x) => x.reason).join('；')}）` : ''}`
+        setTimeout(render, 1200)
       }
       document.querySelectorAll('[data-dev]').forEach((x) => (x.onclick = async () => {
         const p = await api('/api/admin/forensics/device/' + encodeURIComponent(x.dataset.dev))
@@ -182,6 +191,8 @@ const VIEWS = {
       <div class="card"><b>版本</b>${t2(['版本', '设备', '事件'], a.versions.slice(0, 15).map((x) => `<tr><td>${esc(x.version)}</td><td>${x.devices}</td><td>${x.events}</td></tr>`))}</div>
       <div class="card"><b>渠道 / 平台</b>${t2(['渠道', '设备'], a.channels.slice(0, 10).map((x) => `<tr><td>${esc(x.channel)}</td><td>${x.devices}</td></tr>`))}${t2(['平台', '设备'], a.platforms.map((x) => `<tr><td>${esc(x.platform)}</td><td>${x.devices}</td></tr>`))}</div>
       <div class="card"><b>${a.geo === 'ip-db' ? '地域' : '网段'}</b>${a.geo === 'ip-db' ? '' : '<p class="mut">未配置 IP 库（环境变量 SHIELD_GEO_CSV），按 /16 网段统计</p>'}${t2([a.geo === 'ip-db' ? '地域' : '网段', '设备'], a.regions.map((x) => `<tr><td>${esc(x.region)}</td><td>${x.devices}</td></tr>`))}</div></div>
+      <div class="card" id="fxAdv"><b>策略建议</b><span class="mut">（按本期命中的检测项与当前处置自动生成；勾选后应用即写入服务端处置覆盖，客户端下次拉取策略生效）</span>
+        ${adv.suggestions.length ? t2(['', '检测项', '当前 → 建议', '依据'], adv.suggestions.map((x) => `<tr><td>${x.applicable ? `<input type="checkbox" data-adv="${esc(x.id)}">` : ''}</td><td>${lvl(x.severity)} ${esc(x.label)}</td><td>${esc(x.from)} → ${x.to ? `<b>${esc(x.to)}</b>` : '<span class="mut">接口侧处理</span>'}</td><td>${esc(x.reason)}</td></tr>`)) + '<div class="row" style="margin-top:8px"><button class="b" id="fxAdvGo">应用选中的建议</button><span id="fxAdvMsg" class="mut"></span></div>' : '<p class="mut">本期没有需要调整的策略</p>'}</div>
       <div class="card"><b>疑似工作室</b><span class="mut">（同一网段成批出现的攻击设备，按设备数与批量作弊工具评分）</span>${t2(['网段', '设备', '评分', '依据', '工具', '渠道'], (a.studios || []).map((x) => `<tr><td>${esc(x.network)}</td><td>${x.devices}</td><td>${lvl(x.level)} ${x.score}</td><td>${esc(x.reasons.join('；'))}</td><td>${esc(x.tools.slice(0, 5).join('、'))}</td><td>${esc(x.channels.slice(0, 3).join('、'))}</td></tr>`))}</div>
       <div class="card"><b>攻击设备</b><span class="mut">（事件最多的 50 台，点设备号看画像与时间线）</span>${t2(['设备', '平台', '版本', '工具', '事件', '地域 / 网段', '风险', '最近'], a.devices.map((d) => `<tr><td><a class="dv" data-dev="${esc(d.device)}">${esc(d.device.slice(0, 16))}</a>${d.revoked ? ' <span class="tag err">已吊销</span>' : ''}</td><td>${esc(d.platform)}</td><td>${esc(d.versions.join(' '))}</td><td>${esc(d.tools.join('、'))}</td><td>${d.events}</td><td>${esc(d.regions.join('、'))}</td><td>${lvl(d.level)} ${d.score}</td><td>${esc(d.last)}</td></tr>`))}</div>
       <div class="card" id="fxDev"><span class="mut">点上面的设备号查看画像与时间线</span></div>`

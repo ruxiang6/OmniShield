@@ -30,6 +30,7 @@ import { stats as hardenStats, history } from '../core/report.mjs'
 import { createRiskCtl, translateDetections, consistency } from './riskctl.mjs'
 import { createTokenService } from './token.mjs'
 import { aggregate as forensicsAggregate, deviceProfile, monthlyReport } from './forensics.mjs'
+import { advise, applyAdvice } from './advisor.mjs'
 import { createPiracy, KIND as PIRACY_KIND, STATUS as PIRACY_STATUS } from './piracy.mjs'
 import { makeChallenge } from './attest/platform.mjs'
 import { createServerFor, clientCert } from './tls.mjs'
@@ -737,8 +738,27 @@ export async function start({ port = 8790, data, local = false, token, host, qui
           return send(res, 200, { revoked: leaseSvc.revoke(String(b.id), !!b.undo) })
         }
         // 攻击取证：范围统计（?from=YYYY-MM-DD&to=YYYY-MM-DD，默认近 30 天）、设备画像与时间线、月报（?month=YYYY-MM&format=html|md|json）
+        // 线上样本复盘 → 策略建议：GET 查看（?from=&to=&min=，默认近 30 天、≥ 3 台设备）；POST apply { ids, from, to } 按编号写入处置覆盖
+        if (seg[0] === 'advice' && !ci) {
+          const d = (x) => (/^\d{4}-\d{2}-\d{2}$/.test(x || '') ? x : null)
+          const body = req.method === 'POST' ? JSON.parse((await readBody(req)).toString('utf8') || '{}') : {}
+          const to = d(body.to) || d(u.searchParams.get('to')) || new Date().toISOString().slice(0, 10)
+          const from = d(body.from) || d(u.searchParams.get('from')) || new Date(Date.parse(to) - 29 * 86400_000).toISOString().slice(0, 10)
+          if (Date.parse(to) < Date.parse(from) || Date.parse(to) - Date.parse(from) > 400 * 86400_000) return send(res, 400, { error: '时间范围：from ≤ to，最长 400 天' })
+          const minDevices = Math.max(1, +(body.min || u.searchParams.get('min') || 3))
+          const r = advise({ store, builds: listBuilds(), overrides: overrides() }, { from, to, minDevices })
+          if (req.method === 'POST' && seg[1] === 'apply') {
+            const a = applyAdvice(overrides(), r.suggestions, Array.isArray(body.ids) ? body.ids : [])
+            if (a.applied.length) {
+              writeJson('policy-overrides.json', a.overrides)
+              event({ type: 'admin', action: 'advice-apply', applied: a.applied.map((x) => `${x.id}:${x.name}:${x.from}->${x.to}`), from, to })
+            }
+            return send(res, 200, { applied: a.applied, skipped: a.skipped, overrides: a.overrides })
+          }
+          return send(res, 200, r)
+        }
         if (seg[0] === 'forensics' && !ci) {
-          const fd = { store, score: (id) => rc.score(id), revoked, ipsOf: (id) => rc.ipsOf(id) }
+          const fd = { store, score: (id) => rc.score(id), revoked, ipsOf: (id) => rc.ipsOf(id), builds: listBuilds(), overrides: overrides() }
           if (seg[1] === 'device' && seg[2]) return send(res, 200, deviceProfile(fd, decodeURIComponent(seg[2])))
           if (seg[1] === 'report') {
             const month = u.searchParams.get('month') || new Date().toISOString().slice(0, 7)

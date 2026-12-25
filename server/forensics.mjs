@@ -3,6 +3,7 @@
 //   · 设备画像：首次 / 最近出现、平台、版本、渠道、用过的工具、命中的检测、IP 数与网段 / 地域、风险分、是否吊销
 //   · 地域：配了 IP 库（SHIELD_GEO_CSV：每行「起始 IP,结束 IP,地域」，可由 ip2region / GeoLite2 等导出）按地域统计，否则按 /16 网段
 //   · 趋势：按天的事件 / 攻击设备数；版本、渠道分布；月报与上月对比，附处置建议
+import { advise } from './advisor.mjs'
 import { existsSync, readFileSync } from 'fs'
 
 // 攻击工具：先按详情特征识别具体工具，没有特征时按检测项归类
@@ -295,6 +296,8 @@ export function monthlyReport(deps, month) {
   const p = aggregate(deps, `${pmon}-01`, `${pmon}-${String(plast).padStart(2, '0')}`)
   const delta = (x, y0) => (y0 ? `${x >= y0 ? '+' : ''}${(((x - y0) / y0) * 100).toFixed(0)}%` : x ? '新增' : '—')
   const tips = advice(a)
+  // 结构化、可一键应用的建议（有构建记录 / 覆盖信息时）
+  const sug = deps.builds ? advise(deps, { from: `${month}-01`, to: `${month}-${String(last).padStart(2, '0')}` }).suggestions : []
   const prevTool = new Map(p.tools.map((x) => [x.tool, x.devices]))
   const md = [
     `# 攻击取证月报 · ${month}`,
@@ -348,7 +351,11 @@ export function monthlyReport(deps, month) {
     '## 处置建议',
     '',
     ...tips.map((x) => `- ${x}`),
-    ''
+    '',
+    ...(sug.length
+      ? ['## 可一键应用的策略建议', '', `控制台「攻击取证 → 策略建议」或 POST /api/admin/advice/apply 按编号应用（编号对应本月时间窗：from = ${month}-01，to = ${month}-${String(last).padStart(2, '0')}），客户端下次拉取策略时生效。`, '', '| 编号 | 检测项 | 当前 → 建议 | 依据 |', '| --- | --- | --- | --- |',
+         ...sug.map((x) => `| ${x.id} | ${x.label} | ${x.from} → ${x.to || '（接口侧处理）'} | ${x.reason.replace(/\|/g, '／')} |`), '']
+      : [])
   ].join('\n')
   const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c])
   // Markdown 表格 → HTML（月报只用到标题、段落、列表、表格）
@@ -375,5 +382,5 @@ ${(() => {
     return out.join('\n')
   })()}
 </body></html>`
-  return { md, html, data: { month, current: a, previous: { month: pmon, summary: p.summary, tools: p.tools }, advice: tips } }
+  return { md, html, data: { month, current: a, previous: { month: pmon, summary: p.summary, tools: p.tools }, advice: tips, suggestions: sug } }
 }
