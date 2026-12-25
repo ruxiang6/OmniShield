@@ -579,7 +579,20 @@ export async function hardenApk(input, policy, opts = {}) {
       else if (!dexStats?.unity) F.add('warn', 'unity', 'Unity IL2CPP 元数据未加密：业务代码里没找到 UnityPlayer 加载原生库的调用（com/unity3d/player 下的 System.loadLibrary）')
       else {
         const { ek, mk } = metaKeys(dk)
-        const plain = readFileSync(unity.il2cpp)
+        let plain = readFileSync(unity.il2cpp)
+        // 名称混淆（GM-021，默认关，保守版）：编译器生成的类型 / 方法 / 字段名、参数名、include 列出的类里的方法名；改名对照表存进构建记录（还原崩溃堆栈用）
+        if (P.unity?.obfuscateNames === true) {
+          const { obfuscateNames } = await import('./il2cppnames.mjs')
+          const on = obfuscateNames(plain, { params: P.unity.obfuscateParams !== false, include: P.unity.obfuscateInclude || [] })
+          if (on.error) F.add('warn', 'unity', `IL2CPP 名称混淆未做：${on.error}（元数据加密照常）`)
+          else {
+            plain = on.buf
+            const { writeMaybeSealed } = await import('../../core/secure-store.mjs')
+            writeMaybeSealed(join(buildDir(buildId), 'il2cpp-names.json'), JSON.stringify(on.map)) // 反混淆对照表：与混淆映射一样加密存放
+            F.add('ok', 'unity', `IL2CPP 名称混淆（元数据版本 ${on.stats.version}）：编译器生成的类型 ${on.stats.types} 个、方法 ${on.stats.methods} 个（含 include 列出的类里的方法）、字段 ${on.stats.fields} 个${on.stats.params ? `、参数名 ${on.stats.params} 个` : ''}改为随机名，原名从元数据里抹掉（闭包 / 迭代器 / lambda 名里带的原方法名、局部变量名不再泄露）；MonoBehaviour 类名、序列化字段、Unity 消息方法不动。对照表在构建记录 il2cpp-names.json`)
+            F.add('warn', 'unity', 'IL2CPP 名称混淆的限制：① 用反射按参数名构造对象（如 Newtonsoft 的 [JsonConstructor] 按参数名匹配）的代码会受影响，此时设 android.unity.obfuscateParams = false；② include 列出的类必须不是 MonoBehaviour / ScriptableObject、方法不被 SendMessage / Invoke / 动画事件 / UnityEvent 按名字调用；③ 开启后务必完整实测')
+          }
+        }
         writeFileSync(unity.il2cpp, sealMetadata(plain, ek, mk))
         unityDone = true
         F.add('ok', 'unity', `Unity ${unity.version ? unity.version.text + ' ' : ''}IL2CPP${metadataSupported(unity.version) ? '' : '（按 forceMetadata 强制开启，未在本工具实测范围内，请务必实测进游戏）'}：global-metadata.dat（${(plain.length / 1024).toFixed(0)} KB，全部类名 / 方法名 / 字符串常量）加密，Il2CppDumper 等读不出符号；Unity 拷到外部存储的也是密文，运行时原生核心接管 libil2cpp 的读取在内存里校验解密（${dexStats.unity} 处加载原生库的调用接入），明文不落盘；libil2cpp.so / libunity.so 随 SO 代码加壳加密`)

@@ -505,6 +505,10 @@
       "hotKey": "",
       "_encryptMono": "Mono 后端业务程序集加密（GM-023）：Assembly-CSharp*.dll 在安装包里原地加密、不压缩存放，libunity / Mono 读取时原生核心按偏移解密，dnSpy / ILSpy 解包后无法反编译。限制：Mono 加载后内存里是明文程序集；Mono 只有 32 位（armeabi-v7a），未在设备上实测，默认关闭，开启后务必在 32 位真机上实测进游戏",
       "encryptMono": false,
+      "_obfuscateNames": "IL2CPP 名称混淆（GM-021，默认关，保守版）：元数据加密之前，把编译器生成的类型 / 方法 / 字段名（闭包、迭代器、lambda、async 状态机，名字里带原方法名与局部变量名）、参数名（obfuscateParams，默认开）、obfuscateInclude 列出的命名空间 / 类里的方法名改成随机名，原名从元数据抹掉；MonoBehaviour 类名、序列化字段、Unity 消息方法不动。对照表加密存进构建记录。include 的类须由你保证不是 MonoBehaviour / ScriptableObject、方法不被按名字调用",
+      "obfuscateNames": false,
+      "obfuscateParams": true,
+      "obfuscateInclude": [],
       "_monoAssemblies": "要加密的程序集文件名（正则），默认 Assembly-CSharp*.dll；系统库（mscorlib / System.* / Mono.*）与 Unity 引擎程序集（UnityEngine.* / Unity.*）始终不加密",
       "monoAssemblies": ["^Assembly-CSharp(-firstpass)?\\.dll$"]
     },
