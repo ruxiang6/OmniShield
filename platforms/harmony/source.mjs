@@ -373,7 +373,7 @@ export function componentAudit(root, outDir) {
   return { count: list.length, warns, file: join(outDir, 'slb-sbom.json') }
 }
 
-/** 防护所在模块的资源文件清单：rawfile（含子目录）与 base/media（不含分层图标 json）；最多 200 个、单个 8 MB 以内 */
+/** 防护所在模块的资源文件清单：rawfile（含子目录）与 base/media（不含分层图标 json 及其引用的前景 / 背景图）；最多 200 个、单个 8 MB 以内 */
 function resManifest(modDir, P) {
   if (P.resourceIntegrity === false) return []
   const out = []
@@ -383,9 +383,13 @@ function resManifest(modDir, P) {
     out.push(['r', relative(raw, p).replace(/\\/g, '/'), createHash('sha256').update(readFileSync(p)).digest('hex')])
   }
   const media = join(modDir, 'src', 'main', 'resources', 'base', 'media')
+  // 分层图标（media/*.json 里的 "$media:xxx"，如 layered_image 的前景 / 背景）引用的图片会被资源编译器重新处理，安装包里的字节与源文件不同：
+  // 按源文件算的哈希必然对不上（DevEco 新建工程默认就有分层图标，曾导致首次运行即误报 H12 退出），这些是应用图标，不在校验范围
+  const layered = new Set()
+  if (existsSync(media)) for (const f of readdirSync(media)) if (/\.json$/i.test(f)) for (const m of readFileSync(join(media, f), 'utf8').matchAll(/\$media:([\w.-]+)/g)) layered.add(m[1])
   if (existsSync(media)) for (const f of readdirSync(media).sort()) {
     const p = join(media, f)
-    if (!statSync(p).isFile() || /\.json$/i.test(f) || statSync(p).size > 8 << 20) continue
+    if (!statSync(p).isFile() || /\.json$/i.test(f) || layered.has(f.replace(/\.[^.]+$/, '')) || statSync(p).size > 8 << 20) continue
     out.push(['m', f.replace(/\.[^.]+$/, ''), createHash('sha256').update(readFileSync(p)).digest('hex')])
   }
   return out.slice(0, 200)
