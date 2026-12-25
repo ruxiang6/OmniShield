@@ -179,6 +179,24 @@ function cfiles0(root) {
   return findFiles(root, (p) => /\/src\/main\/cpp\/.+\.(c|cc|cpp|cxx|h|hpp)$/.test(p) && !SKIP.test(relative(root, p))).map((p) => readFileSync(p, 'utf8')).join('\n')
 }
 
+/** rawfile 加密密钥（ArkTS 侧 SlbRaw 与原生侧 slb_rawfile 共用）：配置了签名指纹时绑定「指纹 | 包名」 */
+function rawKeys(root, secret, P) {
+  const sec = Buffer.from([...secret].map((x, i) => (x ^ (i * 29 + 7)) & 255))
+  let ident = ''
+  if (P.fingerprint) {
+    const app = json5(readFileSync(join(root, 'AppScope', 'app.json5'), 'utf8'))
+    ident = `${P.fingerprint}|${app.app.bundleName}`
+  }
+  const key = createHmac('sha256', sec).update(`raw|${ident}`).digest()
+  return { ek: createHmac('sha256', key).update('e').digest(), mk: createHmac('sha256', key).update('m').digest() }
+}
+
+/** 界面直接引用（$rawfile）、按文件描述符读（getRawFd / getRawFileDescriptor）的 rawfile：系统直接读取，不能加密 */
+function rawUiOrFd(root) {
+  const ets = findFiles(root, (p) => /\.(ets|ts)$/.test(p) && /\/src\/main\/ets\//.test(p) && !SKIP.test(relative(root, p))).map((p) => readFileSync(p, 'utf8')).join('\n')
+  return new Set([...ets.matchAll(/(?:\$rawfile|getRawFd(?:Sync)?|getRawFileDescriptor(?:Sync)?)\(\s*['"]([^'"]+)['"]/g)].map((m) => m[1]))
+}
+
 /**
  * 证书 / 密钥文件加密（C-08）：各模块 resources/rawfile 下的 .cer/.crt/.pem/.der/.p12/.pfx/.bks/.key 加密（文件头 SLBR + nonce + ChaCha20 + HMAC 标签）。
  * 跳过：network_config.json 里引用的（系统网络栈直接读）、原生代码里出现文件名的（NAPI 直接读 rawfile）、harmony.certExclude 列出的
@@ -198,15 +216,7 @@ function encryptRawCerts(root, secret, P, csrc) {
   if (!files.length) return []
   const netRefs = findFiles(root, (p) => /\/src\/main\/resources\/base\/profile\/network_config\.json$/.test(p)).map((p) => readFileSync(p, 'utf8')).join('\n')
   const exclude = (P.certExclude || []).map(String)
-  const sec = Buffer.from([...secret].map((x, i) => (x ^ (i * 29 + 7)) & 255))
-  let ident = ''
-  if (P.fingerprint) {
-    const app = json5(readFileSync(join(root, 'AppScope', 'app.json5'), 'utf8'))
-    ident = `${P.fingerprint}|${app.app.bundleName}`
-  }
-  const key = createHmac('sha256', sec).update(`raw|${ident}`).digest()
-  const ek = createHmac('sha256', key).update('e').digest()
-  const mk = createHmac('sha256', key).update('m').digest()
+  const { ek, mk } = rawKeys(root, secret, P)
   const done = []
   for (const f of files) {
     const name = f.slice(f.indexOf('/rawfile/') + 9)
@@ -681,6 +691,10 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
   // 数据保护辅助（每次加固随机内嵌秘密）：首选项透明加密（E-01）、证书 / 密钥文件加密（C-08）。用到的模块各放一份，业务文件只改调用处
   const secret = rand(32)
   const rawEnc = P.certEncrypt !== false ? encryptRawCerts(outDir, secret, P, cfiles0(outDir)) : []
+  // 原生代码读的 rawfile（游戏引擎脚本 / 资源，GM-141～145）：编译时把 OH_ResourceManager_* 接到解密包装上
+  const { applyNativeRaw } = await import('./rawnative.mjs')
+  const { ek: rek, mk: rmk } = rawKeys(outDir, secret, P)
+  const nraw = applyNativeRaw(outDir, P, rek, rmk, { findFiles, uiOrFd: rawUiOrFd(outDir), skip: (p) => SKIP.test(relative(outDir, p)) })
   // 资源文件清单（C-05）：rawfile 加密之后的最终内容，写进防护代码（之后随源码字符串加密）
   if (guardRel) {
     const gf = files.find((f) => f.rel === guardRel)
@@ -996,6 +1010,7 @@ export async function hardenHarmonySource(input, policy, opts = {}) {
     ...(atomicService ? [{ level: 'info', id: 'atomic', msg: '元服务（atomicService）：已按元服务 API 集生成防护代码。以下检测因系统不向元服务开放相应接口而未启用：防代理、防无障碍滥用、Frida 端口探测、开发者模式、云手机弱特征组合、应用分身、界面劫持通知提醒、风控通道客户端证书；其余检测（调试器、注入库与线程、Root、模拟器、云手机型号、签名与完整性、资源完整性、截屏录屏、变速等）照常' }] : []),
     { level: 'ok', id: 'cff', msg: `控制流平坦化 ${totals.cff} 段 / ${totals.cffStmts} 条语句` },
     { level: 'ok', id: 'opaque', msg: `虚假控制流（不透明谓词）${totals.op} 处` },
+    ...(nraw.libs.length ? [{ level: 'ok', id: 'native-raw', msg: `原生代码读的 rawfile 加密：${nraw.files.length ? `${nraw.files.length} 个文件（${nraw.files.slice(0, 4).join('、')}${nraw.files.length > 4 ? ' 等' : ''}）` : '没有匹配的脚本文件（默认 .lua / .luac / .jsc，Cocos 加 .js；harmony.nativeRaw.include 补充）'}原地加密（与 ArkTS 侧同一格式），${nraw.libs.join('、')} 编译时把 OH_ResourceManager_OpenRawFile 等 17 个接口接到解密包装上（${nraw.readers.slice(0, 3).join('、')} 里的读取），密文整文件校验后解密进内存；按文件描述符读加密文件会失败（音视频请用 exclude 排除）` }] : []),
     ...(rawEnc.length ? [{ level: 'ok', id: 'cert', msg: `rawfile 加密（证书 / 密钥 + 代码读取的配置 / 数据文件）：${rawEnc.join('、')}（ChaCha20 + HMAC，${P.fingerprint ? '密钥绑定签名指纹，重签名后解不开' : '密钥为构建内嵌秘密'}；${totals.raw} 处读取接口自动解密）` }] : []),
     { level: audit.warns.length ? 'warn' : 'ok', id: 'sbom', msg: `第三方组件审计：${audit.count} 个组件，清单（CycloneDX SBOM）已写入 slb-sbom.json${audit.warns.length ? `；风险 ${audit.warns.length} 项：${audit.warns.slice(0, 6).join('；')}` : '；未发现来源 / 完整性 / 版本固定问题'}` },
     ...(assetsRep ? [{ level: 'ok', id: 'assets', msg: `资产识别（按代码行为分级）：核心 ${assetsRep.counts.core} 个函数、重要 ${assetsRep.counts.important} 个、基础 ${assetsRep.counts.basic} 个` }] : []),

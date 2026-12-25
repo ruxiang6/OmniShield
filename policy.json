@@ -689,6 +689,12 @@
     "_weave": "检测因子织入：entry 模块每个文件随机挑 N 个业务函数入口插入节流检测（0 关闭）",
     "weave": 2,
     "_deep": "深度混淆：rename = 局部参数 / 变量 / 局部函数改随机名；numbers = 整数常量改写为异或表达式；expressions = 位运算改写为等价混合布尔算术 + 可证明为数值的加减乘改写为等价取负形式（IEEE 754 逐位精确，字符串拼接不动）；stringExclude = 不参与字符串加密的正则（如 [\"^https://cdn\\\\.\", \"^[A-Z_]+$\"]）",
+    "_nativeRaw": "原生代码读的 rawfile 加密（GM-141 / 142 / 144：团结 / Cocos / 自研 C++ 引擎的脚本与资源）：调用了 OH_ResourceManager_OpenRawFile 的原生模块，rawfile 里的 .lua / .luac / .jsc（检测到 Cocos 时加 .js）与 include 匹配的文件原地加密（与 ArkTS 侧 rawfile 加密同一格式）；编译时强制包含 slb_rawfile.h，把带 RawFile 句柄的 17 个接口接到解密包装上（整文件校验后解密进内存）。按文件描述符读加密文件会失败（音视频用 exclude 排除）；未参与本工程编译的预编译库读 rawfile 不经过包装",
+    "nativeRaw": {
+      "enable": true,
+      "include": [],
+      "exclude": []
+    },
     "_keyProtect": "硬编码密钥白盒化（E-05，免改源码）：识别传入 convertKey / importKeyItem 的密钥数据、名字含 key / secret / salt / token 且值像密钥的常量，改为白盒 CTR 密文存放（每个模块一份白盒表，表里没有密钥，每次加固随机），用到时才还原；只在发现密钥时加入，字节码约增加 0.5 MB。false 关闭",
     "keyProtect": true,
     "rename": true,
