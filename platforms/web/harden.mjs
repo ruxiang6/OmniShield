@@ -174,6 +174,12 @@ export async function hardenWeb(input, policy, opts = {}) {
   }
   // 资源加密（web.encrypt，缺失项 B10）：页面与静态引用的本地 JS / CSS 加密进加载页，磁盘上只有密文
   let enc = null
+  // 媒体资源加密（web.media，GM-061）：在页面加密之前——注入的接管脚本随页面一起被加密
+  let med = null
+  if (kind === 'h5' && P.media?.enable) {
+    const { encryptMedia, MEDIA_EXT } = await import('./media.mjs')
+    med = encryptMedia(out, { exts: P.media.include?.length ? P.media.include : MEDIA_EXT, maxFileMB: P.media.maxFileMB || 20, skip, obfuscator: O, seed })
+  }
   if (kind === 'h5' && P.encrypt) {
     const { encryptPages } = await import('./encrypt.mjs')
     enc = encryptPages(out, { skip, obfuscator: O, seed })
@@ -212,6 +218,14 @@ export async function hardenWeb(input, policy, opts = {}) {
     if (enc.modules) findings.push({ level: 'warn', id: 'encrypt-module', msg: `${enc.modules} 个 ES module 脚本（相互按相对路径 import）不加密，只做混淆` })
     if (!opts.embedded) findings.push({ level: 'warn', id: 'encrypt-csp', msg: `服务器下发 Content-Security-Policy 头的网站：script-src 要放行加载页（${(enc.loaderHashes || []).length} 个页面的哈希见报告 JSON）；运行时动态加载的脚本分块只做混淆` })
     stats.encrypt = { pages: enc.pages, scripts: enc.scripts, styles: enc.styles, removed: enc.removed, kept: enc.kept, loaderHashes: enc.loaderHashes || [] }
+  }
+  if (med?.commercial) findings.push({ level: 'warn', id: 'media', msg: med.commercial })
+  else if (med) {
+    findings.push({ level: med.files ? 'ok' : 'warn', id: 'media', msg: med.files ? `媒体资源加密：${med.files} 个图片 / 音频 / 视频（${(med.bytes / 1048576).toFixed(1)} MB）原地加密（ChaCha20 + HMAC，被改即加载失败），${med.pages} 个页面注入接管脚本——用到时在内存里解密成 Blob，<img> / <audio> / <video>、new Audio、fetch、XMLHttpRequest（Cocos / Laya 等引擎）都可用${med.inlinedCss ? `；${med.inlinedCss} 个引用了加密图片的样式表已内联` : ''}` : '媒体资源加密：没有匹配的媒体文件' })
+    if (med.skipped.length) findings.push({ level: 'warn', id: 'media-skip', msg: `媒体资源未加密：${med.skipped.slice(0, 8).map((x) => `${x.file}（${x.reason}）`).join('、')}${med.skipped.length > 8 ? ' 等' : ''}` })
+    if (med.files && !opts.embedded) findings.push({ level: 'warn', id: 'media-scope', msg: '媒体资源加密的范围：JS 直接改 element.style.backgroundImage、运行时动态加载的 CSS、srcset 响应式图片不经接管；服务器下发 CSP 头时 img-src / media-src / connect-src 要放行 blob:' })
+    if (med.styleCsp) findings.push({ level: 'warn', id: 'media-csp', msg: `${med.styleCsp} 个页面的 CSP 给 style-src 加了 'unsafe-inline'：引用加密图片的样式表被内联、运行时要改写其中的 url(...)` })
+    stats.media = { files: med.files, bytes: med.bytes, skipped: med.skipped }
   }
   if (kind === 'miniprogram') {
     const app = JSON.parse(readFileSync(join(out, 'app.json'), 'utf8'))

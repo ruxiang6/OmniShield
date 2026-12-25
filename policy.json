@@ -707,7 +707,9 @@
     "_shell": "加壳保护（BK-070，只用于 H5 经典脚本）：整段脚本加密，运行时解密执行；严格模式 / 顶层 let、const、class / 模块脚本不加壳；页面 CSP 必须允许 unsafe-eval，所以默认关闭",
     "shell": false,
     "_encrypt": "资源加密（缺失项 B10）：页面与它静态引用的本地 JS / CSS 加密进一个加载页（ChaCha20 + HMAC，被改即不运行），发布目录里只有密文；运行时解密后按原顺序执行。ES module、第三方库、运行时动态加载的分块不加密（只混淆）。服务器下发 CSP 头的网站要放行加载页（哈希见报告）",
-    "encrypt": false
+    "encrypt": false,
+    "_media": "图片 / 音频 / 视频资源加密（GM-061）：媒体文件原地加密，页面注入接管脚本，用到时在内存里解密成 Blob（<img> / <audio> / <video>、new Audio、fetch、XMLHttpRequest）。只用于 H5（微信小程序的 <image> 组件接管不到）；include 为扩展名，maxFileMB 单个文件上限",
+    "media": { "enable": false, "include": [], "maxFileMB": 20 }
   },
   "desktop": {
     "_native": "桌面原生程序：antiDebug 启动反调试、integrity 解密后代码哈希校验；vmp.include = 要虚拟化的函数名通配（arm64：Linux ELF 与 macOS Mach-O，需要符号表）",
