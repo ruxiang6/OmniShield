@@ -342,6 +342,23 @@ export async function hardenApk(input, policy, opts = {}) {
     if (unity && P.unity?.encryptAssets !== false && !uaVerOk) F.add('warn', 'unity', `Unity ${unity.version ? unity.version.text : '（版本未识别）'}：这一版尚未实测资源加密（已实测 Unity 2019.2、2021.3），默认不加密 data.unity3d / AssetBundle；确认后可设 android.unity.forceAssets 开启，务必实测加固版能进游戏`)
     // Mono 业务程序集加密（默认关：Mono 只有 32 位，未在设备上实测）：并入资源加密，同一套按偏移解密
     const monoOn = !!unity?.mono && P.unity?.encryptMono === true && nativeOk && uaVerOk
+    // Mono 代码虚拟化（GM-024，默认关）：业务程序集里选中方法的 IL 换成随机编码的虚拟指令（加密存放）+ 程序集内解释器；先于程序集加密
+    const MV = P.unity?.monoVmp || {}
+    if (unity?.mono && (MV.include?.length || MV.auto)) {
+      try {
+        const { virtualizeAssembly } = await import('./monovmp.mjs')
+        for (const { rel } of monoCandidates(dec, P.unity?.monoAssemblies)) {
+          const f = join(dec, ...rel.split('/'))
+          const r = await virtualizeAssembly(f, { include: MV.include || [], auto: !!MV.auto, max: MV.maxMethods || 300, search: [dirname(f)] })
+          if (r.virtualized.length) F.add('ok', 'unity', `Unity Mono 代码虚拟化：${basename(rel)} 里 ${r.virtualized.length} 个方法（${r.virtualized.slice(0, 4).map((x) => x.split('::').pop()).join('、')}${r.virtualized.length > 4 ? ' 等' : ''}）的 IL 换成本次随机编码的虚拟指令（加密存放，${(r.blob / 1024).toFixed(1)} KB），dnSpy / ILSpy 里只能看到调用解释器的桩；解释器克隆进同一程序集（类名随机），不新增 DLL`)
+          else F.add('warn', 'unity', `Unity Mono 代码虚拟化：${basename(rel)} 没有可虚拟化的方法${r.skipped.length ? `（跳过 ${r.skipped.length} 个：${r.skipped.slice(0, 3).join('；')}）` : '（检查 android.unity.monoVmp.include）'}`)
+          if (r.virtualized.length && r.skipped.length) F.add('warn', 'unity', `Unity Mono 代码虚拟化跳过 ${r.skipped.length} 个方法：${r.skipped.slice(0, 5).join('；')}${r.skipped.length > 5 ? ' 等' : ''}`)
+        }
+        F.add('warn', 'unity', 'Unity Mono 代码虚拟化的限制：① 虚拟化的方法经反射执行调用，比原方法慢很多，只用于核心算法，不要选每帧调用的方法；② Mono 后端只有 32 位，本功能在桌面 Mono / .NET 上验证、未在设备上运行，发布前务必在 32 位真机上实测')
+      } catch (e) {
+        F.add('warn', 'unity', `Unity Mono 代码虚拟化未做：${e.message}`)
+      }
+    }
     // Unreal Engine PAK / IoStore 加密（默认关：没有真实 UE 样本，只在仿 UE 读法的演示应用上实测）：并入资源加密，同一套按偏移解密
     const { detectUnreal, pakCandidates } = await import('./unreal.mjs')
     const unreal = detectUnreal(dec)
