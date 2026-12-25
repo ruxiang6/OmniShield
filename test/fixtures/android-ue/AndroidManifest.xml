@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.uegame">
+    <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="33" />
+    <application android:label="UEGame" android:extractNativeLibs="true">
+        <activity android:name="com.epicgames.ue4.GameActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

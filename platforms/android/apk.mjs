@@ -342,7 +342,19 @@ export async function hardenApk(input, policy, opts = {}) {
     if (unity && P.unity?.encryptAssets !== false && !uaVerOk) F.add('warn', 'unity', `Unity ${unity.version ? unity.version.text : '（版本未识别）'}：这一版尚未实测资源加密（已实测 Unity 2019.2、2021.3），默认不加密 data.unity3d / AssetBundle；确认后可设 android.unity.forceAssets 开启，务必实测加固版能进游戏`)
     // Mono 业务程序集加密（默认关：Mono 只有 32 位，未在设备上实测）：并入资源加密，同一套按偏移解密
     const monoOn = !!unity?.mono && P.unity?.encryptMono === true && nativeOk && uaVerOk
-    const unityHook = unityOn || uaOn || monoOn
+    // Unreal Engine PAK / IoStore 加密（默认关：没有真实 UE 样本，只在仿 UE 读法的演示应用上实测）：并入资源加密，同一套按偏移解密
+    const { detectUnreal, pakCandidates } = await import('./unreal.mjs')
+    const unreal = detectUnreal(dec)
+    const UE = P.unreal || {}
+    const ueList = unreal && UE.encryptPak === true ? pakCandidates(dec, UE.exclude || []) : []
+    const ueOn = ueList.length > 0 && nativeOk
+    if (unreal) {
+      const name = `Unreal Engine ${unreal.version ? unreal.version.text : unreal.major}（${unreal.lib}）`
+      if (UE.encryptPak !== true) F.add('warn', 'unreal', `${name}：游戏数据（PAK / IoStore）未加密，UnrealPakViewer / FModel 等可直接导出模型、贴图、蓝图。可开启 android.unreal.encryptPak 加密 APK 内的 PAK（${unreal.obbInApk ? '本包数据在 assets/main.obb.png 里，可以加密' : '本包 assets 里没有 main.obb.png，数据多半在外部 OBB，需在 UE 里勾选 Package game data inside .apk 才能加密'}）；该功能未在真实 UE 游戏上实测，务必先实测进游戏`)
+      else if (!ueList.length) F.add('warn', 'unreal', `${name}：APK 里没有找到 PAK（assets/main.obb.png、*.pak / *.utoc / *.ucas）。游戏数据在外部 OBB（/sdcard/Android/obb）或 Play Asset Delivery 资源包里时不在加密范围：请在 UE 项目设置里勾选 Package game data inside .apk`)
+      else if (!nativeOk) F.add('warn', 'unreal', `${name}：PAK 加密需要原生核心（${EDITION === 'oss' ? COMMERCIAL_MSG : '本机 clang / lld 且应用 ABI 受支持'}），本次未加密`)
+    }
+    const unityHook = unityOn || uaOn || monoOn || ueOn
     // 脚本 / 资源加密（Cocos JS / jsc / Lua、内嵌 Lua 的原生游戏……）：应用库经 AAssetManager 读 assets 时原生核心按位置解密
     const { detectEngine, nativeAssetReaders, assetEncCandidates, aeKey, sealAsset } = await import('./assetenc.mjs')
     const AE = P.assetEncrypt || {}
@@ -358,7 +370,7 @@ export async function hardenApk(input, policy, opts = {}) {
     if (monoOn === false && unity?.mono && P.unity?.encryptMono === true) F.add('warn', 'unity', `Unity Mono 程序集未加密：${!nativeOk ? '需要原生核心' : `Unity ${unity.version ? unity.version.text : '（版本未识别）'} 尚未在实测范围内（可设 android.unity.forceAssets 开启）`}`)
     if (rnBundles.length && !nativeOk) F.add('warn', 'rn', `React Native 包（${rnBundles.map((b) => b.name).join('、')}）未加密：需要原生核心（${EDITION === 'oss' ? COMMERCIAL_MSG : '本机 clang / lld 且应用 ABI 受支持'}）`)
     if (P.stringEncrypt !== false || P.stripLogs || spEncrypt || P.detections.mockLocation || (vmpOn && nativeOk) || cffOn || rnOn || assetsOn || unityHook || aeOn) {
-      const r = encryptDexStrings(t, input, work, { exclude: P.stringExclude || [], encrypt: P.stringEncrypt !== false, stripLogs: P.stripLogs, spEncrypt, spSkip: P.dataEncrypt?.skip || [], spDefault: spEncrypt && !!P.dataEncrypt?.defaultPrefs, spUnity: spEncrypt && !!unity && P.dataEncrypt?.unityPrefs !== false, origApp, mockLocation: (P.detections.mockLocation?.action || 'ignore') !== 'ignore', stub: `${ctx.pkg}.A`, rn: rnOn ? `L${ctx.pkg.replace(/\./g, '/')}/A;` : null, unity: unityHook ? `L${ctx.pkg.replace(/\./g, '/')}/A;` : null, ae: aeOn ? `L${ctx.pkg.replace(/\./g, '/')}/A;` : null, cff: cffOn ? P.cff || {} : null, assets: assetsOn ? { mode: assetsApply ? 'apply' : 'report', core: AS.core === 'java2c' ? 'java2c' : 'vmp', maxCore: AS.maxCore, exclude: AS.exclude || [], cffOnly: !userCff } : null, vmp: vmpOn && nativeOk ? { include: P.vmp?.include || [], auto: !!P.vmp?.auto, maxMethods: P.vmp?.maxMethods, perm, java2c: j2cOn ? { include: P.java2c.include || [], auto: !!P.java2c.auto } : null } : null })
+      const r = encryptDexStrings(t, input, work, { exclude: P.stringExclude || [], encrypt: P.stringEncrypt !== false, stripLogs: P.stripLogs, spEncrypt, spSkip: P.dataEncrypt?.skip || [], spDefault: spEncrypt && !!P.dataEncrypt?.defaultPrefs, spUnity: spEncrypt && !!unity && P.dataEncrypt?.unityPrefs !== false, origApp, mockLocation: (P.detections.mockLocation?.action || 'ignore') !== 'ignore', stub: `${ctx.pkg}.A`, rn: rnOn ? `L${ctx.pkg.replace(/\./g, '/')}/A;` : null, unity: unityHook ? `L${ctx.pkg.replace(/\./g, '/')}/A;` : null, unityPkgs: ueOn ? ['com/unity3d/', 'com/epicgames/'] : ['com/unity3d/'], ae: aeOn ? `L${ctx.pkg.replace(/\./g, '/')}/A;` : null, cff: cffOn ? P.cff || {} : null, assets: assetsOn ? { mode: assetsApply ? 'apply' : 'report', core: AS.core === 'java2c' ? 'java2c' : 'vmp', maxCore: AS.maxCore, exclude: AS.exclude || [], cffOnly: !userCff } : null, vmp: vmpOn && nativeOk ? { include: P.vmp?.include || [], auto: !!P.vmp?.auto, maxMethods: P.vmp?.maxMethods, perm, java2c: j2cOn ? { include: P.java2c.include || [], auto: !!P.java2c.auto } : null } : null })
       dexes.splice(0, dexes.length, ...r.dexes)
       dexStats = r.stats
       vmOut = r.vm
@@ -449,7 +461,7 @@ export async function hardenApk(input, policy, opts = {}) {
     const uaMap = {}
     const uaNoCompress = []
     let uaHot = ''
-    if ((uaOn || monoOn) && nat && dexStats?.unity) {
+    if ((uaOn || monoOn || ueOn) && nat && dexStats?.unity) {
       // 热更新密钥（每个应用固定）：随加密配置下发，运行时打开 'SLBA1' 热更新资源时用
       if (uaOn && P.unity?.hotAssets !== false) {
         const hk = hotKeyFor(pkg, P.unity?.hotKey || '')
@@ -486,11 +498,32 @@ export async function hardenApk(input, policy, opts = {}) {
         uaNoCompress.push(rel)
         monoBytes += plain.length
       }
+      // Unreal PAK / IoStore / APK 内 OBB：同一套按条目偏移的密钥流；加密后立即解回比对（自检）
+      let ueBytes = 0
+      for (const { rel } of ueOn ? ueList : []) {
+        const f = join(dec, ...rel.split('/'))
+        const plain = readFileSync(f)
+        const nonce = rand(16)
+        const kp = subKey(ek, nonce)
+        const ct = uaXor(kp, plain, 0)
+        if (!uaXor(kp, ct, 0).equals(plain)) throw new Error(`Unreal PAK 加密自检失败：${rel}`)
+        writeFileSync(f, ct)
+        uaMap[rel] = nonce.toString('hex')
+        uaNoCompress.push(rel)
+        ueBytes += plain.length
+      }
+      if (ueOn && ueList.length) {
+        F.add('ok', 'unreal', `Unreal Engine PAK 加密：${ueList.length} 个文件（${ueList.slice(0, 4).map((x) => x.rel.replace(/^assets\//, '')).join('、')}${ueList.length > 4 ? ' 等' : ''}，${(ueBytes / 1048576).toFixed(1)} MB）原地加密、不压缩存放，UnrealPakViewer / FModel / umodel 解包拿到的是密文；运行时 ${unreal.lib} 经 open / AAsset_openFileDescriptor 打开 APK、按偏移 read / pread / mmap 时原生核心逐段解密（不落盘）`)
+        F.add('warn', 'unreal', 'Unreal PAK 加密的限制：① 只覆盖 APK 内的数据（assets/main.obb.png、*.pak），外部 OBB / Play Asset Delivery 资源包不在范围；② 本功能只在仿 UE 读法的演示应用上实测（AAsset_openFileDescriptor64 + pread、open + pread、lseek + read、mmap），未在真实 UE 游戏上运行，发布前务必实测进游戏；③ 可与 UE 自带的 PAK 加密（AES 密钥编进 libUE4）叠加使用')
+      }
       if (monoList.length) {
         F.add('ok', 'unity', `Unity Mono 程序集加密：${monoList.map((x) => basename(x.rel)).join('、')}（${(monoBytes / 1024).toFixed(0)} KB）在安装包里是密文、不压缩存放，dnSpy / ILSpy 解包后无法反编译；运行时 libunity / Mono 读安装包时原生核心按偏移解密`)
         F.add('warn', 'unity', 'Unity Mono 程序集加密的限制：① Mono 加载后内存里仍是明文程序集（Mono 运行需要），防不住内存 dump，需要防内存提取请改用 IL2CPP；② Mono 后端只有 32 位（armeabi-v7a），本功能未在设备上实测，发布前务必在 32 位真机上实测进游戏')
       } else if (monoOn) F.add('warn', 'unity', `Unity Mono：没有匹配的业务程序集（android.unity.monoAssemblies：${(P.unity?.monoAssemblies || ['默认 Assembly-CSharp*.dll']).join('、')}）`)
-    } else if ((uaOn || monoOn) && nat && !dexStats?.unity) F.add('warn', 'unity', 'Unity 资源 / 程序集未加密：业务代码里没找到 UnityPlayer 加载原生库的调用')
+    } else if ((uaOn || monoOn || ueOn) && nat && !dexStats?.unity) {
+      if (uaOn || monoOn) F.add('warn', 'unity', 'Unity 资源 / 程序集未加密：业务代码里没找到 UnityPlayer 加载原生库的调用')
+      if (ueOn) F.add('warn', 'unreal', 'Unreal PAK 未加密：业务代码里没找到 com.epicgames 下加载原生库（System.loadLibrary）的调用')
+    }
     // 美术资源水印（GM-064）：assets 下的 PNG 嵌入不可见水印（标识 = 构建号，写进构建记录；shield watermark 提取），在脚本 / 资源加密之前做
     let wmHex = ''
     if (policy.watermark?.enable) {
