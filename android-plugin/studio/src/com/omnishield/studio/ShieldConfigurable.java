@@ -54,6 +54,11 @@ public class ShieldConfigurable implements Configurable {
     final JBCheckBox soPack = new JBCheckBox("SO 代码加壳（代码段加密 + 运行期哈希防 hook）");
     final JBCheckBox soEphemeral = new JBCheckBox("SO 落地即删（解密到随机目录，加载后删除）");
     final JBTextField soVmp = new JBTextField();
+    // NDK 编译期混淆（config.json 的 nativeObfuscation / keyFunctions，与 DevEco 插件同名）
+    static final String[] OBF = {"off", "all", "key"};
+    final ComboBox<String> nativeObf = new ComboBox<>(new String[] {"关闭（默认）", "全部函数", "只混淆关键函数"});
+    final JBTextField keyFuncs = new JBTextField();
+    final JBLabel obfNote = new JBLabel();
     // 数据与界面
     final JBCheckBox prefs = new JBCheckBox("SharedPreferences 透明加密（Keystore 保护密钥）");
     final JBCheckBox sqlite = new JBCheckBox("SQLite 数据库落盘加密");
@@ -109,7 +114,10 @@ public class ShieldConfigurable implements Configurable {
         head.add(defaults);
 
         for (String[] d : DETS) dets.put(d[0], new ComboBox<>(ACT_ZH));
-        for (JBTextField t : new JBTextField[] {buildTypes, vmp, java2c, soVmp, server}) t.setColumns(24);
+        for (JBTextField t : new JBTextField[] {buildTypes, vmp, java2c, soVmp, server, keyFuncs}) t.setColumns(24);
+        keyFuncs.getEmptyText().setText("函数名，支持 类名::方法 与 * 通配，逗号分隔");
+        obfNote.setForeground(com.intellij.ui.JBColor.ORANGE);
+        nativeObf.addActionListener(e -> updateObfNote());
         buildTypes.getEmptyText().setText("release（多个用逗号分隔）");
         vmp.getEmptyText().setText("类全名#方法名，可用 * 通配");
         java2c.getEmptyText().setText("写法同上，只选核心算法");
@@ -128,6 +136,8 @@ public class ShieldConfigurable implements Configurable {
             .addComponent(hint("VMP / Java2C 的方法执行变慢：只选签名、加解密、风控等核心算法，不要选绘制、列表滚动等高频方法。可用 * 通配。"))
             .addComponent(new TitledSeparator("原生库（SO）"))
             .addComponent(soPack).addComponent(soEphemeral).addLabeledComponent("SO 虚拟化：", soVmp)
+            .addLabeledComponent("编译期混淆（NDK）：", nativeObf).addLabeledComponent("关键函数：", keyFuncs).addComponent(obfNote)
+            .addComponent(hint("编译期混淆作用于工程里用 CMake / ndk-build 编译的 C / C++ 代码（指令替换、基本块分裂、虚假控制流、间接跳转、字符串加密），只在上面的加固构建类型生效；没有源码的第三方 .so 用上面的 SO 加壳 / SO 虚拟化。"))
             .addComponent(new TitledSeparator("数据与界面"))
             .addComponent(prefs).addComponent(sqlite).addComponent(fileIntegrity).addComponent(disableBackup)
             .addComponent(hijackNotice).addComponent(hijackOverlay).addComponent(protectWindows)
@@ -158,6 +168,12 @@ public class ShieldConfigurable implements Configurable {
     /** 灰色说明文字，按设置页宽度自动换行（不出现横向滚动条） */
     private static JComponent hint(String s) {
         return com.intellij.openapi.ui.panel.ComponentPanelBuilder.createCommentComponent(s, true, 48, true);
+    }
+
+    private void updateObfNote() {
+        int i = nativeObf.getSelectedIndex();
+        keyFuncs.setEnabled(i == 2 && nativeObf.isEnabled());
+        obfNote.setText(i == 1 ? "全部函数混淆后原生代码运行会变慢约 1～2 倍；性能敏感的游戏建议只混淆关键函数" : i == 2 ? "只处理填写的函数，其余代码保持原性能" : "");
     }
 
     private File cfgFile() { return new File(base, "slbshield/config.json"); }
@@ -200,6 +216,10 @@ public class ShieldConfigurable implements Configurable {
         String bt = list(cfg.get("buildTypes"));
         buildTypes.setText(bt.isEmpty() ? "release" : bt);
         failOnError.setSelected(bool(cfg, "failOnError", true));
+        int oi = java.util.Arrays.asList(OBF).indexOf(str(cfg, "nativeObfuscation", "off").toLowerCase());
+        nativeObf.setSelectedIndex(oi < 0 ? 0 : oi);
+        keyFuncs.setText(list(cfg.get("keyFunctions")));
+        if (obfNote != null) updateObfNote();
         stringEncrypt.setSelected(bool(a, "stringEncrypt", true));
         stripLogs.setSelected(!Boolean.FALSE.toString().equals(str(a, "stripLogs", "true")));
         extract.setSelected(bool(a, "extract", true));
@@ -230,7 +250,8 @@ public class ShieldConfigurable implements Configurable {
     private String state() {
         StringBuilder s = new StringBuilder();
         for (JBCheckBox c : new JBCheckBox[] {enable, failOnError, stringEncrypt, stripLogs, extract, antiDump, cff, vmpAuto, soPack, soEphemeral, prefs, sqlite, fileIntegrity, disableBackup, hijackNotice, hijackOverlay, protectWindows}) s.append(c.isSelected() ? '1' : '0');
-        for (JBTextField t : new JBTextField[] {buildTypes, vmp, java2c, soVmp, server}) s.append('|').append(t.getText());
+        for (JBTextField t : new JBTextField[] {buildTypes, vmp, java2c, soVmp, server, keyFuncs}) s.append('|').append(t.getText());
+        s.append('|').append(nativeObf.getSelectedIndex());
         for (ComboBox<String> c : dets.values()) s.append(c.getSelectedIndex());
         return s.toString();
     }
@@ -256,6 +277,7 @@ public class ShieldConfigurable implements Configurable {
         load(Bundle.engineDefaults(), pp, false);
         setEnabled(conn);
         connectBtn.setEnabled(true);
+        updateObfNote();
         snapshot = state();
     }
 
@@ -266,6 +288,7 @@ public class ShieldConfigurable implements Configurable {
     public void apply() throws ConfigurationException {
         if (!Bundle.connected(base)) return;
         if (arr(buildTypes.getText()).isEmpty()) throw new ConfigurationException("请填写要加固的构建类型（一般是 release）");
+        if (nativeObf.getSelectedIndex() == 2 && arr(keyFuncs.getText()).isEmpty()) throw new ConfigurationException("选择了「只混淆关键函数」：请填写关键函数名");
         if (project != null && arr(buildTypes.getText()).toString().toLowerCase().contains("\"debug\"") && !state().equals(snapshot))
             Messages.showInfoMessage(project, "已选择 debug 也加固：运行 / 调试时每次构建都会加固，构建变慢，断点调试会被防护拦截（调试器 = 退出）。", "SLB-Shield");
         try {
@@ -273,6 +296,8 @@ public class ShieldConfigurable implements Configurable {
             cfg.addProperty("enable", enable.isSelected());
             cfg.add("buildTypes", arr(buildTypes.getText()));
             cfg.addProperty("failOnError", failOnError.isSelected());
+            cfg.addProperty("nativeObfuscation", OBF[nativeObf.getSelectedIndex()]);
+            cfg.add("keyFunctions", arr(keyFuncs.getText()));
             if (!cfg.has("policy")) cfg.addProperty("policy", "policy.json");
             Bundle.write(cfgFile(), cfg);
 

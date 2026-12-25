@@ -1,7 +1,7 @@
 <idea-plugin>
   <id>com.omnishield.studio</id>
   <name>SLB-Shield 加固</name>
-  <version>1.0.0</version>
+  <version>1.0.1</version>
   <vendor url="https://github.com/ruxiang6/OmniShield">SLB-Shield / OmniShield</vendor>
   <description><![CDATA[
     安卓应用加固（SLB-Shield / OmniShield）：装好插件后，顶部菜单「SLB-Shield」→「接入当前工程」，之后「Build → Generate Signed Bundle / APK」或 assembleRelease / bundleRelease
