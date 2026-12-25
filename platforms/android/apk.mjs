@@ -7,7 +7,7 @@ import { execFileSync } from 'child_process'
 import zlib from 'zlib'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, copyFileSync, statSync } from 'fs'
 import { tmpdir } from 'os'
-import { basename, dirname, join } from 'path'
+import { basename, dirname, join, resolve as resolvePath } from 'path'
 import { fileURLToPath } from 'url'
 import { SHIELD_DIR, aesGcmEncrypt, hkdf, log, rand, sha256, sha256Buf, ensureDir } from '../../core/util.mjs'
 import { buildDir, saveBuild, newBuildId } from '../../core/build-record.mjs'
@@ -354,7 +354,19 @@ export async function hardenApk(input, policy, opts = {}) {
       else if (!ueList.length) F.add('warn', 'unreal', `${name}：APK 里没有找到 PAK（assets/main.obb.png、*.pak / *.utoc / *.ucas）。游戏数据在外部 OBB（/sdcard/Android/obb）或 Play Asset Delivery 资源包里时不在加密范围：请在 UE 项目设置里勾选 Package game data inside .apk`)
       else if (!nativeOk) F.add('warn', 'unreal', `${name}：PAK 加密需要原生核心（${EDITION === 'oss' ? COMMERCIAL_MSG : '本机 clang / lld 且应用 ABI 受支持'}），本次未加密`)
     }
-    const unityHook = unityOn || uaOn || monoOn || ueOn
+    // 外部 OBB 加密（GM-080）：--obb / android.obb.files 指定的 OBB 原地加密（大小不变），输出到 <输出名>-obb/；运行时原生核心按文件内偏移解密
+    const { parseObbName, sealObb, obbOutDir, ensureObbDir } = await import('./obb.mjs')
+    const obbFiles = opts.aab ? [] : (P.obb?.files || []).filter((f) => {
+      if (!existsSync(f)) { F.add('error', 'obb', `OBB 文件不存在：${f}`); return false }
+      const nm = parseObbName(f)
+      if (!nm) { F.add('error', 'obb', `OBB 文件名不符合 main|patch.<版本号>.<包名>.obb：${basename(f)}（系统按文件名找 OBB，改名后应用读不到）`); return false }
+      if (nm.pkg !== pkg) F.add('warn', 'obb', `OBB ${basename(f)} 的包名（${nm.pkg}）与应用包名（${pkg}）不同：系统只把 /Android/obb/${pkg}/ 下的文件交给本应用`)
+      return true
+    })
+    const obOn = obbFiles.length > 0 && nativeOk
+    if (obbFiles.length && !nativeOk) F.add('warn', 'obb', `OBB 加密需要原生核心（${EDITION === 'oss' ? COMMERCIAL_MSG : '本机 clang / lld 且应用 ABI 受支持'}），本次未加密`)
+    if (!obbFiles.length && unreal && !unreal.obbInApk && UE.encryptPak === true) F.add('warn', 'unreal', '本包的游戏数据多半在外部 OBB：加固时用 --obb main.<版本号>.<包名>.obb 一并加密（android.obb.files）')
+    const unityHook = unityOn || uaOn || monoOn || ueOn || obOn
     // 脚本 / 资源加密（Cocos JS / jsc / Lua、内嵌 Lua 的原生游戏……）：应用库经 AAssetManager 读 assets 时原生核心按位置解密
     const { detectEngine, nativeAssetReaders, assetEncCandidates, aeKey, sealAsset } = await import('./assetenc.mjs')
     const AE = P.assetEncrypt || {}
@@ -370,7 +382,7 @@ export async function hardenApk(input, policy, opts = {}) {
     if (monoOn === false && unity?.mono && P.unity?.encryptMono === true) F.add('warn', 'unity', `Unity Mono 程序集未加密：${!nativeOk ? '需要原生核心' : `Unity ${unity.version ? unity.version.text : '（版本未识别）'} 尚未在实测范围内（可设 android.unity.forceAssets 开启）`}`)
     if (rnBundles.length && !nativeOk) F.add('warn', 'rn', `React Native 包（${rnBundles.map((b) => b.name).join('、')}）未加密：需要原生核心（${EDITION === 'oss' ? COMMERCIAL_MSG : '本机 clang / lld 且应用 ABI 受支持'}）`)
     if (P.stringEncrypt !== false || P.stripLogs || spEncrypt || P.detections.mockLocation || (vmpOn && nativeOk) || cffOn || rnOn || assetsOn || unityHook || aeOn) {
-      const r = encryptDexStrings(t, input, work, { exclude: P.stringExclude || [], encrypt: P.stringEncrypt !== false, stripLogs: P.stripLogs, spEncrypt, spSkip: P.dataEncrypt?.skip || [], spDefault: spEncrypt && !!P.dataEncrypt?.defaultPrefs, spUnity: spEncrypt && !!unity && P.dataEncrypt?.unityPrefs !== false, origApp, mockLocation: (P.detections.mockLocation?.action || 'ignore') !== 'ignore', stub: `${ctx.pkg}.A`, rn: rnOn ? `L${ctx.pkg.replace(/\./g, '/')}/A;` : null, unity: unityHook ? `L${ctx.pkg.replace(/\./g, '/')}/A;` : null, unityPkgs: ueOn ? ['com/unity3d/', 'com/epicgames/'] : ['com/unity3d/'], ae: aeOn ? `L${ctx.pkg.replace(/\./g, '/')}/A;` : null, cff: cffOn ? P.cff || {} : null, assets: assetsOn ? { mode: assetsApply ? 'apply' : 'report', core: AS.core === 'java2c' ? 'java2c' : 'vmp', maxCore: AS.maxCore, exclude: AS.exclude || [], cffOnly: !userCff } : null, vmp: vmpOn && nativeOk ? { include: P.vmp?.include || [], auto: !!P.vmp?.auto, maxMethods: P.vmp?.maxMethods, perm, java2c: j2cOn ? { include: P.java2c.include || [], auto: !!P.java2c.auto } : null } : null })
+      const r = encryptDexStrings(t, input, work, { exclude: P.stringExclude || [], encrypt: P.stringEncrypt !== false, stripLogs: P.stripLogs, spEncrypt, spSkip: P.dataEncrypt?.skip || [], spDefault: spEncrypt && !!P.dataEncrypt?.defaultPrefs, spUnity: spEncrypt && !!unity && P.dataEncrypt?.unityPrefs !== false, origApp, mockLocation: (P.detections.mockLocation?.action || 'ignore') !== 'ignore', stub: `${ctx.pkg}.A`, rn: rnOn ? `L${ctx.pkg.replace(/\./g, '/')}/A;` : null, unity: unityHook ? `L${ctx.pkg.replace(/\./g, '/')}/A;` : null, unityPkgs: obOn ? [''] : ueOn ? ['com/unity3d/', 'com/epicgames/'] : ['com/unity3d/'], ae: aeOn ? `L${ctx.pkg.replace(/\./g, '/')}/A;` : null, cff: cffOn ? P.cff || {} : null, assets: assetsOn ? { mode: assetsApply ? 'apply' : 'report', core: AS.core === 'java2c' ? 'java2c' : 'vmp', maxCore: AS.maxCore, exclude: AS.exclude || [], cffOnly: !userCff } : null, vmp: vmpOn && nativeOk ? { include: P.vmp?.include || [], auto: !!P.vmp?.auto, maxMethods: P.vmp?.maxMethods, perm, java2c: j2cOn ? { include: P.java2c.include || [], auto: !!P.java2c.auto } : null } : null })
       dexes.splice(0, dexes.length, ...r.dexes)
       dexStats = r.stats
       vmOut = r.vm
@@ -524,6 +536,21 @@ export async function hardenApk(input, policy, opts = {}) {
       if (uaOn || monoOn) F.add('warn', 'unity', 'Unity 资源 / 程序集未加密：业务代码里没找到 UnityPlayer 加载原生库的调用')
       if (ueOn) F.add('warn', 'unreal', 'Unreal PAK 未加密：业务代码里没找到 com.epicgames 下加载原生库（System.loadLibrary）的调用')
     }
+    const obMap = {}
+    if (obOn && nat && dexStats?.unity) {
+      const { ek } = assetKeys(dk)
+      const dir = ensureObbDir(obbOutDir(opts.out || input.replace(/\.apk$/i, '') + '-shield.apk'))
+      let bytes = 0
+      for (const f of obbFiles) {
+        const nonce = rand(16)
+        const dst = join(dir, basename(f))
+        if (resolvePath(dst) === resolvePath(f)) throw new Error(`OBB 输出会覆盖原文件：${f}`)
+        bytes += sealObb(f, dst, subKey(ek, nonce))
+        obMap[basename(f)] = nonce.toString('hex')
+      }
+      F.add('ok', 'obb', `外部 OBB 加密：${obbFiles.map((f) => basename(f)).join('、')}（${(bytes / 1048576).toFixed(1)} MB）整个文件原地加密、大小不变，输出到 ${dir}（文件名不变，按原方式上传 / 下发）；应用只读打开它时原生核心按偏移解密（read / pread / mmap / fread，不落盘），从手机里拷出去的 OBB 解不开`)
+      F.add('warn', 'obb', 'OBB 加密的限制：① 加密后的 OBB 只能配这一次加固的安装包使用（密钥随构建），发新版时 OBB 要和安装包一起重新加固；② 只在仿 UE 读法的演示应用上实测（open + pread / lseek + read / mmap），未在真实 UE / Unity 游戏上运行，发布前务必实测；③ 经 Java 层（ZipFile / StorageManager.mountObb）读取 OBB 的应用读到的是密文，不适用')
+    } else if (obOn && nat && !dexStats?.unity) F.add('warn', 'obb', 'OBB 未加密：业务代码里没找到加载原生库（System.loadLibrary）的调用')
     // 美术资源水印（GM-064）：assets 下的 PNG 嵌入不可见水印（标识 = 构建号，写进构建记录；shield watermark 提取），在脚本 / 资源加密之前做
     let wmHex = ''
     if (policy.watermark?.enable) {
@@ -664,6 +691,7 @@ export async function hardenApk(input, policy, opts = {}) {
       ...(unityDone ? { unity: true } : {}),
       ...(Object.keys(uaMap).length ? { ua: uaMap } : {}),
       ...(uaHot ? { uh: uaHot } : {}),
+      ...(Object.keys(obMap).length ? { ob: obMap } : {}),
       ...(Object.keys(aeMap).length ? { ae: aeMap } : {}),
       // 应用完整性令牌：配了风控服务器且 integrityToken.enable 时，运行时向服务器申领令牌（业务经 com.slbshield.Integrity 取请求头）
       ...(policy.integrityToken?.enable && policy.server?.url ? { token: true } : {}),
@@ -833,7 +861,7 @@ export async function hardenApk(input, policy, opts = {}) {
     }
     saveBuild(rec)
     // 测试用（只在内存里、不可枚举，不写进构建记录 / 报告）：离线复现设备上的资源 / 程序集解密
-    if (opts.debug) Object.defineProperty(rec, '_debug', { value: { dk: Buffer.from(dk).toString('hex'), ua: uaMap }, enumerable: false })
+    if (opts.debug) Object.defineProperty(rec, '_debug', { value: { dk: Buffer.from(dk).toString('hex'), ua: uaMap, ob: obMap }, enumerable: false })
     if (opts.aab) Object.assign(rec, { work, dec, stubPkg: ctx.pkg }) // 临时目录信息不写进构建记录
     const rep = {
       kind: 'android',

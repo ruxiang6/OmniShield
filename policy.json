@@ -508,6 +508,10 @@
       "_monoAssemblies": "要加密的程序集文件名（正则），默认 Assembly-CSharp*.dll；系统库（mscorlib / System.* / Mono.*）与 Unity 引擎程序集（UnityEngine.* / Unity.*）始终不加密",
       "monoAssemblies": ["^Assembly-CSharp(-firstpass)?\\.dll$"]
     },
+    "_obb": "外部 OBB 加密（GM-080）：files 列出的 main|patch.<版本号>.<包名>.obb 整个文件原地加密（大小不变），输出到 <输出名>-obb/；应用只读打开它时原生核心按文件内偏移解密（read / pread / mmap / fread）。命令行用 --obb。加密后的 OBB 只能配同一次加固的安装包；经 Java 层（ZipFile / mountObb）读 OBB 的应用不适用。只在仿 UE 读法的演示应用上实测",
+    "obb": {
+      "files": []
+    },
     "_unreal": "Unreal Engine（UE4 libUE4.so / UE5 libUnreal.so）PAK 加密（GM-050 / 051）：APK 内 OBB（assets/main.obb.png、patch.obb.png，UE 勾选 Package game data inside .apk 时的形态）与 assets 下的 .pak / .utoc / .ucas 原地加密、不压缩存放；UE 经 open / AAsset_openFileDescriptor 打开 APK、按偏移 read / pread / mmap 时原生核心逐段解密（不落盘）。外部 OBB / Play Asset Delivery 资源包不在范围。默认关：只在仿 UE 读法的演示应用上实测（test/android-unreal.mjs），未在真实 UE 游戏上运行，开启后务必实测进游戏",
     "unreal": {
       "encryptPak": false,

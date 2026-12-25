@@ -30,6 +30,8 @@ mk("build/obb/UEGame/Content/Paks/global.ucas", 120000, 3, ["/Game/IoStore/CasSe
 mk("build/stage/assets/UEGame/Content/Paks/pakchunk1-Android.pak", 200001, 4, ["/Game/DLC/ChunkSecret_Weapon"])
 '
 (cd build/obb && zip -q -0 -r ../stage/assets/main.obb.png UEGame)
+# 外部 OBB（同样内容，放到 /sdcard/Android/obb/com.example.uegame/ 下）
+cp build/stage/assets/main.obb.png build/main.1.com.example.uegame.obb
 for abi in arm64-v8a x86_64; do
   t=aarch64-linux-android23; [ $abi = x86_64 ] && t=x86_64-linux-android23
   mkdir -p build/stage/lib/$abi

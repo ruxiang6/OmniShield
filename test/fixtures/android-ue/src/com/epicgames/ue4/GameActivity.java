@@ -12,14 +12,15 @@ public class GameActivity extends Activity {
         System.loadLibrary("UE4");
     }
 
-    static native String run(android.content.res.AssetManager am, String apk);
+    static native String run(android.content.res.AssetManager am, String apk, String obb);
 
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         String r;
         try {
-            r = run(getAssets(), getPackageCodePath());
+            java.io.File obb = new java.io.File(getObbDir(), "main.1." + getPackageName() + ".obb");
+            r = run(getAssets(), getPackageCodePath(), obb.exists() ? obb.getAbsolutePath() : null);
         } catch (Throwable t) {
             r = "ERR " + t;
         }

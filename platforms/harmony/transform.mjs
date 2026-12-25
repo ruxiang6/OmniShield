@@ -86,20 +86,57 @@ function flattenable(ts, s) {
   return !yields
 }
 
-/** 可加固的函数体：普通函数 / 方法（含 struct 里的非 UI 方法），跳过 build()、UI 构建装饰器、构造函数、生成器 */
+/** 箭头函数体里有没有组件声明（语句的调用链根是大写开头的函数调用，如 Text('a').fontSize(12)、Column() { … }、ForEach(…)）：有就是界面构建闭包，不能改写 */
+function hasUiStatement(ts, body) {
+  let ui = false
+  const root = (e) => {
+    while (e && (ts.isCallExpression(e) || ts.isPropertyAccessExpression(e) || ts.isNonNullExpression?.(e) || ts.isParenthesizedExpression(e))) {
+      if (ts.isCallExpression(e) && ts.isIdentifier(e.expression)) return e.expression.text
+      e = e.expression
+    }
+    return ts.isIdentifier(e) ? '' : ''
+  }
+  const v = (n) => {
+    if (ui) return
+    if (ts.isExpressionStatement(n) && /^[A-Z]/.test(root(n.expression))) ui = true
+    // ArkTS 尾随闭包写法 Column() { … } 解析后不是普通调用：遇到 EtsComponentExpression 等组件节点一律视为界面
+    if (/Ets|Struct/.test(ts.SyntaxKind[n.kind] || '')) ui = true
+    if (!ui) ts.forEachChild(n, v)
+  }
+  v(body)
+  return ui
+}
+
+/** 可加固的函数体：普通函数 / 方法（含 struct 里的非 UI 方法），跳过 build()、UI 构建装饰器、构造函数、生成器。
+ *  箭头函数（块体）：
+ *    · 位于已收集的普通函数里：由「嵌套平坦化」处理，这里不重复收集；
+ *    · 位于 build() / @Builder 等界面函数里：只收集事件回调——作为 .onXxx(…) 属性方法参数的箭头函数（onClick / onChange / onAppear …），
+ *      里面是普通业务代码；ForEach 条目生成、bindMenu / bindPopup 等 CustomBuilder 闭包是组件声明，不动；
+ *    · 其他位置（类属性、模块顶层、struct 成员初始化）：收集；
+ *    · 任何位置的箭头函数体里只要出现组件声明语句就跳过 */
 function bodies(ts, sf) {
   const out = []
-  const visit = (n) => {
+  const visit = (n, ctx) => {
+    let next = ctx
     if ((ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n) || ts.isFunctionExpression(n)) && n.body && ts.isBlock(n.body) && !n.asteriskToken) {
       const name = n.name ? n.name.getText() : ''
       const decos = decoratorNames(ts, n)
       const inStruct = n.parent && (n.parent.kind === ts.SyntaxKind.StructDeclaration)
       const ui = decos.some((d) => UI_DECORATORS.has(d)) || (inStruct && name === 'build')
       if (!ui) out.push({ node: n, body: n.body, key: `${name}@${n.parent?.name?.getText?.() || ''}:${n.parameters.map((p) => p.name.getText()).join(',')}` })
+      next = ui ? 'ui' : ctx === 'ui' ? 'ui' : 'fn'
+    } else if (ts.isArrowFunction(n) && n.body && ts.isBlock(n.body) && ctx !== 'fn') {
+      const p = n.parent
+      const handler = p && ts.isCallExpression(p) && p.arguments.includes(n) && ts.isPropertyAccessExpression(p.expression) && /^on[A-Z]/.test(p.expression.name.text)
+      if ((ctx !== 'ui' || handler) && n.body.statements.length && !hasUiStatement(ts, n.body)) {
+        const lc = sf.getLineAndCharacterOfPosition(n.getStart())
+        out.push({ node: n, body: n.body, arrow: true, ui: ctx === 'ui', key: `=>@${lc.line + 1}:${lc.character}` })
+        next = 'fn' // 它里面再嵌套的箭头函数交给嵌套平坦化
+      }
     }
-    ts.forEachChild(n, visit)
+    ts.forEachChild(n, (c) => visit(c, next))
   }
-  visit(sf)
+  visit(sf, '')
   return out
 }
 

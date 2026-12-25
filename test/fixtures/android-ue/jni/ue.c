@@ -3,6 +3,7 @@
  *   B. open(APK 路径) + pread 解析外层 APK 的 zip 目录，找到 assets/main.obb.png，再按偏移读内层 PAK
  *   C. 散放的 assets/UEGame/Content/Paks/pakchunk1-Android.pak：lseek + read 分块读
  *   D. 同一个散放 PAK：mmap 映射后读
+ *   E / F / G. 外部 OBB（getObbDir()/main.1.<包名>.obb，存在时）：open + pread、fopen + fread 解析 zip 读 PAK；mmap 整个文件读 PAK
  * 每个文件算 FNV-1a 64 并查 PAK 尾部魔数 0x5A6F12E1，返回结果字符串（原版与加固版应完全一致） */
 #include <jni.h>
 #include <fcntl.h>
@@ -15,11 +16,15 @@
 #include <android/asset_manager.h>
 #include <android/asset_manager_jni.h>
 
-typedef struct { int fd; int64_t base; int mode; } src_t; /* mode 0 = pread64，1 = pread，2 = lseek + read */
+typedef struct { int fd; int64_t base; int mode; FILE *fp; } src_t; /* mode 0 = pread64，1 = pread，2 = lseek + read，3 = fseeko + fread */
 
 static long rd(src_t *s, int64_t off, void *buf, size_t n) {
   if (s->mode == 0) return (long)pread64(s->fd, buf, n, (off64_t)(s->base + off));
   if (s->mode == 1) return (long)pread(s->fd, buf, n, (off_t)(s->base + off));
+  if (s->mode == 3) {
+    if (fseeko(s->fp, (off_t)(s->base + off), SEEK_SET)) return -1;
+    return (long)fread(buf, 1, n, s->fp);
+  }
   if (lseek(s->fd, (off_t)(s->base + off), SEEK_SET) < 0) return -1;
   size_t got = 0;
   while (got < n) {
@@ -90,7 +95,7 @@ static int zip_walk(src_t *s, int64_t total, const char *want, int64_t *doff, in
   return found;
 }
 
-JNIEXPORT jstring JNICALL Java_com_epicgames_ue4_GameActivity_run(JNIEnv *env, jclass cls, jobject jam, jstring japk) {
+JNIEXPORT jstring JNICALL Java_com_epicgames_ue4_GameActivity_run(JNIEnv *env, jclass cls, jobject jam, jstring japk, jstring jobb) {
   (void)cls;
   static char out[4096];
   out[0] = 0;
@@ -103,7 +108,7 @@ JNIEXPORT jstring JNICALL Java_com_epicgames_ue4_GameActivity_run(JNIEnv *env, j
     int fd = AAsset_openFileDescriptor64(a, &st, &len);
     AAsset_close(a);
     if (fd >= 0) {
-      src_t s = {fd, st, 0};
+      src_t s = {fd, st, 0, 0};
       int r = zip_walk(&s, len, 0, 0, 0, out, sizeof(out), "A");
       if (r) { size_t L = strlen(out); snprintf(out + L, sizeof(out) - L, "A:zip%d;", r); }
       close(fd);
@@ -113,15 +118,15 @@ JNIEXPORT jstring JNICALL Java_com_epicgames_ue4_GameActivity_run(JNIEnv *env, j
   int fd = open(apk, O_RDONLY);
   if (fd >= 0) {
     off_t total = lseek(fd, 0, SEEK_END);
-    src_t s = {fd, 0, 1};
+    src_t s = {fd, 0, 1, 0};
     int64_t o = 0, l = 0;
     if (!zip_walk(&s, total, "assets/main.obb.png", &o, &l, 0, 0, 0)) {
-      src_t in = {fd, o, 1};
+      src_t in = {fd, o, 1, 0};
       int r = zip_walk(&in, l, 0, 0, 0, out, sizeof(out), "B");
       if (r) { size_t L = strlen(out); snprintf(out + L, sizeof(out) - L, "B:zip%d;", r); }
     } else strcat(out, "B:noobb;");
     if (!zip_walk(&s, total, "assets/UEGame/Content/Paks/pakchunk1-Android.pak", &o, &l, 0, 0, 0)) {
-      src_t c = {fd, 0, 2};
+      src_t c = {fd, 0, 2, 0};
       digest(&c, o, l, out, sizeof(out), "C", "pakchunk1");
       /* D：按页对齐映射 */
       long pg = sysconf(_SC_PAGESIZE);
@@ -138,6 +143,34 @@ JNIEXPORT jstring JNICALL Java_com_epicgames_ue4_GameActivity_run(JNIEnv *env, j
     } else strcat(out, "C:nopak;");
     close(fd);
   } else strcat(out, "B:noapk;");
+  /* E / F / G：外部 OBB */
+  const char *obb = jobb ? (*env)->GetStringUTFChars(env, jobb, 0) : 0;
+  int ofd = obb ? open(obb, O_RDONLY) : -1;
+  if (ofd >= 0) {
+    off_t total = lseek(ofd, 0, SEEK_END);
+    src_t e = {ofd, 0, 1, 0};
+    int r = zip_walk(&e, total, 0, 0, 0, out, sizeof(out), "E");
+    if (r) { size_t L = strlen(out); snprintf(out + L, sizeof(out) - L, "E:zip%d;", r); }
+    int64_t o = 0, l = 0;
+    int have = !zip_walk(&e, total, "UEGame/Content/Paks/UEGame-Android_ASTC.pak", &o, &l, 0, 0, 0);
+    uint8_t *m = mmap(0, (size_t)total, PROT_READ, MAP_PRIVATE, ofd, 0);
+    if (m != MAP_FAILED && have) {
+      uint64_t h = 14695981039346656037ULL;
+      for (int64_t i = 0; i < l; i++) h = (h ^ m[o + i]) * 1099511628211ULL;
+      size_t L = strlen(out);
+      snprintf(out + L, sizeof(out) - L, "G:UEGame-Android_ASTC.pak=%016llx;", (unsigned long long)h);
+    } else strcat(out, "G:fail;");
+    if (m != MAP_FAILED) munmap(m, (size_t)total);
+    close(ofd);
+    FILE *fp = fopen(obb, "rb");
+    if (fp) {
+      src_t f = {-1, 0, 3, fp};
+      int r2 = zip_walk(&f, total, 0, 0, 0, out, sizeof(out), "F");
+      if (r2) { size_t L = strlen(out); snprintf(out + L, sizeof(out) - L, "F:zip%d;", r2); }
+      fclose(fp);
+    }
+  }
+  if (obb) (*env)->ReleaseStringUTFChars(env, jobb, obb);
   (*env)->ReleaseStringUTFChars(env, japk, apk);
   return (*env)->NewStringUTF(env, out);
 }

@@ -848,6 +848,30 @@ public final class L {
         return o.array();
     }
 
+    static boolean obDone;
+    /** 外部 OBB 表：'SLBOB1\0\0' | 条目数 | 条目 × (名字长 u16, 文件名, 子密钥 = SHA256(资源密钥 ‖ 随机数))，密钥与资源加密同源 */
+    static byte[] obTable(byte[] dk) throws Exception {
+        JSONObject ob = cfg.optJSONObject("ob");
+        if (ob == null || ob.length() == 0) return null;
+        byte[] ek = hkdf(dk, "u".getBytes("UTF-8"), "slb-unity-asset-e");
+        java.util.ArrayList<byte[]> names = new java.util.ArrayList<byte[]>();
+        java.util.Iterator<String> it = ob.keys();
+        while (it.hasNext()) names.add(it.next().getBytes("UTF-8"));
+        int size = 12;
+        for (byte[] n : names) size += 2 + n.length + 32;
+        ByteBuffer o = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN);
+        o.put("SLBOB1".getBytes("UTF-8")).put((byte) 0).put((byte) 0).putInt(names.size());
+        for (byte[] n : names) {
+            String nonce = ob.getString(new String(n, "UTF-8"));
+            byte[] seed = new byte[48];
+            System.arraycopy(ek, 0, seed, 0, 32);
+            for (int i = 0; i < 16; i++) seed[32 + i] = (byte) Integer.parseInt(nonce.substring(i * 2, i * 2 + 2), 16);
+            o.putShort((short) n.length).put(n).put(sha256(seed));
+        }
+        java.util.Arrays.fill(ek, (byte) 0);
+        return o.array();
+    }
+
     static boolean aeDone;
     /** 脚本 / 资源加密表：'SLBAE1\0\0' | 条目数 | 条目 × (名字长 u16, 名字（assets 内相对路径）, 子密钥 = SHA256(ek ‖ 随机数)），名字按无符号字节序排好（原生二分查找） */
     static byte[] aeTable(byte[] dk) throws Exception {
@@ -884,7 +908,16 @@ public final class L {
             boolean meta = cfg.optBoolean("unity");
             boolean ua = cfg.optJSONObject("ua") != null || cfg.optString("uh", "").length() > 0;
             boolean ae = cfg.optJSONObject("ae") != null;
-            if (!meta && !ua && !ae) return;
+            boolean ob = cfg.optJSONObject("ob") != null;
+            if (!meta && !ua && !ae && !ob) return;
+            if (ob && !obDone) {
+                byte[] t = obTable(rnKey);
+                obDone = true;
+                if (t != null) {
+                    G.dbg("obb " + N.u(t) + " files " + cfg.optJSONObject("ob").length());
+                    java.util.Arrays.fill(t, (byte) 0);
+                }
+            }
             if (ae && !aeDone) {
                 // 脚本 / 资源加密：表只交一次；之后每次加载原生库都重新接管新库的 AAsset 导入（N.u(null)）
                 byte[] t = aeTable(rnKey);

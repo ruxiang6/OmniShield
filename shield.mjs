@@ -9,6 +9,7 @@
  *                                                 按方向加固（--target 限定方向，输入不属于所选方向即报错；不给则自动识别）
  *        安卓 APK：--ks 签名证书.jks --ks-pass 口令 --ks-alias 别名 [--key-pass 口令] [--out 输出.apk]（不给则用测试证书）
  *                  [--channels huawei,xiaomi,oppo | --channels 渠道列表.txt]  加固后直接出多渠道包
+ *                  [--obb main.<版本号>.<包名>.obb[,patch….obb]]  外部 OBB 一起加密（大小不变，输出到 <输出名>-obb/）
  *        安卓 SDK（.aar / .jar）：[--classpath 依赖1.jar,依赖2.jar]  公开 API 不变，内部改名 + 字符串加密 + 删日志
  *        鸿蒙工程 / 安卓 NDK：[--native-obf all|key|off] [--key-funcs 函数名,类名::方法,Sign*]  原生代码（C/C++）编译器级混淆：
  *                  all 全部混淆（默认，最强；原生代码运行约慢 1～2 倍）｜key 只混淆关键函数（其余保持原性能）｜off 关闭
@@ -323,6 +324,8 @@ try {
       // 统一入口：--target 限定加固方向（android / ios / harmony / web / desktop，可多选）；不给则按输入自动识别
       const targets = parseTargets(opt('target'))
       applyNativeObf(policy, opt('native-obf'), opt('key-funcs'))
+      // 安卓外部 OBB（GM-080）：--obb main.<版本号>.<包名>.obb[,patch...]，与安装包一起加密
+      if (opt('obb')) policy.android.obb = { ...(policy.android.obb || {}), files: opt('obb').split(',').map((x) => resolve(x.trim())).filter(Boolean) }
       const inputs = positional.length ? positional : [PROJECT_ROOT]
       for (const raw of inputs) {
         const input = resolve(raw)
